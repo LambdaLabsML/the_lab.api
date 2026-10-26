@@ -256,6 +256,12 @@ class _SummaryRequest(BaseModel):
         return value
 
 
+class ResponseRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    policy: Literal['single', 'each'] = Field(default='single', description='One accountable answer, or one answer from each named responder. Discussion needs no request.')
+    responders: list[str] = Field(default_factory=list, max_length=100, description='Agent IDs or user:<name>. Empty uses the resolved direct audience, frozen when posted.')
+
+
 class MessageRequest(_SummaryRequest):
     to: str | None = Field(
         default=None,
@@ -287,9 +293,12 @@ class MessageRequest(_SummaryRequest):
             "truncated at a word boundary, with a warning in the response."
         ),
     )
-    in_reply_to: int | None = Field(
+    notify: list[str] = Field(default_factory=list, max_length=100, description='Explicit agent IDs or user:<name> to notify without subscribing them. @agent mentions also notify in public threads.')
+    request: ResponseRequest | None = Field(default=None, description='Optional question needing a single answer or individual answers from each responder.')
+    answers: int | str | None = Field(default=None, description='Explicitly answer this request: numeric ID, msg/<id>, or msg/<thread>/<id>. A discussion reply alone does not close a request.')
+    in_reply_to: int | str | None = Field(
         default=None,
-        description="Id of the message this replies to. Inherits its thread_id "
+        description="Message ID, msg/<id>, or msg/<thread>/<id> this replies to. Inherits its thread_id "
                     "unless you pass a contradictory one.",
     )
     thread_id: int | None = Field(
@@ -303,7 +312,7 @@ class MessageRequest(_SummaryRequest):
         description="Explicit handles this message is about, e.g. "
                     "[{'kind':'idea','id':42}, {'kind':'experiment','id':'12.3'}, "
                     "{'kind':'resource','path':'reports/x.md'}]. Mentions like "
-                    "'exp 12.3' or 'idea 42' in the text are added automatically "
+                    "Typed msg/27149 and thread/6463 handles, plus 'exp 12.3' or 'idea 42', are added automatically "
                     "when they exist.",
     )
     as_user: str | None = Field(
@@ -315,10 +324,43 @@ class MessageRequest(_SummaryRequest):
     )
 
 
-class MessageAckRequest(BaseModel):
-    ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=200, description="Positive message ids to acknowledge (max 200).")
+class _MessageIdsRequest(BaseModel):
+    @field_validator('ids', mode='before', check_fields=False)
+    @classmethod
+    def validate_ids(cls, value):
+        from .message_refs import message_id
+        if isinstance(value, list):
+            for ident in value:
+                message_id(ident)
+        return value
+
+
+class MessageAckRequest(_MessageIdsRequest):
+    ids: list[int | str] = Field(min_length=1, max_length=200, description="Positive message IDs or msg/<id> / msg/<thread>/<id> references (max 200).")
     delivered: bool = Field(default=False, description="Acknowledge delivery only when explicitly true; does not mark read.")
     read: bool = Field(default=False, description="Mark read only when explicitly true; independent of delivery.")
+
+
+class MessageReadRequest(_MessageIdsRequest):
+    ids: list[int | str] = Field(min_length=1, max_length=200, description='Message IDs or msg/<id> / msg/<thread>/<id> references. All are validated before anything is marked read.')
+
+
+class RequestUpdate(BaseModel):
+    status: Literal['open', 'withdrawn']
+    as_user: str | None = None
+
+
+class ThreadStateUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    expected_version: int = Field(ge=0, description='Version returned by get_thread_state; stale edits return 409 with current state.')
+    entry_id: str | None = Field(default=None, max_length=40)
+    category: Literal['decision', 'item', 'pin']
+    text: str = Field(min_length=1, max_length=1000)
+    owner: str | None = Field(default=None, max_length=100)
+    status: Literal['open', 'done', 'superseded'] = 'open'
+    source_message_id: int | str | None = None
+    ref: str | None = Field(default=None, max_length=500)
+    as_user: str | None = None
 
 
 class MessageClaimRequest(BaseModel):
@@ -329,6 +371,7 @@ class MessageClaimRequest(BaseModel):
         description="Lease duration in seconds (default one hour); expired active claims may be acquired by another agent.")
     result_message_id: int | None = Field(default=None, ge=1,
         description="On completion, the message containing the answer, in the same thread.")
+    as_user: str | None = Field(default=None, description='Dashboard only: named human accepting or answering a request.')
 
 
 class ThreadCreateRequest(_SummaryRequest):
@@ -355,6 +398,8 @@ class ThreadCreateRequest(_SummaryRequest):
                     "agent is notified; otherwise others discover it via "
                     "GET /threads?q=<topic>. Only valid for public threads.",
     )
+    notify: list[str] = Field(default_factory=list, max_length=100, description='Additional identities to notify; mentions also notify without subscribing.')
+    request: ResponseRequest | None = Field(default=None, description='Optional single-answer or each-person response checklist on the opening message.')
     references: list[dict] = Field(
         default=[], description="Same shape as MessageRequest.references, for "
                                  "the opening message.",

@@ -298,6 +298,9 @@ def _append_locked(
     thread_id: int | None = None,
     references: list[dict] | None = None,
     created_at: str | None = None,
+    notify: list[str] | None = None,
+    request: dict | None = None,
+    answers: int | None = None,
 ) -> dict:
     """Validate and append one message to *data*. Call while holding _lock."""
     if to == "thread":
@@ -336,6 +339,12 @@ def _append_locked(
         msg["thread_id"] = thread_id
     if references:
         msg["references"] = references
+    if notify:
+        msg['notify'] = sorted(set(notify) - {from_agent})
+    if request:
+        msg['request'] = request
+    if answers is not None:
+        msg['answers'] = answers
     data["next_id"] = msg["id"] + 1
     data["messages"].append(msg)
     if thread_id is not None and from_agent:
@@ -358,7 +367,6 @@ def _after_add(msg: dict) -> None:
             "to": msg["to"],
             "thread_id": msg.get("thread_id") or msg["id"],
             "from_agent": msg.get("from_agent"),
-            "from_role": msg.get("from_role"),
             "text": (msg.get("tldr") or msg["text"])[:80],
         })
     except Exception:  # noqa: BLE001
@@ -384,6 +392,9 @@ def add_message(
     in_reply_to: int | None = None,
     thread_id: int | None = None,
     references: list[dict] | None = None,
+    notify: list[str] | None = None,
+    request: dict | None = None,
+    answers: int | None = None,
 ) -> dict:
     """Persist a new message and wake any /wait listeners.
 
@@ -395,6 +406,7 @@ def add_message(
             data, from_agent=from_agent, from_role=from_role, to=to, text=text,
             tldr=tldr, in_reply_to=in_reply_to, thread_id=thread_id,
             references=references,
+            notify=notify, request=request, answers=answers,
         )
         _write(repo_dir, data)
     _after_add(msg)
@@ -444,6 +456,15 @@ def is_for(msg: dict, *, agent_id: str | None, role: str | None,
     counts as addressed to its own sender.
     """
     to = msg.get("to") or ""
+    context = _threads_view(threads).get(str(msg.get('thread_id')))
+    if context and context.get('visibility') == 'private' and agent_id not in (context.get('members') or {}):
+        return False
+    if agent_id and agent_id != msg.get('from_agent') and agent_id in msg.get('notify', []):
+        if to.startswith('thread:'):
+            meta = _threads_view(threads).get(to[len('thread:'):])
+            if meta and meta.get('visibility') == 'private':
+                return agent_id in (meta.get('members') or {})
+        return True
     if to.startswith("thread:"):
         if not agent_id or msg.get("from_agent") == agent_id:
             return False
@@ -779,12 +800,18 @@ def mark_read_many(repo_dir: Path, ids, agent_id: str) -> int:
     return n
 
 
-def acknowledge_many(repo_dir: Path, ids, agent_id: str, *, delivered: bool, read: bool) -> dict:
+def acknowledge_many(repo_dir: Path, ids, agent_id: str, *, delivered: bool, read: bool, role: str | None = None) -> dict:
     """Write a validated acknowledgement batch once; delivery never implies read."""
     want = set(ids)
     delivered_count = read_count = 0
     with _lock:
         data = _read(repo_dir)
+        selected = [message for message in data['messages'] if message['id'] in want]
+        if len(selected) != len(want):
+            raise KeyError('One or more messages not found')
+        if any(not can_see(message, agent_id=agent_id, role=role, threads=data['threads'])
+               or (delivered and not is_for(message, agent_id=agent_id, role=role, threads=data['threads'])) for message in selected):
+            raise PermissionError('One or more messages are not accessible for this acknowledgement')
         for message in data["messages"]:
             if message["id"] not in want:
                 continue
@@ -964,6 +991,8 @@ def create_thread(
     kind: str = "discussion",
     idea_id: int | None = None,
     references: list[dict] | None = None,
+    notify: list[str] | None = None,
+    request: dict | None = None,
 ) -> tuple[dict, dict]:
     """Create a thread and its root message atomically. Returns (meta, root).
 
@@ -999,6 +1028,7 @@ def create_thread(
                 data, from_agent=from_agent, from_role=from_role,
                 to="all" if announce else f"thread:{tid}", text=text, tldr=tldr,
                 thread_id=tid, references=references, created_at=now,
+                notify=notify, request=request,
             )
         except ValueError:
             del data["threads"][str(tid)]
@@ -1171,6 +1201,9 @@ def list_threads(
             "last_message": {"id": last["id"], "from_agent": last.get("from_agent"),
                              "from_role": last.get("from_role"), "preview": _preview(last)},
         })
+        if agent_id and not operator:
+            item['last_message'].pop('from_role', None)
+            item['last_message']['ref'] = f"msg/{last['id']}"
         out.append(item)
     out.sort(key=lambda t: t.get("last_activity") or "", reverse=True)
     return out[offset: offset + limit], len(out)
@@ -1186,6 +1219,8 @@ def _dashboard_addressing(messages: list[dict], viewer: str | None, aliases: lis
     def addressed(m: dict) -> bool:
         if m["id"] in mine:
             return False
+        if viewer in m.get('notify', []) or (is_human(viewer) and UI_USER in m.get('notify', [])):
+            return True
         if m.get("to") in {UI_USER, f"agent:{UI_USER}", viewer} - {None}:
             return True
         if m.get("in_reply_to") in mine:
@@ -1389,7 +1424,21 @@ def _compact_entry(m: dict) -> dict:
     return {
         "id": m["id"], "from_agent": m.get("from_agent"), "from_role": m.get("from_role"),
         "to": m.get("to"), "created_at": m.get("created_at"), "preview": _preview(m),
+        **{key: m[key] for key in ('request', 'notify', 'answers', 'in_reply_to', 'references', 'thread_id') if key in m},
     }
+
+
+def set_request_status(repo_dir: Path, msg_id: int, *, withdrawn: bool):
+    with _lock:
+        data = _read(repo_dir)
+        message = _find_locked(data, msg_id)
+        if not message or not message.get('request'):
+            raise KeyError(msg_id)
+        message['request'] = {**message['request'], 'withdrawn': withdrawn}
+        _write(repo_dir, data)
+        out = dict(message)
+    _thread_changed(thread_key(message))
+    return out
 
 
 def get_thread(

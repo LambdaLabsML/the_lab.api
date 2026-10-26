@@ -101,7 +101,7 @@ function apply(state: DashboardLocation, keepOverview = false) {
       overviewPlots.value = view.plots.map((plot, index) => { const { controls, ...metadata } = plot; return { ...metadata, id: `url-${index}` }; });
     }
     if (state.inbox) {
-      inboxView.value = ["for_you", "mine", "all", "saved", "replies"].includes(state.inbox.view) ? state.inbox.view as InboxView : "for_you";
+      inboxView.value = ["for_you", "mine", "all", "saved", "replies", "requests"].includes(state.inbox.view) ? state.inbox.view as InboxView : "for_you";
       conversationAudience.value = state.inbox.audience;
       inboxQuery.value = state.inbox.query;
       inboxStatus.value = ["all", "open", "closed"].includes(state.inbox.status) ? state.inbox.status as "all" | "open" | "closed" : "all";

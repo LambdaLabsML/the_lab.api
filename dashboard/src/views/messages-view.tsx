@@ -11,10 +11,11 @@ import {
   listAgents,
   sendMessage,
   updateThread,
+  updateMessageRequest,
 } from "../state/api";
 import { useLiveRefresh, useCopyToClipboard } from "../lib/hooks";
 import { routePath } from "../lib/dashboard-url";
-import type { AgentEntry, MessageEntry, ThreadMeta, InboxThread } from "../lib/types";
+import type { AgentEntry, MessageEntry, ThreadMeta, InboxThread, ResponseChecklist } from "../lib/types";
 import { Badge, EmptyState, IconButton } from "../components/ui";
 import { agentColor, registerAgents, agentInitials } from "../lib/colors";
 import { isHuman, humanDisplayName, humanIdForName } from "../lib/identity";
@@ -36,8 +37,19 @@ import { relativeTime } from "../lib/format";
 import { RichText, stripRouting } from "../components/rich-text";
 import { IdeaLink } from "../components/idea-link";
 import { ExpLink } from "../components/exp-link";
+import { MsgRef } from "../components/rich-text";
+import { ThreadBoard } from "../components/thread-board";
+import { RequestChecklist } from "../components/request-inbox";
+import { RequestComposer, targetNames, type RequestMode } from "../components/request-composer";
 
 const threadKey = (m: MessageEntry) => m.thread_id ?? m.id;
+function canAnswerRequest(request: ResponseChecklist): boolean {
+  const actor = humanIdForName(myName.value) ?? "user";
+  const target = request.responders.includes(actor) ? actor : "user";
+  return request.status === "open"
+    && request.responses.some(response => response.identity === target && response.status !== "answered")
+    && (!request.owner || request.owner === actor);
+}
 /** Grow a textarea with its content, between its CSS min and max height. */
 function autoGrow(el: HTMLTextAreaElement | null) {
   if (!el) return;
@@ -68,18 +80,18 @@ function Participant({ id }: { id: string }) {
 /** Copy a minimal, shareable link without the sender's inbox filters. */
 function MessagePermalink({ message }: { message: MessageEntry }) {
   const { copied, error, copy } = useCopyToClipboard();
-  const label = copied ? "Link copied" : error ? "Copy failed — click to retry" : `Copy link to message #${message.id}`;
+  const label = copied ? "Copied" : error ? "Copy failed — click to retry" : `Copy message link · Shift-click copies msg/${message.id}`;
   return <button
     type="button"
     class="thread-message-id"
     title={label}
     aria-label={label}
-    onClick={() => {
+    onClick={event => {
       const path = routePath({ section: "messages", thread: threadKey(message), message: message.id });
-      void copy(new URL(path, window.location.origin).href);
+      void copy(event.shiftKey ? `msg/${message.id}` : new URL(path, window.location.origin).href);
     }}
   >
-    #{message.id}<span role="status">{copied ? " · Copied" : error ? " · Copy failed" : ""}</span>
+    msg/{message.id}<span role="status">{copied ? " · Copied" : error ? " · Copy failed" : ""}</span>
   </button>;
 }
 
@@ -90,6 +102,8 @@ function MessageReferences({ message }: { message: MessageEntry }) {
       {message.references.map((ref, index) => {
         if (ref.kind === "idea") return <IdeaLink key={`idea-${ref.id}-${index}`} id={ref.id} />;
         if (ref.kind === "experiment") return <ExpLink key={`exp-${ref.id}-${index}`} label={ref.id} />;
+        if (ref.kind === "message") return <MsgRef key={`msg-${ref.id}-${index}`} id={ref.id} thread={ref.thread_id}>msg/{ref.id}</MsgRef>;
+        if (ref.kind === "thread") return <MsgRef key={`thread-${ref.id}-${index}`} id={ref.id} thread={ref.id}>thread/{ref.id}</MsgRef>;
         const href = `/api/v1/files/${ref.path.split("/").map(encodeURIComponent).join("/")}`;
         return <a key={`resource-${ref.path}-${index}`} href={href} target="_blank" rel="noopener noreferrer">↗ {ref.path}</a>;
       })}
@@ -124,6 +138,11 @@ export function MessagesView() {
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   // Phones: the reply form stays a one-line "Reply…" until focused.
   const [composeOpen, setComposeOpen] = useState(false);
+  const [newMode, setNewMode] = useState<RequestMode>("discussion");
+  const [replyMode, setReplyMode] = useState<RequestMode>("discussion");
+  const [newTargets, setNewTargets] = useState("");
+  const [replyTargets, setReplyTargets] = useState("");
+  const [answerId, setAnswerId] = useState<number | null>(null);
   // Writing needs a name (name-gate.tsx asks for one first).
   const hasName = !!(myName.value || "").trim();
   const replyBoxRef = useRef<HTMLTextAreaElement>(null);
@@ -152,7 +171,7 @@ export function MessagesView() {
     document.body.classList.toggle("thread-open", selectedThread != null);
     return () => document.body.classList.remove("thread-open");
   }, [selectedThread]);
-  useEffect(() => { setRenameDraft(null); }, [selectedThread]);
+  useEffect(() => { setRenameDraft(null); setAnswerId(null); setReplyMode("discussion"); setReplyTargets(""); }, [selectedThread]);
   useEffect(() => {
     if (threadLocation.value.message != null) focusMessageId.value = threadLocation.value.message;
   }, [selectedThread, urlMessage]);
@@ -532,11 +551,15 @@ export function MessagesView() {
           ? threadMessages.find(message => message.id === lastFocusedMessage.current) ?? threadMessages[threadMessages.length - 1]
           : undefined;
       const title = kind === "new" ? newTitle.trim() : "";
+      const mode = kind === "new" ? newMode : replyMode;
+      const targets = targetNames(kind === "new" ? newTargets : replyTargets);
+      const intent = { notify: targets, ...(mode !== "discussion" ? { request: { policy: mode, responders: targets } } : {}) };
       const sent = title
         ? (await createThread({
             title,
             text,
             tldr,
+            ...intent,
             // "All agents" announces a public thread; otherwise the chosen
             // agent / role members join it.
             announce: to === "all",
@@ -549,7 +572,7 @@ export function MessagesView() {
         : await sendMessage(
             to,
             text,
-            parent ? { thread_id: selectedThread!, in_reply_to: parent.id, tldr } : { tldr },
+            parent ? { thread_id: selectedThread!, in_reply_to: parent.id, tldr, ...intent, ...(answerId ? { answers: answerId } : {}) } : { tldr, ...intent },
           );
       registerDashboardUserMessage(sent);
       if (kind === "new") {
@@ -558,6 +581,7 @@ export function MessagesView() {
         setNewText("");
         setNewTitle("");
         setNewTldr("");
+        setNewMode("discussion"); setNewTargets("");
         setNewThreadOpen(false);
         setSelectedThread(threadKey(sent));
       } else {
@@ -567,6 +591,7 @@ export function MessagesView() {
           followNewestRef.current = true;
           setReplyText("");
           setReplyTldr("");
+          setReplyMode("discussion"); setReplyTargets(""); setAnswerId(null);
           if (afterRef.current != null) setThreadMessages([sent]);
           else setThreadMessages((old) => [...old, sent]);
           afterRef.current = null; anchorRef.current = null; setHasAfter(false);
@@ -664,6 +689,14 @@ export function MessagesView() {
       <NameGate />
       <div class="thread-layout" style={{ "--thread-list-width": `${threadListWidth.value}%` }}>
         <MessageInbox selectedId={selectedThread} agents={agents} onSelect={openInboxThread}
+          onSelectRequest={message => {
+            const thread = threadKey(message);
+            anchorRef.current = message.id; lastFocusedMessage.current = message.id; setPendingFocus(message.id);
+            setNewThreadOpen(false);
+            if (selectedThreadRef.current === thread) void loadThread(thread);
+            else setSelectedThread(thread);
+            setUrlMessage(message.id);
+          }}
           onMetadata={updateMetadata} onNew={() => {
             const open = () => { setSendError(null); setSelectedThread(null); setNewThreadOpen(true); };
             if (requireName(open)) open();
@@ -698,6 +731,7 @@ export function MessagesView() {
                   <label class="compose-field" title="Recipient"><span>To</span>{picker(newTo, setNewTo, "New thread recipient")}</label>
                   <input class="thread-compose-tldr compose-title" disabled={demo || inPerspective || !!sending} readOnly={!hasName} value={newTitle} maxLength={200} onInput={(e) => setNewTitle((e.target as HTMLInputElement).value)} placeholder="Title (optional — a shared thread agents can find and join)" />
                 </div>
+                <RequestComposer mode={newMode} setMode={setNewMode} targets={newTargets} setTargets={setNewTargets} to={newTo} text={newText} agents={agents} disabled={demo || !!sending} />
                 <input class="thread-compose-tldr compose-tldr" disabled={demo || inPerspective || !!sending} readOnly={!hasName} value={newTldr} maxLength={500} onInput={(e) => setNewTldr((e.target as HTMLInputElement).value)} placeholder="TL;DR (optional)" />
                 <textarea class="compose-text compose-text--tall" autoFocus={hasName} rows={8} disabled={demo || inPerspective || !!sending} readOnly={!hasName}
                   onFocus={(e) => { if (!requireName(() => (e.target as HTMLTextAreaElement).focus())) (e.target as HTMLTextAreaElement).blur(); }}
@@ -812,6 +846,7 @@ export function MessagesView() {
                 )}
                 </div></details>
               </div>
+              <ThreadBoard key={selectedThread} threadId={selectedThread} sourceId={threadMessages.find(message => message.id === lastFocusedMessage.current)?.id} disabled={demo || inPerspective} />
               {(threadMeta.get(selectedThread)?.summary || threadMeta.get(selectedThread)?.conclusion) && (
                 // Collapsed by default (summaries get long); the header shows
                 // what is inside plus the start of the text.
@@ -896,6 +931,10 @@ export function MessagesView() {
                       )}
                     </div>
                     <MessageBody message={m} />
+                    {m.request && <div class="thread-request"><RequestChecklist request={m.request} />
+                      {canAnswerRequest(m.request) && <button class="ui-btn" disabled={demo || !hasName} onClick={() => { setAnswerId(m.id); lastFocusedMessage.current = m.id; setComposeOpen(true); replyBoxRef.current?.focus(); }}>Answer this request</button>}
+                      {m.request.status === "open" && isMine(m) && <button class="ui-btn" disabled={demo} onClick={async () => { try { await updateMessageRequest(m.id, "withdrawn"); await loadThread(selectedThread); } catch { setSendError("Could not withdraw this request."); } }}>Withdraw</button>}
+                    </div>}
                   </li>,
                 ])}
                 {contextGaps.filter(gap => gap.before_id == null).map(renderGap)}
@@ -917,6 +956,7 @@ export function MessagesView() {
                   submit("reply");
                 }}
               >
+                {answerId != null && <div class="compose-hint">Answering msg/{answerId} <button type="button" class="ui-btn" onClick={() => setAnswerId(null)}>Cancel answer</button></div>}
                 <div class="compose-meta">
                   <label class="compose-field" title="Recipient"><span>To</span>{picker(replyTo, setReplyTo, "Reply recipient", selectedThread)}</label>
                   <input
@@ -933,6 +973,7 @@ export function MessagesView() {
                     placeholder="TL;DR (optional)"
                   />
                 </div>
+                <RequestComposer mode={replyMode} setMode={setReplyMode} targets={replyTargets} setTargets={setReplyTargets} to={replyTo} text={replyText} agents={agents} members={threadMeta.get(selectedThread)?.members} disabled={demo || !!sending} />
                 <textarea
                   ref={replyBoxRef}
                   class="compose-text"

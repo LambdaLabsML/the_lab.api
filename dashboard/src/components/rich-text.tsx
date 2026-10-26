@@ -1,4 +1,8 @@
 import { knownExperimentLabels } from "../state/references";
+import { parseLabRef, labRefPath } from "../lib/message-refs";
+import { getMessage } from "../state/api";
+import { useState } from "preact/hooks";
+import { navigateToIdea } from "../lib/navigate";
 import { navigateSection } from "../state/navigation";
 /** Safe, small Markdown renderer for messages. It always creates Preact nodes
  * and never assigns message text to innerHTML. */
@@ -8,7 +12,6 @@ import { IdeaLink } from "./idea-link";
 import { AgentPill } from "./agent-pill";
 import { allExperiments, allIdeas } from "../state/signals";
 import { agentStates, focusMessageId, showMessagePreviewById, hideMessagePreview } from "../state/agent-activity";
-import { latestMessageId } from "../state/messages";
 import { agentColor } from "../lib/colors";
 
 export function stripRouting(text: string): string {
@@ -33,26 +36,44 @@ function trimUrlPunctuation(value: string): [string, string] {
   return [value.slice(0, end), value.slice(end)];
 }
 
-/** A message reference ("msg 5510", "thread 4123", or a bare id): hover shows
+/** An explicitly typed message reference: hover shows
  *  the message, click opens it in its thread in Messages. */
-function MsgRef({ id, bare = false, children }: { id: number; bare?: boolean; children: ComponentChildren }) {
+export function MsgRef({ id, thread, children }: { id: number; thread?: number; children: ComponentChildren }) {
+  const [error, setError] = useState("");
   return (
     <a
-      class={`rt-msg${bare ? " rt-msg-bare" : ""}`}
-      href={`/messages?message=${id}`}
+      class="rt-msg"
+      href={labRefPath({ kind: "message", id, thread })}
+      title={error || `Open msg/${thread ? `${thread}/` : ""}${id}`}
       onMouseEnter={(e) => showMessagePreviewById(id, e.currentTarget as Element)}
       onMouseLeave={hideMessagePreview}
-      onClick={(e) => {
+      onClick={async (e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
         hideMessagePreview();
+        if (thread != null) {
+          try { await getMessage(`msg/${thread}/${id}`); }
+          catch { setError("This message is unavailable or belongs to another thread"); return; }
+        }
         focusMessageId.value = id;
         navigateSection("messages");
       }}
     >
       {children}
+      {error && <span role="alert"> · unavailable</span>}
     </a>
   );
+}
+
+function TypedRef({ value, children }: { value: string; children?: ComponentChildren }) {
+  const ref = parseLabRef(value)!;
+  if (ref.kind === "message") return <MsgRef id={ref.id} thread={ref.thread}>{children ?? value}</MsgRef>;
+  if (ref.kind === "thread") return <MsgRef id={ref.id} thread={ref.id}>{children ?? value}</MsgRef>;
+  return <a class="rt-link" href={labRefPath(ref)} onClick={event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigateToIdea(ref.kind === "idea" ? ref.id : Number(ref.id.split(".")[0]), ref.kind === "experiment" ? ref.id : undefined, { scrollGraph: false });
+  }}>{children ?? value}</a>;
 }
 
 // "msg 5510", "msgs 4165/4171", "messages 5843, 5847 and 5851", "thread 4123"
@@ -80,8 +101,7 @@ function entityNodes(text: string, key: { value: number }): ComponentChildren[] 
   const ideas = allIdeas.value;
   const experiments = allExperiments.value;
   const agents = agentStates.value as Record<string, unknown>;
-  const newestMsg = latestMessageId.value;
-  const token = /((?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:\/|,|&|and)\s*#?\d+)*\b|exp\/\d+\.\d+|idea\/\d+|#\d+|@[a-z][a-z0-9_-]*\b|\b\d+\.\d+\b|\b\d+\b|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,12}\b)/gi;
+  const token = /((?<![\w/])(?:msg\/(?:\d+\/)?\d+|thread\/\d+|exp\/\d+\.\d+|idea\/\d+)(?![\w/])|(?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:\/|,|&|and)\s*#?\d+)*\b|#\d+|@[a-z][a-z0-9_-]*\b|\b\d+\.\d+\b|\b\d+\b|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,12}\b)/gi;
   const out: ComponentChildren[] = [];
   let last = 0;
   const hasExperiment = (label: string) => knownExperimentLabels.value.has(label) || experiments.some((exp) => String(exp.label ?? exp.id) === label);
@@ -89,7 +109,9 @@ function entityNodes(text: string, key: { value: number }): ComponentChildren[] 
   for (let match = token.exec(text); match; match = token.exec(text)) {
     const value = match[0], lower = value.toLowerCase();
     let node: ComponentChildren | null = null;
-    if (MSG_REF.test(value)) {
+    if (parseLabRef(value)) {
+      node = <TypedRef key={`rt-${key.value++}`} value={value} />;
+    } else if (MSG_REF.test(value)) {
       if (match.index > last) out.push(text.slice(last, match.index));
       out.push(...msgRefNodes(value, key));
       last = match.index + value.length;
@@ -101,23 +123,15 @@ function entityNodes(text: string, key: { value: number }): ComponentChildren[] 
       const id = Number(value.slice(5));
       if (ideas[id]) node = <IdeaLink key={`rt-${key.value++}`} id={id} />;
     } else if (value.startsWith("#")) {
-      const id = Number(value.slice(1));
-      if (ideas[id]) node = <IdeaLink key={`rt-${key.value++}`} id={id} />;
+      node = <span key={`rt-${key.value++}`} class="rt-num">{value}</span>;
     } else if (value.startsWith("@")) {
       const agent = knownAgent(value.slice(1), agents);
       node = agent ? <span key={`rt-${key.value++}`} class="rt-mention rt-mention-known" style={{ color: agentColor(agent) }}><AgentPill id={agent} /></span>
         : <span key={`rt-${key.value++}`} class="rt-mention">{value}</span>;
     } else if (/^\d+\.\d+$/.test(value) && parseInt(value, 10) >= 100 && hasExperiment(value)) {
-      // Bare "N.M" is read as an experiment only for idea N >= 100: small
-      // decimals are almost always quantities ("20.2 s", tables of numbers).
-      node = <ExpLink key={`rt-${key.value++}`} label={value} />;
+      node = <span key={`rt-${key.value++}`} class="rt-num">{value}</span>;
     } else if (/^\d+$/.test(value)) {
-      const id = Number(value);
-      // Ideas are written #N or idea/N, so a bare number is never an idea. In
-      // the message id range it may be a bare message ref ("→ David 5843:",
-      // "(5843/5847)"): hover to check, click to open.
-      node = id >= 100 && id <= newestMsg ? <MsgRef key={`rt-${key.value++}`} id={id} bare><span class="rt-num">{value}</span></MsgRef>
-        : <span key={`rt-${key.value++}`} class="rt-num">{value}</span>;
+      node = <span key={`rt-${key.value++}`} class="rt-num">{value}</span>;
     } else if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value) || /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,12}$/i.test(value)) {
       node = <code key={`rt-${key.value++}`} class="rt-env">{value}</code>;
     }
@@ -148,11 +162,16 @@ function plainNodes(source: string, key: { value: number }): ComponentChildren[]
 
 function inlineNodes(source: string, key: { value: number }): ComponentChildren[] {
   const out: ComponentChildren[] = [];
-  const markdown = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+  const markdown = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|(?:msg|thread|idea|exp)\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
   let last = 0;
   for (let match = markdown.exec(source); match; match = markdown.exec(source)) {
     if (match.index > last) out.push(...plainNodes(source.slice(last, match.index), key));
     if (match[1] != null) {
+      if (parseLabRef(match[2])) {
+        out.push(<TypedRef key={`rt-${key.value++}`} value={match[2]}>{match[1]}</TypedRef>);
+        last = match.index + match[0].length;
+        continue;
+      }
       const href = safeHref(match[2]);
       out.push(href ? <a key={`rt-${key.value++}`} class="rt-link" href={href} target="_blank" rel="noopener noreferrer">{inlineNodes(match[1], key)}</a> : match[0]);
     } else if (match[3] != null) out.push(<code key={`rt-${key.value++}`} class="rt-code">{match[3]}</code>);

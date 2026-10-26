@@ -225,12 +225,17 @@ export interface PromptMeta {
 }
 
 export interface MessageEntry {
+  preview?: string;
+  ref?: string;
+  notify?: string[];
+  answers?: number;
+  request?: ResponseChecklist;
   /** Server-resolved personal addressing on compact notification previews. */
   addressed_to_me?: boolean;
   claim?: { message_id: number; owner: string; status: "active" | "completed"; claimed_at: string; expires_at: string | null; result_message_id?: number | null };
   id: number;
   from_agent: string | null;
-  from_role: string | null;
+  from_role?: string | null;
   /** "agent:<id>" | "role:<role>" | "all" | "user" | "thread:<id>" */
   to: string;
   text: string;
@@ -246,11 +251,32 @@ export interface MessageEntry {
     | { kind: "idea"; id: number }
     | { kind: "experiment"; id: string }
     | { kind: "resource"; path: string }
+    | { kind: "message"; id: number; thread_id?: number }
+    | { kind: "thread"; id: number }
   >;
+}
+
+export interface ResponseChecklist {
+  policy: "single" | "each";
+  responders: string[];
+  status: "open" | "answered" | "withdrawn";
+  owner?: string;
+  responses: { identity: string; status: "pending" | "claimed" | "answered"; answer_id?: number }[];
+}
+export interface ResponseSpec { policy: "single" | "each"; responders?: string[] }
+export interface ThreadStateEntry {
+  id: string; category: "decision" | "item" | "pin"; text: string;
+  owner?: string; status: "open" | "done" | "superseded"; source_message_id?: number;
+  ref?: string; updated_at: string; updated_by: string;
+}
+export interface ThreadState {
+  version: number; entries: ThreadStateEntry[];
+  history?: { version: number; entry: ThreadStateEntry; previous: ThreadStateEntry | null }[];
 }
 
 /** Thread metadata (GET /api/v1/threads). A thread id is its root message id. */
 export interface ThreadMeta {
+  members?: { agent_id: string; muted?: boolean }[];
   id: number;
   title: string;
   visibility: "public" | "private";

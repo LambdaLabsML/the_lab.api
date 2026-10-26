@@ -1,6 +1,8 @@
 """The Lab — Experiment Management API."""
 from __future__ import annotations
 
+from .message_coordination import agent_message
+
 import asyncio
 import base64
 import json as _json
@@ -665,7 +667,7 @@ def build_notifications(request) -> list[dict]:
                 REPO_DIR, agent_id=agent_id, role=role, limit=_NOTIF_MESSAGE_LIMIT,
             )
             for idx, m in enumerate(unread):
-                origin = str(m.get("from_role") or m.get("from_agent") or "system")[:64]
+                origin = str(m.get("from_agent") or "system")[:64]
                 text = m.get("tldr") or m.get("text") or ""
                 truncated = len(text) > 60
                 snippet = text[:60].rstrip()
@@ -1420,7 +1422,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
             init_notifs = []
         init_frame = {
             "type": "init",
-            "messages": init_unread,
+            "messages": [agent_message(m) for m in init_unread],
             "notifications": init_notifs,
         }
         if cursor is not None:
@@ -1442,7 +1444,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
                     if unread:
                         await websocket.send_json({
                             "type": "message",
-                            "messages": unread,
+                            "messages": [agent_message(m) for m in unread],
                         })
                 elif etype.startswith("experiment_"):
                     # M3 fold-in: forward experiment lifecycle events to the
@@ -1498,7 +1500,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
                     pending_messages = await _asyncio.to_thread(_fetch_deliver)
                     if pending_messages:
                         await websocket.send_json({
-                            "type": "message", "messages": pending_messages,
+                            "type": "message", "messages": [agent_message(m) for m in pending_messages],
                         })
                 try:
                     agents_mod.note_message_poll(REPO_DIR, agent_id)

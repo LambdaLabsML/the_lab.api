@@ -1,6 +1,8 @@
 """Experiment subprocess runner."""
 from __future__ import annotations
 
+from .message_coordination import agent_message
+
 import asyncio
 import json
 import logging
@@ -2088,7 +2090,7 @@ class ExperimentRunner:
                         running = [e for e in running if e.get("idea_id") == idea_id]
                     return {
                         "event": "message",
-                        "messages": unread,
+                        "messages": [agent_message(m) for m in unread],
                         "running": [e["id"] for e in running],
                     }
 

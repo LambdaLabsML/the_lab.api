@@ -26,8 +26,12 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from .. import agents as agents_mod
 from .. import messages as messages_mod
 from .. import message_claims
+from .. import message_coordination as coordination
+from .. import thread_state
+from ..message_refs import message_id as parse_message_id, handles, prose
 from ..deps import REPO_DIR, store
 from ..schemas import DashboardConversationQuery, DashboardInboxQuery, MessageRequest, MessageClaimRequest, MessageAckRequest, ThreadCreateRequest, ThreadMembersRequest, ThreadUpdateRequest
+from ..schemas import MessageReadRequest, RequestUpdate, ThreadStateUpdate
 from typing import Literal
 
 
@@ -68,6 +72,88 @@ def _as_user(request: Request, agent_id: str | None, as_user: str | None) -> str
     if not as_user or not _is_dashboard_user_sender(request, agent_id):
         return None
     return messages_mod.human_id(as_user)
+
+
+def _message_ref(value, request=None):
+    try:
+        ident, thread = parse_message_id(value)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    message = messages_mod.get_message(REPO_DIR, ident)
+    if message is None:
+        raise HTTPException(404, 'Message not found')
+    if request is not None:
+        actor, role = _resolve_sender(request)
+        if not _is_operator(request) and not messages_mod.can_see(message, agent_id=actor, role=role):
+            raise HTTPException(403, 'Message is not accessible')
+    if thread is not None and messages_mod.thread_key(message) != thread:
+        raise HTTPException(400, f'msg/{thread}/{ident} does not belong to thread/{thread}')
+    return message
+
+
+def _addressing(req, text, to, sender, request, *, members=None, visibility=None, thread_id=None):
+    """Resolve a frozen audience; mentions never grant private-thread access."""
+    roster = agents_mod.list_agents(REPO_DIR)
+    identities = {entry['agent_id']: entry['agent_id'] for entry in roster}
+    for human in messages_mod.list_humans(REPO_DIR, agent_id=sender, operator=_is_operator(request)):
+        if human.get('name'):
+            identities.setdefault(human['name'], human['id'])
+    meta = messages_mod.thread_meta(REPO_DIR, thread_id) if thread_id is not None else None
+    if to.startswith('thread:'):
+        meta = messages_mod.thread_meta(REPO_DIR, int(to.split(':')[1])) or {}
+        audience = {identity for identity, member in meta.get('members', {}).items() if not member.get('muted')}
+    elif to == 'all':
+        audience = {entry['agent_id'] for entry in roster}
+    elif to.startswith('role:'):
+        audience = {entry['agent_id'] for entry in roster if entry.get('role') == to[5:]}
+    elif to.startswith('agent:'):
+        audience = {to[6:]}
+    elif to == 'thread':
+        audience = set(members or [])
+    else:
+        audience = {to}
+    private_members = set((meta or {}).get('members', {})) if meta else set(members or []) | {sender}
+    private = (meta or {}).get('visibility', visibility) == 'private'
+    if private and not audience <= private_members:
+        raise ValueError('Private thread recipients must already be members')
+    def identity(value):
+        value = value.strip().removeprefix('@').removeprefix('agent:')
+        value = identities.get(value, value)
+        if not re.fullmatch(r'[a-zA-Z0-9_-]+|user:[a-z0-9][a-z0-9_-]{0,31}', value):
+            raise ValueError('Use an agent ID or user:<name> for a recipient')
+        if private and value not in private_members:
+            raise ValueError(f'{value} is not a member of this private thread; invite them before addressing them')
+        return value
+    explicit = {identity(value) for value in req.notify}
+    for match in re.finditer(r'(?<![\w@])@([a-zA-Z0-9_-]+)\b', prose(text)):
+        name = match[1]
+        if name in identities and (not private or identities[name] in private_members):
+            explicit.add(identities[name])
+    responders = None
+    if req.request:
+        responders = {identity(value) for value in req.request.responders} if req.request.responders else audience | explicit
+        responders.discard(sender)
+        if not responders:
+            raise ValueError('A request needs at least one responder; select recipients or name responders explicitly')
+        if private and not responders <= private_members:
+            raise ValueError('Request responders must already belong to this private thread')
+        explicit.update(responders)
+    explicit.discard(sender)
+    audience = (audience | explicit) - {sender}
+    spec = {'policy': req.request.policy, 'responders': sorted(responders)} if req.request else None
+    return sorted(explicit), spec, sorted(audience)
+
+
+def _answer_claim(question, actor):
+    if not actor or not coordination.responder_identity(question, actor):
+        raise HTTPException(403, 'Only a named responder can answer this request')
+    if question['request'].get('withdrawn'):
+        raise HTTPException(409, 'This request was withdrawn')
+    outcome = message_claims.change_claim(REPO_DIR, question['id'], owner=actor,
+        scope=coordination.claim_scope(question, actor))
+    if not outcome['acquired']:
+        raise HTTPException(409, detail={'message': 'This answer is already owned or completed', 'claim': outcome['claim']})
+    return outcome
 
 
 @router.post("/api/v1/messages", status_code=201)
@@ -112,8 +198,11 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
         from_agent = from_role = messages_mod.UI_USER
     try:
         parent = None
+        answer = _message_ref(req.answers, request) if req.answers is not None else None
+        if answer and not answer.get('request'):
+            raise ValueError('answers must refer to a message with a request')
         if req.in_reply_to is not None:
-            parent = messages_mod.get_message(REPO_DIR, req.in_reply_to)
+            parent = _message_ref(req.in_reply_to)
             if not parent:
                 raise ValueError(f"parent message {req.in_reply_to} not found")
             # An identified admin is still an agent for message visibility.
@@ -124,6 +213,10 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
                 parent, agent_id=from_agent, role=from_role,
             ):
                 raise ValueError("you cannot reply to a message you cannot see")
+        if answer:
+            if parent and messages_mod.thread_key(parent) != messages_mod.thread_key(answer):
+                raise ValueError('An answer must be posted in its request thread')
+            parent = parent or answer
         thread_id = req.thread_id
         if req.to and req.to.startswith("thread:"):
             addressed = int(req.to[len("thread:"):]) if req.to[len("thread:"):].isdigit() else None
@@ -156,7 +249,13 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
         # A tldr-only post (no separate body) falls back to the tldr for
         # mention-scanning too, matching what add_message will store.
         effective_text = (req.text or "").strip() or (req.tldr or "").strip()
-        references = _merge_references(_validate_references(req.references), effective_text)
+        references = _merge_references(_validate_references(req.references, request), effective_text, request)
+        notify, question, audience = _addressing(req, effective_text + '\n' + (req.tldr or ''),
+            f'thread:{thread_id}' if to == 'thread' else to, from_agent, request, thread_id=thread_id)
+        if answer:
+            if not effective_text:
+                raise ValueError('An answer needs text or a summary')
+            _answer_claim(answer, from_agent)
         warnings = []
         if len((req.tldr or "").strip()) > messages_mod.TLDR_MAX_LENGTH:
             warnings.append(
@@ -169,10 +268,17 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
             to=to,
             text=req.text,
             tldr=req.tldr,
-            in_reply_to=req.in_reply_to,
+            in_reply_to=parent['id'] if parent else None,
             thread_id=thread_id,
             references=references,
+            notify=notify, request=question, answers=answer['id'] if answer else None,
         )
+        if answer:
+            # Claims persist synchronously; their answer must reach disk first.
+            messages_mod.flush()
+            message_claims.change_claim(REPO_DIR, answer['id'], owner=from_agent, action='complete',
+                result_message_id=msg['id'], scope=coordination.claim_scope(answer, from_agent))
+            messages_mod._thread_changed(messages_mod.thread_key(answer))
     except ValueError as e:
         raise HTTPException(400, str(e))
     # add_message already broadcasts an (enriched) message_received event via
@@ -180,17 +286,18 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
     # lines, so we no longer do it.
     # Store objects are cached mutable dictionaries: never add response-only
     # state to one or it would silently persist on the next unrelated write.
-    out = {**msg, "recipients": _recipient_listening(msg["to"])}
+    out = {**coordination.enrich(REPO_DIR, [msg])[0], "recipients": _recipient_listening(msg["to"]), 'audience': audience}
     hints = _send_hints(msg)
     if hints:
         out["hints"] = hints
     if warnings:
         out["warnings"] = warnings
-    return _message_ack(out) if view == "ack" else out
+    out = _message_ack(out) if view == "ack" else out
+    return coordination.agent_message(out) if getattr(request.state, 'agent_id', None) else out
 
 
 def _message_ack(message: dict) -> dict:
-    return {**{key: message[key] for key in ("id", "to", "created_at", "recipients", "warnings", "hints") if key in message},
+    return {**{key: message[key] for key in ("id", "ref", "to", "created_at", "audience", "warnings", "hints", "request") if key in message},
             "thread_id": messages_mod.thread_key(message)}
 
 
@@ -225,16 +332,29 @@ _IDEA_MENTION = re.compile(r"\bideas?[\s/#:]*(\d+)\b(?!\.\d)", re.IGNORECASE)
 _MAX_AUTO_REFERENCES = 10
 
 
-def _merge_references(explicit: list[dict], text: str) -> list[dict]:
+def _merge_references(explicit: list[dict], text: str, request: Request = None) -> list[dict]:
     """Explicit references plus validated mentions found in *text*, deduped."""
     out = list(explicit)
     seen = {(r["kind"], str(r.get("id", r.get("path")))) for r in out}
     found: list[tuple[str, str]] = []
-    for m in _EXP_MENTION.finditer(text or ""):
+    for reference in handles(text):
+        if reference['kind'] in {'message', 'thread'}:
+            try:
+                validated = _validate_references([reference], request)[0]
+            except HTTPException as error:
+                if error.status_code == 400:
+                    raise
+                continue
+            except ValueError:
+                continue
+            key = (validated['kind'], str(validated['id']))
+            if key not in seen and len(out) - len(explicit) < _MAX_AUTO_REFERENCES:
+                out.append(validated); seen.add(key)
+    for m in _EXP_MENTION.finditer(prose(text)):
         found.append(("experiment", m.group(1)))
-    for m in _IDEA_MENTION.finditer(text or ""):
+    for m in _IDEA_MENTION.finditer(prose(text)):
         found.append(("idea", m.group(1)))
-    added = 0
+    added = len(out) - len(explicit)
     for kind, ident in found:
         if (kind, ident) in seen or added >= _MAX_AUTO_REFERENCES:
             continue
@@ -283,14 +403,33 @@ def _send_hints(msg: dict) -> list[str]:
     return hints
 
 
-def _validate_references(references: list[dict]) -> list[dict]:
+def _validate_references(references: list[dict], request: Request = None) -> list[dict]:
     """Validate compact handles; messages never accept uploaded/blob content."""
     out: list[dict] = []
     for ref in references:
         if not isinstance(ref, dict) or "data" in ref or "content" in ref:
             raise ValueError("references must be handles, not uploaded content")
         kind = ref.get("kind") or ref.get("type")
-        if kind == "idea":
+        if kind == 'message':
+            raw = ref.get('id')
+            if ref.get('thread_id') is not None:
+                raw = f"msg/{ref['thread_id']}/{raw}"
+            message = _message_ref(raw, request)
+            out.append({'kind': 'message', 'id': message['id'], 'thread_id': messages_mod.thread_key(message)})
+        elif kind == 'thread':
+            raw = str(ref.get('id', '')).removeprefix('thread/')
+            if not raw.isdigit() or int(raw) < 1:
+                raise ValueError('Use a positive thread ID or thread/<id>')
+            ident = int(raw)
+            meta = messages_mod.thread_meta(REPO_DIR, ident)
+            if not meta:
+                raise ValueError('Referenced thread is unavailable')
+            if request:
+                actor, role = _resolve_sender(request)
+                if not messages_mod.thread_visible(REPO_DIR, ident, agent_id=actor, role=role, operator=_is_operator(request)):
+                    raise ValueError('Referenced thread is unavailable')
+            out.append({'kind': 'thread', 'id': ident})
+        elif kind == "idea":
             ident = ref.get("id", ref.get("idea_id"))
             if not isinstance(ident, int) or not store.get_idea(ident):
                 raise ValueError("referenced idea does not exist")
@@ -313,7 +452,7 @@ def _validate_references(references: list[dict]) -> list[dict]:
             # turn a useful in-repo symlink handle into its opaque target.
             out.append({"kind": "resource", "path": path})
         else:
-            raise ValueError("reference kind must be idea, experiment, or resource")
+            raise ValueError("reference kind must be message, thread, idea, experiment, or resource")
     return out
 
 
@@ -478,9 +617,11 @@ def list_messages(
         if ids:
             messages_mod.mark_delivered_many(REPO_DIR, ids, agent_id)
 
-    shown = _with_claims(page)
+    shown = _with_claims(page, request)
     if fields == "tldr":
         shown = [_message_preview(message) for message in shown]
+        if agent_id:
+            shown = [coordination.agent_message(message) for message in shown]
     result = {"messages": shown, "total": total, "limit": limit, "offset": offset}
     if after_id is not None:
         result.update(next_after_id=page[-1]["id"] if page else after_id, has_more=offset + len(page) < total)
@@ -495,15 +636,19 @@ def acknowledge_messages(req: MessageAckRequest, request: Request):
         raise HTTPException(400, "X-Agent-Id required")
     if not (req.delivered or req.read):
         raise HTTPException(400, "set delivered and/or read explicitly")
-    requested = set(req.ids)
-    all_messages, _ = messages_mod.list_messages(REPO_DIR, limit=None)
-    selected = {message["id"]: message for message in all_messages if message["id"] in requested}
-    if len(selected) != len(requested):
-        raise HTTPException(404, "one or more messages not found")
-    for message in selected.values():
-        if not messages_mod.can_see(message, agent_id=agent_id, role=role) or (req.delivered and not messages_mod.is_for(message, agent_id=agent_id, role=role)):
-            raise HTTPException(403, "one or more messages are not accessible for this acknowledgement")
-    return messages_mod.acknowledge_many(REPO_DIR, requested, agent_id, delivered=req.delivered, read=req.read)
+    requested = {_message_ref(value, request)['id'] for value in req.ids}
+    try:
+        return messages_mod.acknowledge_many(REPO_DIR, requested, agent_id, role=role, delivered=req.delivered, read=req.read)
+    except KeyError:
+        raise HTTPException(404, 'One or more messages not found') from None
+    except PermissionError as error:
+        raise HTTPException(403, str(error)) from None
+
+
+@router.post('/api/v1/messages/read')
+def mark_messages_read(req: MessageReadRequest, request: Request):
+    """Mark a list of messages read atomically. Accept numeric IDs and msg/ handles."""
+    return acknowledge_messages(MessageAckRequest(ids=req.ids, read=True), request)
 
 
 def _caller(request: Request) -> tuple[str | None, str | None, bool]:
@@ -584,16 +729,18 @@ def search_messages(
         REPO_DIR, agent_id=agent_id, role=role, operator=operator, q=q,
         from_agent=from_agent, thread_id=thread_id, ref=ref, limit=limit, offset=offset,
     )
-    return {"results": [_message_preview(message) for message in results] if fields == "tldr" else results, "total": total, "limit": limit, "offset": offset}
+    shown = [_message_preview(message) for message in results] if fields == "tldr" else results
+    if agent_id:
+        shown = [coordination.agent_message(message) for message in shown]
+    return {"results": shown, "total": total, "limit": limit, "offset": offset}
 
 
-def _with_claims(messages: list[dict]) -> list[dict]:
-    claims = message_claims.list_claims(REPO_DIR)
-    return [{**message, "claim": claims[str(message["id"])]} if str(message["id"]) in claims else dict(message) for message in messages]
+def _with_claims(messages: list[dict], request: Request = None) -> list[dict]:
+    return coordination.enrich(REPO_DIR, messages, agent=bool(request and getattr(request.state, 'agent_id', None)))
 
 
-@router.post("/api/v1/messages/{msg_id}/claim")
-def claim_message(msg_id: int, req: MessageClaimRequest, request: Request):
+@router.post("/api/v1/messages/{msg_id:path}/claim")
+def claim_message(msg_id: str, req: MessageClaimRequest, request: Request):
     """Atomically claim the direct answer to one message, without blocking discussion.
 
     First caller wins; concurrent/repeated callers receive acquired=false and
@@ -604,19 +751,33 @@ def claim_message(msg_id: int, req: MessageClaimRequest, request: Request):
     claim after posting the answer, or release it when yielding.
     """
     agent_id, role, operator = _caller(request)
-    if not agent_id and not (operator and req.action == "release"):
+    try:
+        actor = _as_user(request, agent_id, req.as_user) or agent_id
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    if not actor and not (operator and req.action == "release"):
         raise HTTPException(403, "claiming requires a registered agent (X-Agent-Id)")
     if agent_id and not agents_mod.lookup_agent(REPO_DIR, agent_id):
         raise HTTPException(403, "claiming requires a registered agent")
-    message = messages_mod.get_message(REPO_DIR, msg_id)
+    message = _message_ref(msg_id)
+    msg_id = message['id']
     if not message or not messages_mod.thread_visible(REPO_DIR, messages_mod.thread_key(message), agent_id=agent_id, role=role, operator=operator):
         raise HTTPException(404, "message not found")
+    spec = message.get('request')
+    if spec and req.action != 'release':
+        if spec.get('withdrawn'):
+            raise HTTPException(409, 'This request was withdrawn')
+        if not coordination.responder_identity(message, actor):
+            raise HTTPException(403, 'Only a named responder can claim this request')
+        if req.action == 'complete' and req.result_message_id is None:
+            raise HTTPException(400, 'Completing a request requires result_message_id linking to the answer')
     if req.result_message_id is not None:
         result = messages_mod.get_message(REPO_DIR, req.result_message_id)
-        if req.action != "complete" or not result or messages_mod.thread_key(result) != messages_mod.thread_key(message) or result.get("from_agent") != agent_id:
+        if req.action != "complete" or not result or messages_mod.thread_key(result) != messages_mod.thread_key(message) or result.get("from_agent") != actor:
             raise HTTPException(400, "result_message_id must be your answer in the same thread, used with complete")
-    outcome = message_claims.change_claim(REPO_DIR, msg_id, owner=agent_id or "user",
-        action=req.action, ttl_seconds=req.ttl_seconds, result_message_id=req.result_message_id, operator=operator)
+    outcome = message_claims.change_claim(REPO_DIR, msg_id, owner=actor or "user",
+        action=req.action, ttl_seconds=req.ttl_seconds, result_message_id=req.result_message_id, operator=operator,
+        scope=coordination.claim_scope(message, actor))
     if outcome["changed"]:
         from .. import ws as ws_mod
         ws_mod.broadcaster.broadcast_soon({"type": "message_claim_changed", "message_id": msg_id,
@@ -624,29 +785,95 @@ def claim_message(msg_id: int, req: MessageClaimRequest, request: Request):
     return outcome
 
 
-@router.get("/api/v1/messages/{msg_id}")
-def get_message(msg_id: int, request: Request):
-    """Fetch one message for a dashboard deep link without changing state."""
-    msg = messages_mod.get_message(REPO_DIR, msg_id)
-    if msg is None:
-        raise HTTPException(404, f"message {msg_id} not found")
+@router.get('/api/v1/messages/requests')
+def list_message_requests(request: Request, scope: Literal['mine', 'created', 'all'] = 'mine',
+                          status: Literal['open', 'answered', 'withdrawn', 'all'] = 'open',
+                          thread_id: int | None = None, as_user: str | None = None,
+                          limit: int = Query(default=30, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    """Pending response checklist. mine=needs my answer; created=my outgoing questions.
+
+    Reading, delivery and ordinary replies do not answer or claim a request.
+    Use answers=<request ID> when posting the actual answer, or complete a claim.
+    """
+    actor, role, operator = _caller(request)
+    try:
+        viewer = _as_user(request, actor, as_user) or actor or messages_mod.UI_USER
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    rows, _ = messages_mod.list_messages(REPO_DIR, limit=None)
+    claims = message_claims.list_claims(REPO_DIR)
+    found = []
+    for message in rows:
+        spec = message.get('request')
+        if not spec or (thread_id is not None and messages_mod.thread_key(message) != thread_id):
+            continue
+        if not operator and not messages_mod.can_see(message, agent_id=actor, role=role):
+            continue
+        view = coordination.request_view(message, claims)
+        if status != 'all' and view['status'] != status:
+            continue
+        if scope == 'created' and message.get('from_agent') != viewer:
+            continue
+        if scope == 'mine':
+            mine = [response for response in view['responses'] if response['identity'] == coordination.responder_identity(message, viewer)]
+            if not mine:
+                continue
+            if status == 'open' and (mine[0]['status'] == 'answered' or (view.get('owner') and view['owner'] != viewer)):
+                continue
+        compact = messages_mod._compact_entry(message)
+        compact.update(thread_id=messages_mod.thread_key(message), request=view, ref=f"msg/{message['id']}")
+        found.append(coordination.agent_message(compact) if actor else compact)
+    page = found[offset:offset + limit]
+    titles = {}
+    for row in page:
+        tid = row['thread_id']
+        if tid not in titles:
+            titles[tid] = (messages_mod.thread_meta(REPO_DIR, tid) or {}).get('title', '')
+        row['thread_title'] = titles[tid]
+    return {'requests': page, 'total': len(found), 'limit': limit, 'offset': offset}
+
+
+@router.get('/api/v1/msg/{msg_id:path}', include_in_schema=False)
+@router.get("/api/v1/messages/{msg_id:path}")
+def get_message(msg_id: str, request: Request):
+    """Read a message by ID, msg/<id>, or msg/<thread>/<id>. IDs are Lab-global.
+
+    Human-writable aliases: /api/v1/msg/27149 and /api/v1/msg/6463/27149.
+    Contextual handles are checked against the message's actual thread.
+    """
+    if re.fullmatch(r'\d+/\d+', str(msg_id)):
+        msg_id = 'msg/' + str(msg_id)
+    msg = _message_ref(msg_id, request)
     agent_id, role = _resolve_sender(request)
     if not _is_operator(request) and not messages_mod.can_see(
         msg, agent_id=agent_id, role=role,
     ):
         raise HTTPException(403, "you cannot see this message")
-    return _with_claims([msg])[0]
+    return _with_claims([msg], request)[0]
 
 
-@router.post("/api/v1/messages/{msg_id}/read")
-def mark_message_read(msg_id: int, request: Request):
+@router.patch('/api/v1/messages/{msg_id}/request')
+def update_message_request(msg_id: int, req: RequestUpdate, request: Request):
+    message = _message_ref(msg_id, request)
+    if not message.get('request'):
+        raise HTTPException(404, 'Request not found')
+    actor, _ = _resolve_sender(request)
+    if not _is_operator(request) and message.get('from_agent') != actor:
+        raise HTTPException(403, 'Only the requester or operator can withdraw or reopen a request')
+    changed = messages_mod.set_request_status(REPO_DIR, msg_id, withdrawn=req.status == 'withdrawn')
+    return _with_claims([changed], request)[0]
+
+
+@router.post("/api/v1/messages/{msg_id:path}/read")
+def mark_message_read(msg_id: str, request: Request):
     """Mark a message as read by the calling agent. Idempotent."""
     agent_id, _ = _resolve_sender(request)
     if not agent_id:
         raise HTTPException(
             400, "X-Agent-Id required so the server knows who is reading."
         )
-    msg = messages_mod.get_message(REPO_DIR, msg_id)
+    msg = _message_ref(msg_id)
+    msg_id = msg['id']
     if msg is None:
         raise HTTPException(404, f"message {msg_id} not found")
     _, role = _resolve_sender(request)
@@ -656,13 +883,14 @@ def mark_message_read(msg_id: int, request: Request):
     return {"status": "ok", "id": msg_id}
 
 
-@router.post("/api/v1/messages/{msg_id}/delivered")
-def mark_message_delivered(msg_id: int, request: Request):
+@router.post("/api/v1/messages/{msg_id:path}/delivered")
+def mark_message_delivered(msg_id: str, request: Request):
     """Acknowledge receipt without marking a message read."""
     agent_id, role = _resolve_sender(request)
     if not agent_id:
         raise HTTPException(400, "X-Agent-Id required.")
-    msg = messages_mod.get_message(REPO_DIR, msg_id)
+    msg = _message_ref(msg_id)
+    msg_id = msg['id']
     if msg is None:
         raise HTTPException(404, f"message {msg_id} not found")
     if not messages_mod.is_for(msg, agent_id=agent_id, role=role):
@@ -732,17 +960,22 @@ def create_thread(req: ThreadCreateRequest, request: Request, view: Literal["ful
     agent_id, role, operator = _caller(request)
     try:
         as_user = _as_user(request, agent_id, req.as_user)
-        references = _merge_references(_validate_references(req.references), req.text)
+        references = _merge_references(_validate_references(req.references, request), req.text, request)
     except ValueError as e:
         raise HTTPException(400, str(e))
     creator = as_user or agent_id or messages_mod.UI_USER
     creator_role = as_user or (role if agent_id else messages_mod.UI_USER)
+    try:
+        notify, question, audience = _addressing(req, req.text + '\n' + (req.tldr or ''),
+            'all' if req.announce else 'thread', creator, request, members=req.members, visibility=req.visibility)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
     meta, root = _thread_errors(
         messages_mod.create_thread, REPO_DIR, from_agent=creator, from_role=creator_role,
         title=req.title, text=req.text, tldr=req.tldr, visibility=req.visibility,
-        members=req.members, announce=req.announce, references=references,
+        members=req.members, announce=req.announce, references=references, notify=notify, request=question,
     )
-    out = {"thread": meta, "message": {**root, "recipients": _recipient_listening(root["to"])}}
+    out = {"thread": meta, "message": {**_with_claims([root], request)[0], "audience": audience}}
     hints = []
     unknown = [a for a in req.members
                if not messages_mod.is_human(a) and not agents_mod.lookup_agent(REPO_DIR, a)]
@@ -809,7 +1042,7 @@ def dashboard_conversation(thread_id: int, req: DashboardConversationQuery, requ
         operator=True, audience=req.audience, viewer=viewer, sent_ids=set(req.sent_ids),
         before_id=req.before_id, after_id=req.after_id, around_id=req.around_id, limit=req.limit, context=req.context,
     )
-    out["messages"] = _with_claims(out["messages"])
+    out["messages"] = _with_claims(out["messages"], request)
     return out
 
 
@@ -842,6 +1075,59 @@ def list_threads(
         q=q, status=status, mine=mine, kind=kind, limit=limit, offset=offset,
     )
     return {"threads": threads, "total": total, "limit": limit, "offset": offset}
+
+
+def _board_access(thread_id, request, *, editing=False, as_user=None):
+    actor, role, operator = _caller(request)
+    try:
+        if not messages_mod.thread_visible(REPO_DIR, thread_id, agent_id=actor, role=role, operator=operator):
+            raise HTTPException(403, 'Thread is not accessible')
+    except KeyError:
+        raise HTTPException(404, 'Thread not found') from None
+    meta = messages_mod.thread_meta(REPO_DIR, thread_id)
+    if editing and not operator and actor not in meta.get('members', {}):
+        raise HTTPException(403, 'Join the thread before editing its state')
+    try:
+        return _as_user(request, actor, as_user) or actor or messages_mod.UI_USER
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+
+
+@router.get('/api/v1/threads/{thread_id}/state')
+def get_thread_state(thread_id: int, request: Request, history: bool = False):
+    """Current decisions, open items and pins. Versioned entries cite source messages.
+
+    history=true includes the latest 100 edits; durable history is retained.
+    """
+    _board_access(thread_id, request)
+    return thread_state.read(REPO_DIR, thread_id, history=history)
+
+
+@router.patch('/api/v1/threads/{thread_id}/state')
+def update_thread_state(thread_id: int, req: ThreadStateUpdate, request: Request):
+    """Edit one board entry using expected_version. Concurrent stale edits return 409.
+
+    Entries are decision, item (owner/status), or pin (a named source/artifact).
+    Original messages are unchanged. Read state and response ownership are separate.
+    """
+    actor = _board_access(thread_id, request, editing=True, as_user=req.as_user)
+    source = _message_ref(req.source_message_id, request) if req.source_message_id is not None else None
+    if source and messages_mod.thread_key(source) != thread_id:
+        raise HTTPException(400, 'The source message must belong to this thread')
+    if not req.text.strip():
+        raise HTTPException(400, 'State text cannot be blank')
+    try:
+        result = thread_state.update(REPO_DIR, thread_id, expected_version=req.expected_version,
+            actor=actor, category=req.category, text=req.text.strip(), entry_id=req.entry_id,
+            owner=req.owner, status=req.status, source_message_id=source['id'] if source else None, ref=req.ref)
+    except thread_state.Conflict as error:
+        raise HTTPException(409, detail={'message': str(error), 'state': error.state}) from None
+    except KeyError:
+        raise HTTPException(404, 'State entry not found') from None
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    messages_mod._thread_changed(thread_id)
+    return result
 
 
 @router.get("/api/v1/threads/{thread_id}")
@@ -903,7 +1189,7 @@ def get_thread(
                and messages_mod.is_for(m, agent_id=agent_id, role=role)]
         if ids:
             messages_mod.mark_delivered_many(REPO_DIR, ids, agent_id)
-    out["messages"] = _with_claims(out["messages"])
+    out["messages"] = _with_claims(out["messages"], request)
     return out
 
 

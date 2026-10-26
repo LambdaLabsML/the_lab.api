@@ -443,8 +443,8 @@ export function getThreadTitle(threadId: number): Promise<string | null> {
   return p;
 }
 
-export async function getMessage(id: number): Promise<MessageEntry> {
-  return fetchJson<MessageEntry>(`/api/v1/messages/${id}`);
+export async function getMessage(id: number | string): Promise<MessageEntry> {
+  return fetchJson<MessageEntry>(`/api/v1/messages/${encodeURIComponent(id)}`);
 }
 
 /** POST /api/v1/messages — send a message to agents. Identifies this
@@ -452,7 +452,7 @@ export async function getMessage(id: number): Promise<MessageEntry> {
 export async function sendMessage(
   to: string,
   text: string,
-  options: Pick<MessageEntry, "thread_id" | "in_reply_to" | "tldr"> = {},
+  options: Pick<MessageEntry, "thread_id" | "in_reply_to" | "tldr" | "notify" | "answers"> & { request?: import("../lib/types").ResponseSpec } = {},
 ): Promise<MessageEntry> {
   return fetchJson<MessageEntry>("/api/v1/messages", {
     method: "POST",
@@ -561,6 +561,8 @@ export async function createThread(body: {
   members?: string[];
   announce?: boolean;
   visibility?: "public" | "private";
+  notify?: string[];
+  request?: import("../lib/types").ResponseSpec;
 }): Promise<{ thread: ThreadMeta; message: MessageEntry }> {
   return fetchJson("/api/v1/threads", {
     method: "POST",
@@ -822,4 +824,21 @@ export async function getThreadContext(id: number, gap: Pick<ThreadGap, "after_i
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...gap, context: true, limit: 3, ...asUserBody() }),
   });
+}
+
+export function getThreadState(id: number, history = false): Promise<import("../lib/types").ThreadState> {
+  return fetchJson(`/api/v1/threads/${id}/state?history=${history}`);
+}
+
+export function updateThreadState(id: number, change: Omit<import("../lib/types").ThreadStateEntry, "id" | "updated_at" | "updated_by"> & { entry_id?: string; expected_version: number }): Promise<import("../lib/types").ThreadState> {
+  return fetchJson(`/api/v1/threads/${id}/state`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...change, ...asUserBody() }) });
+}
+
+export function getMessageRequests(scope: "mine" | "created" | "all", status: "open" | "answered" | "withdrawn" | "all", offset = 0): Promise<{ requests: (MessageEntry & { thread_title: string })[]; total: number }> {
+  const query = new URLSearchParams({ scope, status, offset: String(offset), limit: "30", ...asUserBody() });
+  return fetchJson(`/api/v1/messages/requests?${query}`);
+}
+
+export function updateMessageRequest(id: number, status: "open" | "withdrawn"): Promise<MessageEntry> {
+  return fetchJson(`/api/v1/messages/${id}/request`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, ...asUserBody() }) });
 }

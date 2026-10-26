@@ -31,6 +31,15 @@ class McpMessageSchemaTests(unittest.TestCase):
     def setUp(self):
         self.tools = _build_tools()
 
+    def test_coordination_tools_and_nested_request_schema_are_discoverable(self):
+        for name in ('list_message_requests', 'mark_messages_read', 'get_thread_state', 'update_thread_state', 'update_message_request'):
+            self.assertIn(name, self.tools)
+        request = self.tools['send_message']['inputSchema']['properties']['request']
+        self.assertIn('policy', request['properties'])
+        self.assertEqual(set(request['properties']['policy']['enum']), {'single', 'each'})
+        self.assertIn('responders', request['properties'])
+        self.assertEqual(self.tools['get_message']['inputSchema']['properties']['msg_id']['type'], 'string')
+
     def test_send_message_body_fields_all_have_descriptions(self):
         props = self.tools["send_message"]["inputSchema"]["properties"]
         for field in ("to", "text", "tldr", "in_reply_to", "thread_id", "references"):

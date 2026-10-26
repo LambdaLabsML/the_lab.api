@@ -143,6 +143,9 @@ INCLUDE = {
     # Notifications + inter-agent messaging
     ("get",  "/api/v1/notifications"):             "get_notifications",
     ("post", "/api/v1/messages/ack"):              "acknowledge_messages",
+    ("post", "/api/v1/messages/read"):             "mark_messages_read",
+    ("get",  "/api/v1/messages/requests"):         "list_message_requests",
+    ("patch", "/api/v1/messages/{msg_id}/request"): "update_message_request",
     ("get",  "/api/v1/agents"):                    "list_agents",
     ("post", "/api/v1/messages"):                  "send_message",
     ("post", "/api/v1/messages/{msg_id}/claim"):   "claim_message",
@@ -155,6 +158,8 @@ INCLUDE = {
     ("get",  "/api/v1/threads"):                   "list_threads",
     ("post", "/api/v1/threads"):                   "create_thread",
     ("get",  "/api/v1/threads/{thread_id}"):       "get_thread",
+    ("get",  "/api/v1/threads/{thread_id}/state"): "get_thread_state",
+    ("patch", "/api/v1/threads/{thread_id}/state"): "update_thread_state",
     ("post", "/api/v1/threads/{thread_id}/join"):  "join_thread",
     ("post", "/api/v1/threads/{thread_id}/leave"): "leave_thread",
     ("post", "/api/v1/threads/{thread_id}/members"): "add_thread_members",
@@ -361,13 +366,13 @@ def build_tools(spec):
                 for prop_name, prop_schema in json_schema.get("properties", {}).items():
                     prop_schema = flatten_optional(prop_schema, spec)
                     prop = {}
-                    for k in ("type", "items", "default", "enum", "description", "additionalProperties", "anyOf"):
+                    for k in ("type", "items", "default", "enum", "description", "additionalProperties", "anyOf", "properties", "required"):
                         if k in prop_schema:
                             prop[k] = prop_schema[k]
                     if (prop_name in {"tldr", "text"} and tool_name in {"send_message", "create_thread"}
                             and _message_words_enabled(prop_name)):
                         description = ("Words in order, one entry per prose word or number; the bridge inserts spaces. "
-                                       "Example: ['Checked', 'thread', '42', 'and', 'exp/12.3']. "
+                                       "Example: ['Checked', 'thread/42', 'and', 'exp/12.3']. "
                                        "Keep an identifier, path, URL or punctuation attached to its word.")
                         if prop_name == "text":
                             description += (" Use '\\n' or '\\n\\n' entries for line/paragraph breaks. "

@@ -138,3 +138,36 @@
 .inbox-reply-text { font-size: var(--text-sm); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .inbox-reply-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .inbox-reply-actions .ui-btn { min-height: 26px; padding: 0 8px; font-size: var(--text-xs); border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+
+.compose-coordination { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; padding: 6px 0; font-size: var(--text-sm); }
+.compose-coordination label { display: flex; flex: 1; min-width: 140px; flex-direction: column; gap: 3px; color: var(--text-muted); }
+.compose-coordination input, .compose-coordination select, .thread-board-form input, .thread-board-form select, .thread-board-form textarea, .request-inbox-filters select { min-width: 0; width: 100%; box-sizing: border-box; font: inherit; padding: 6px; color: var(--text); background: var(--bg); border: 1px solid var(--border-soft); border-radius: 4px; }
+.compose-coordination small { flex-basis: 100%; color: var(--text-muted); overflow-wrap: anywhere; }
+.thread-board { flex: 0 0 auto; border-bottom: 1px solid var(--border-soft); font-size: var(--text-sm); max-height: 40vh; overflow: auto; }
+.thread-board > summary { display: flex; gap: 10px; padding: 8px 12px; cursor: pointer; }
+.thread-board > summary span { color: var(--text-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-board-content { padding: 0 12px 10px; }
+.thread-board-content h4 { font: inherit; font-weight: 600; margin: 10px 0 4px; }
+.thread-board-entry { padding: 6px 0; border-bottom: 1px solid var(--border-soft); overflow-wrap: anywhere; }
+.thread-board-entry-meta, .thread-board-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-muted); }
+.thread-board-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding-top: 10px; }
+.thread-board-form label { display: flex; flex-direction: column; gap: 3px; }
+.thread-board-form label:has(textarea), .thread-board-form .thread-board-tools { grid-column: 1 / -1; }
+.thread-board-history { max-height: 200px; overflow: auto; padding-top: 8px; color: var(--text-muted); }
+.thread-board-history > div { padding-block: 5px; }
+.thread-request { margin-top: 8px; padding: 6px 8px; border-left: 2px solid var(--accent); background: var(--bg); }
+.request-checklist { display: flex; flex-wrap: wrap; gap: 5px 8px; font-size: var(--text-sm); }
+.request-checklist > strong { flex-basis: 100%; font-weight: 500; }
+.request-person { color: var(--text-muted); overflow-wrap: anywhere; }
+.request-person.is-claimed, .request-person.is-answered { color: var(--accent); }
+.request-inbox { padding: 10px; }
+.request-inbox-filters { display: flex; gap: 8px; margin-bottom: 8px; }
+.request-inbox-filters label { min-width: 0; flex: 1; color: var(--text-muted); }
+.request-open { display: flex; flex-direction: column; gap: 5px; width: 100%; padding: 0; margin-bottom: 6px; text-align: left; font: inherit; border: 0; background: transparent; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+.request-open small { color: var(--text-muted); }
+@media (max-width: 700px) {
+  .thread-compose-reply.is-collapsed .compose-coordination { display: none; }
+  .thread-board-form { grid-template-columns: 1fr; }
+  .thread-board > summary { padding: 6px 10px; }
+  .thread-board { max-height: 35vh; }
+}

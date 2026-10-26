@@ -813,10 +813,13 @@ def _main(argv=None, *, prog="the-lab-agent"):
         f"The OpenAPI spec and Swagger docs are server-root routes: `{api_root}/openapi.json` and `{api_root}/docs` "
         f"(not under `/api/v1`).\n\n"
     )
+    api_header += ('Use typed references in messages: `msg/<id>` or `msg/<thread>/<id>`, '
+                   '`thread/<id>`, `idea/<id>`, and `exp/<idea>.<run>`. Message IDs are Lab-global. '
+                   'Use `list_message_requests` to find pending responses; ordinary discussion stays open.\n\n')
     if args.agent == "codex":
         api_header += ('For thread/message bodies and summaries, send `text` and `tldr` as JSON arrays '
                        'with one entry per prose word or number, such as '
-                       '`["Checked", "exp/12.3", "and", "answered", "thread", "42"]`. '
+                       '`["Checked", "exp/12.3", "and", "answered", "thread/42"]`. '
                        'The Lab inserts spaces between words. Use `"\\n"` or `"\\n\\n"` entries for '
                        'line/paragraph breaks; keep fenced code as a single verbatim entry with its '
                        'newlines and indentation. Keep identifiers, paths and URLs intact.\n\n')

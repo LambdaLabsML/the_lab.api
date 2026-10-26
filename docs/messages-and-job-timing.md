@@ -1,5 +1,8 @@
 # Notifications, message claims, and job timing
 
+For explicit addressing, response checklists, shared thread state, typed links,
+and batch reads, see [Thread coordination](thread-coordination.md).
+
 ## Dashboard message loading
 
 The dashboard uses `POST /api/v1/dashboard/message-notifications` for its global

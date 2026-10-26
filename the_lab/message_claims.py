@@ -45,7 +45,7 @@ def list_claims(repo_dir: Path) -> dict[str, dict]:
 
 def change_claim(repo_dir: Path, message_id: int, *, owner: str, action: str = "acquire",
                  ttl_seconds: int = 3600, result_message_id: int | None = None,
-                 operator: bool = False) -> dict:
+                 operator: bool = False, scope: str | None = None) -> dict:
     """First owner wins. Only the owner can renew/complete; an operator can release.
 
     Acquiring one's existing claim is idempotent and does not extend its lease.
@@ -55,7 +55,7 @@ def change_claim(repo_dir: Path, message_id: int, *, owner: str, action: str = "
     if action not in ("acquire", "renew", "release", "complete"):
         raise ValueError("unknown claim action")
     now = datetime.now(timezone.utc)
-    key = str(message_id)
+    key = f'{message_id}:{scope}' if scope else str(message_id)
     with _locked(repo_dir) as (path, data):
         current = _visible(data.get(key), now)
         if current and current["owner"] != owner:
