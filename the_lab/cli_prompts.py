@@ -4,6 +4,14 @@ from __future__ import annotations
 import os
 import sys
 
+# Python's input() only enables terminal line editing after readline is loaded.
+# Otherwise Backspace depends on the terminal's single configured erase byte,
+# which often differs between local terminals and SSH sessions (Ctrl-H vs DEL).
+try:
+    import readline  # noqa: F401
+except ImportError:
+    pass  # Keep plain input available on platforms without readline.
+
 BACK = "__back__"
 
 

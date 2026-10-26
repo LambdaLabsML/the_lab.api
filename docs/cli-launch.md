@@ -1,5 +1,15 @@
 # CLI commands and guided launches
 
+`the-lab init --assist` chooses Claude or Codex, then asks what the research goal
+is, followed by how experiments should run: locally, on Slurm (local or through SSH), or on
+other/mixed resources. Describe hosts, partitions/accounts, CPU/GPU limits and
+paths in plain text. The same agent proposes the queue configuration first and
+then prepares the research prompt, with a live activity tail. The CLI validates
+the proposal before atomically publishing `.the_lab/queue.json`; failed or invalid
+proposals do not replace it. Existing queues can be kept. Missing essential
+settings leave scheduling paused. Plain SSH-only execution is currently unsupported.
+`--yes --no-input` continues to use standard files without launching a model.
+
 `the-lab --help` is the command directory. Use `the-lab <command> --help` for
 focused options. `the-lab agent …` and `the-lab-agent …` use the same parser,
 settings and launch behavior; choose whichever is more comfortable.

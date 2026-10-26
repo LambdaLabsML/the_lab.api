@@ -97,6 +97,7 @@ class InitProgressTests(TestCase):
             with self.subTest(provider=provider), \
                  patch.object(cli.shutil, 'which', side_effect=lambda name: '/fake/' + name), \
                  patch.object(cli_prompts, 'choose', return_value=provider), \
+                 patch('the_lab.init_queue.ask_preferences', return_value=None), \
                  patch.object(cli, '_ask_multiline', return_value='Study the example'), \
                  patch('the_lab.init_progress.run_agent', return_value=0) as run, \
                  patch('sys.stdout', io.StringIO()):

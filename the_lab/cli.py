@@ -279,10 +279,12 @@ def _install_project_mcp(repo: Path):
 
 
 def _assist_project_prompt(repo: Path, prompt_path: Path):
-    from . import cli_prompts
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from . import cli_prompts, init_queue
     providers = [name for name in ("claude", "codex") if shutil.which(name)]
     if not providers:
-        print("  No supported agent CLI found; edit the project prompt directly.")
+        print("  No supported agent CLI found; configure the queue and project prompt directly.")
         return
     provider = cli_prompts.choose(
         "Which agent should help with setup?",
@@ -291,29 +293,64 @@ def _assist_project_prompt(repo: Path, prompt_path: Path):
     )
     if provider is None:
         return
-    print("Describe the research goal. Press Enter twice or Ctrl-D when finished.")
+    print("Describe the research goal (optional). Press Enter twice or Ctrl-D when finished.")
     goal = _ask_multiline("  > ", "  | ")
-    if not goal:
+    preferences = init_queue.ask_preferences(repo)
+    if not goal and preferences is None:
         return
-    prompt = ("Help set up a research project for The Lab. Read this repository and edit only "
-              f"{prompt_path} to describe this research goal: {goal}\n"
-              "Keep the Goal / Background / Setup structure. Be concrete and concise; "
-              "leave [TODO: ...] for unknowns. Do not run experiments or change other files.")
-    binary = shutil.which(provider)
-    command = ([binary, "--dangerously-skip-permissions", "--output-format", "stream-json",
-                "--verbose", "--include-partial-messages", "-p", prompt] if provider == "claude" else
-               [binary, "exec", "--json", "--color", "never",
-                "--dangerously-bypass-approvals-and-sandbox", "--cd", str(repo), prompt])
-    from .init_progress import run_agent
-    try:
-        code = run_agent(command, repo, f"{provider.title()} is preparing the project prompt")
-    except KeyboardInterrupt:
-        cli_prompts.cancel()
-    except OSError as error:
-        print(f"  Could not start {provider.title()}: {error}", file=sys.stderr)
-        return
-    print("  Project prompt prepared; review it before launching agents." if code == 0 else
-          f"  Agent exited with code {code}; review the output above and the project prompt.")
+    with ExitStack() as stack:
+        candidate = None
+        previous = None
+        tasks = []
+        allowed = [str(prompt_path)] if goal else []
+        if preferences is not None:
+            lab_dir = repo / ".the_lab"
+            lab_dir.mkdir(parents=True, exist_ok=True)
+            folder = Path(stack.enter_context(TemporaryDirectory(prefix="queue-setup-", dir=lab_dir)))
+            candidate = folder / "queue.json"
+            live = lab_dir / "queue.json"
+            previous = live.read_bytes() if live.exists() else None
+            allowed.append(str(candidate))
+            tasks.append(init_queue.instructions(repo, candidate, preferences))
+        if goal:
+            tasks.append(f"Then edit {prompt_path} to describe this research goal: {goal}\n"
+                "Keep the Goal / Background / Setup structure. Be concrete and concise; "
+                "leave [TODO: ...] for unknowns. Describe the configured execution resources in Setup.")
+        prompt = ("Help set up a research project for The Lab. Read this repository. "
+            "You may edit only these setup files: " + ", ".join(allowed) + ".\n" + "\n".join(tasks) +
+            "\nDo not run experiments, submit jobs, start services or change other files.")
+        binary = shutil.which(provider)
+        command = ([binary, "--dangerously-skip-permissions", "--output-format", "stream-json",
+                    "--verbose", "--include-partial-messages", "-p", prompt] if provider == "claude" else
+                   [binary, "exec", "--json", "--color", "never",
+                    "--dangerously-bypass-approvals-and-sandbox", "--cd", str(repo), prompt])
+        from .init_progress import run_agent
+        try:
+            code = run_agent(command, repo, f"{provider.title()} is preparing project setup")
+        except KeyboardInterrupt:
+            cli_prompts.cancel()
+        except OSError as error:
+            print(f"  Could not start {provider.title()}: {error}", file=sys.stderr)
+            return
+        queue_ok = candidate is None
+        if candidate is not None and code == 0:
+            try:
+                pools, config = init_queue.apply_proposal(repo, candidate, previous)
+            except (OSError, ValueError, TypeError, OverflowError) as error:
+                ui.notice(f"Queue setup was not applied: {error}", tone="warning")
+            else:
+                queue_ok = True
+                ui.detail("Queue", ".the_lab/queue.json")
+                for name, kind, parallelism in pools:
+                    ui.detail(name, f"{kind} · up to {parallelism} parallel jobs")
+                ui.detail("Scheduling", "Paused — review missing settings above" if config['paused'] else "Ready")
+        elif candidate is not None:
+            ui.notice("Queue proposal was not applied because the setup agent did not finish.", tone="warning")
+        if code == 0 and not queue_ok:
+            print("  Queue setup needs attention; review the diagnostics above or rerun init.")
+            return
+        print("  Project setup prepared; review the queue and prompt before launching agents." if code == 0 else
+              f"  Agent exited with code {code}; review the output above and the project prompt.")
 
 
 def cmd_init(target: str | None = None, *, no_input=False, yes=False, advanced=False, assist=False):
@@ -471,7 +508,7 @@ def _init_project(target: str | None = None, *, advanced=False, assist=False):
 
     # Optional assistance is a deliberate choice and supports either provider.
     from . import cli_prompts
-    if cli_prompts.interactive() and (assist or _ask_yn("  Have an agent help write the project prompt?", default=False)):
+    if cli_prompts.interactive() and (assist or _ask_yn("  Have an agent help configure execution resources and the project prompt?", default=False)):
         _assist_project_prompt(repo, canonical_prompt if canonical_prompt.exists() else legacy_prompt)
 
     from .launch_config import save
@@ -1803,7 +1840,7 @@ def main(argv=None):
         init_parser.add_argument("--yes", action="store_true", help="Create standard files using recommended defaults")
         init_parser.add_argument("--no-input", action="store_true", help="Never prompt; requires --yes")
         init_parser.add_argument("--advanced", action="store_true", help="Also configure project-local MCP integration files")
-        init_parser.add_argument("--assist", action="store_true", help="Ask an installed agent to help write the project prompt")
+        init_parser.add_argument("--assist", action="store_true", help="Ask a chosen agent to configure execution resources and the project prompt")
         setup = init_parser.parse_args(argv[1:])
         cmd_init(ui.resolve_repo(init_parser, setup.repo, setup.repo_option), no_input=setup.no_input, yes=setup.yes, advanced=setup.advanced, assist=setup.assist)
         return

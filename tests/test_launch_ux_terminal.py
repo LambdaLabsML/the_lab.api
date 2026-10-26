@@ -181,12 +181,16 @@ class TerminalLaunchTests(TestCase):
     def test_assisted_init_selects_provider_and_shows_activity_before_it_finishes(self):
         for provider in ('claude', 'codex'):
             with self.subTest(provider=provider):
+                (self.repo/'.the_lab/queue.json').unlink(missing_ok=True)
                 gate = self.root / (provider + '-finish')
                 event = ({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Read','input':{'file_path':'README.md'}}]}}
                          if provider == 'claude' else
                          {'type':'item.started','item':{'type':'command_execution','command':'cat README.md'}})
                 script = self.bin / provider
-                script.write_text(f'#!{sys.executable}\nimport json,time,sys\nfrom pathlib import Path\n'
+                script.write_text(f'#!{sys.executable}\nimport json,time,sys,re\nfrom pathlib import Path\n'
+                    f'Path({str(self.record)!r}).write_text(json.dumps({{"prompt":sys.argv[-1]}}))\n'
+                    'proposal=re.search(r"Write the proposed configuration ONLY to (.*?);",sys.argv[-1])\n'
+                    'if proposal:Path(proposal[1]).write_text(json.dumps({"resources":[{"name":"local","kind":"local","capacity":1}],"queue":{"paused":False}}))\n'
                     f'print({json.dumps(event)!r},flush=True)\n'
                     f'gate=Path({str(gate)!r})\n'
                     'for _ in range(160):\n'
@@ -197,7 +201,11 @@ class TerminalLaunchTests(TestCase):
                 self.expect(process, fd, 'Which agent should help with setup?')
                 os.write(fd, b'\r' if provider == 'claude' else b'\x1b[B\r')
                 self.expect(process, fd, 'Describe the research goal')
-                os.write(fd, b'A fixture research project\n\n\n')
+                os.write(fd, b'A fixture research projeX\x08ctY\x7f\n\n\n')
+                self.expect(process, fd, 'How should experiments run?')
+                os.write(fd, b'\r')
+                self.expect(process, fd, 'Concurrency, CPU/GPU limits')
+                os.write(fd, b'Two local slotX\x08sY\x7f\n')
                 self.expect(process, fd, 'Read: README.md' if provider == 'claude' else '$ cat README.md')
                 self.assertIsNone(process.poll(), 'Activity must appear while the agent is still running')
                 gate.touch()
@@ -205,6 +213,12 @@ class TerminalLaunchTests(TestCase):
                 self.expect(process, fd, 'Next steps:')
                 process.wait(timeout=8)
                 self.assertEqual(process.returncode, 0)
+                prompt = json.loads(self.record.read_text())['prompt']
+                self.assertIn('A fixture research project', prompt)
+                self.assertIn('Two local slots', prompt)
+                self.assertNotIn('\x08', prompt)
+                self.assertNotIn('\x7f', prompt)
+                self.assertEqual(json.loads((self.repo/'.the_lab/queue.json').read_text())['resources'][0]['name'], 'local')
                 self.assertEqual(self.requests, [])
 
     def test_ctrl_c_during_assisted_init_stops_the_provider_and_its_command(self):
@@ -219,6 +233,10 @@ class TerminalLaunchTests(TestCase):
         os.write(fd, b'\x1b[B\r')
         self.expect(process, fd, 'Describe the research goal')
         os.write(fd, b'A fixture research project\n\n\n')
+        self.expect(process, fd, 'How should experiments run?')
+        os.write(fd, b'\r')
+        self.expect(process, fd, 'Concurrency, CPU/GPU limits')
+        os.write(fd, b'\n')
         self.expect(process, fd, 'Fixture agent is working')
         record = json.loads(self.record.read_text())
         def cleanup_provider():
