@@ -31,7 +31,7 @@ from .. import thread_state
 from ..message_refs import message_id as parse_message_id, handles, prose
 from ..deps import REPO_DIR, store
 from ..schemas import DashboardConversationQuery, DashboardInboxQuery, MessageRequest, MessageClaimRequest, MessageAckRequest, ThreadCreateRequest, ThreadMembersRequest, ThreadUpdateRequest
-from ..schemas import MessageReadRequest, RequestUpdate, ThreadStateUpdate
+from ..schemas import MessageReadRequest, RequestUpdate, ThreadStateUpdate, DashboardReadScope
 from typing import Literal
 
 
@@ -1024,7 +1024,24 @@ def dashboard_inbox(req: DashboardInboxQuery, request: Request):
         read_ids=set(req.read_ids), saved_threads=set(req.saved_threads), view=req.view,
         q=req.q, status=req.status, sender=req.sender, before_id=req.before_id, limit=req.limit,
         saved_focus=req.saved_focus, unread_only=req.unread_only,
+        saved_only=req.saved_only, response_status=req.response_status,
     )
+
+
+@router.post('/api/v1/dashboard/message-read-scope')
+def dashboard_message_read_scope(req: DashboardReadScope, request: Request):
+    """Resolve all history IDs for a human read action; agent read state is unchanged."""
+    agent_id, _ = _resolve_sender(request)
+    if not _is_dashboard_user_sender(request, agent_id) or not _is_operator(request):
+        raise HTTPException(403, 'Read scopes are dashboard/operator-only')
+    try:
+        viewer = _as_user(request, agent_id, req.as_user)
+        return messages_mod.dashboard_read_scope(REPO_DIR, viewer=viewer, aliases=req.aliases,
+            sent_ids=req.sent_ids, thread_id=req.thread_id, through_id=req.through_id)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    except KeyError:
+        raise HTTPException(404, 'Thread not found') from None
 
 
 @router.post("/api/v1/dashboard/threads/{thread_id}")
@@ -1041,8 +1058,15 @@ def dashboard_conversation(thread_id: int, req: DashboardConversationQuery, requ
         messages_mod.get_thread, REPO_DIR, thread_id, agent_id=viewer, role=None,
         operator=True, audience=req.audience, viewer=viewer, sent_ids=set(req.sent_ids),
         before_id=req.before_id, after_id=req.after_id, around_id=req.around_id, limit=req.limit, context=req.context,
+        layout=req.layout, parent_id=req.parent_id, read_ids=req.read_ids, aliases=req.aliases,
     )
     out["messages"] = _with_claims(out["messages"], request)
+    groups = out.get('reply_groups', {})
+    keys = [key for key, group in groups.items() if group.get('latest')]
+    if keys:
+        latest = _with_claims([groups[key]['latest'] for key in keys], request)
+        for key, message in zip(keys, latest):
+            groups[key]['latest'] = message
     return out
 
 

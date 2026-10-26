@@ -282,6 +282,60 @@ class DashboardInboxTests(unittest.TestCase):
             self.assertEqual([m["id"] for m in conversation.json()["messages"]], [1, 2])
             self.assertEqual(client.post("/api/v1/dashboard/threads/1", headers=source, json={"audience": "invalid"}).status_code, 422)
 
+    def test_complete_mine_list_keeps_read_threads_and_includes_incoming_questions(self):
+        self.seed([self.msg(1, 'user:david'), self.msg(2, to='user:david'), self.msg(3)])
+        self.assertEqual({row['id'] for row in self.query(view='mine', read_ids={2})['threads']}, {1, 2})
+        self.assertEqual([row['id'] for row in self.query(view='mine', unread_only=True)['threads']], [2])
+        self.assertEqual(self.query(view='mine', unread_only=True, read_ids={2})['threads'], [])
+        self.assertEqual([row['id'] for row in self.query(view='all', saved_only=True, saved_threads={3})['threads']], [3])
+
+    def test_response_filters_apply_before_paging_and_completed_questions_remain_findable(self):
+        from the_lab.message_claims import change_claim
+        question = self.msg(1, 'user:david', text='Please review')
+        question['request'] = {'policy': 'each', 'responders': ['alpha', 'beta']}
+        answer = self.msg(2, 'alpha', thread=1, reply=1)
+        self.seed([question, answer, *[self.msg(i) for i in range(3, 50)]])
+        waiting = self.query(view='all', response_status='waiting', limit=1)
+        self.assertEqual(waiting['total'], 1)
+        self.assertEqual(waiting['threads'][0]['responses']['waiting_on'], ['alpha', 'beta'])
+        for actor in ('alpha', 'beta'):
+            change_claim(self.repo, 1, owner=actor, scope=actor)
+            change_claim(self.repo, 1, owner=actor, scope=actor, action='complete', result_message_id=2)
+        self.assertEqual(self.query(view='all', response_status='waiting')['threads'], [])
+        completed = self.query(view='all', response_status='answered', limit=1)
+        self.assertEqual([row['id'] for row in completed['threads']], [1])
+        self.assertEqual(completed['threads'][0]['responses']['answered'], 1)
+        self.assertIn(1, [row['id'] for row in self.query(view='mine')['threads']])
+
+    def test_read_scopes_cover_unloaded_history_without_touching_agent_read_flags(self):
+        self.seed([self.msg(1, 'user:david'), self.msg(2, thread=1, reply=1),
+                   self.msg(3), self.msg(4, thread=1), self.msg(5, thread=1, reply=1)])
+        self.assertEqual(messages.dashboard_read_scope(self.repo, thread_id=1, through_id=4)['ids'], [1, 2, 4])
+        self.assertEqual(messages.dashboard_read_scope(self.repo, thread_id=1)['ids'], [1, 2, 4, 5])
+        self.assertEqual(messages.dashboard_read_scope(self.repo, viewer='user:david')['ids'], [2, 5])
+        with self.assertRaises(ValueError):
+            messages.dashboard_read_scope(self.repo, thread_id=1, through_id=3)
+        self.assertEqual(messages.get_message(self.repo, 2)['read_by'], [])
+
+    def test_read_scope_endpoint_is_dashboard_only_and_rejects_wrong_context(self):
+        self.seed([self.msg(1, 'user:david'), self.msg(2, thread=1, reply=1), self.msg(3)])
+        app = FastAPI()
+        @app.middleware('http')
+        async def identity(request, call_next):
+            request.state.agent_id = request.headers.get('X-Agent-Id')
+            request.state.auth_tier = request.headers.get('X-Test-Tier', 'admin')
+            return await call_next(request)
+        app.include_router(routes.router)
+        with patch.object(routes, 'REPO_DIR', self.repo), TestClient(app) as client:
+            endpoint = '/api/v1/dashboard/message-read-scope'
+            source = {'X-The-Lab-Source': 'dashboard'}
+            self.assertEqual(client.post(endpoint, json={}).status_code, 403)
+            self.assertEqual(client.post(endpoint, headers={**source, 'X-Test-Tier': 'experiment'}, json={}).status_code, 403)
+            response = client.post(endpoint, headers=source, json={'thread_id': 1, 'through_id': 2})
+            self.assertEqual(response.json(), {'ids': [1, 2]})
+            self.assertEqual(client.post(endpoint, headers=source, json={'thread_id': 1, 'through_id': 3}).status_code, 400)
+            self.assertEqual(client.post(endpoint, headers=source, json={'thread_id': 999}).status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

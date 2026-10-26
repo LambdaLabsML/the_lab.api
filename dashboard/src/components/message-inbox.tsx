@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { getDashboardInbox } from "../state/api";
 import { RequestInbox } from "./request-inbox";
-import { inboxView, inboxUnreadCount, savedConversations, savedConversationFocus, inboxQuery, inboxStatus, inboxSender, repliesUnreadOnly } from "../state/inbox";
-import { dashboardSentMessageIds, messagesUnreadCount, markMessagesReadByMe } from "../state/messages";
+import { inboxView, inboxFilter, inboxUnreadCount, savedConversations, savedConversationFocus, inboxQuery, inboxStatus, inboxSender, repliesUnreadOnly } from "../state/inbox";
+import { dashboardSentMessageIds, messagesUnreadCount, markMessagesReadByMe, humanReadScope, applyHumanReadAction } from "../state/messages";
 import { focusMessageId } from "../state/agent-activity";
 import { messagesReadByMe, messagesMyNames, myName } from "../state/settings";
 import { useLiveRefresh } from "../lib/hooks";
@@ -42,7 +42,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const [next, setNext] = useState<number | null>(null);
   const [total, setTotal] = useState(0);
   const query = inboxQuery.value, status = inboxStatus.value, sender = inboxSender.value;
-  const setQuery = (value: string) => { inboxQuery.value = value; };
+  const setQuery = (value: string) => { if (value && !inboxQuery.peek()) { inboxView.value = "all"; inboxFilter.value = "all"; inboxStatus.value = "all"; inboxSender.value = ""; } inboxQuery.value = value; };
   const setStatus = (value: "all" | "open" | "closed") => { inboxStatus.value = value; };
   const setSender = (value: string) => { inboxSender.value = value; };
   const [loading, setLoading] = useState(false);
@@ -61,6 +61,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const pagesLoaded = useRef(0);
   const initialReadEffect = useRef(true);
   const view = inboxView.value;
+  const filter = inboxFilter.value;
   const read = messagesReadByMe.value;
   const aliases = messagesMyNames.value;
   const name = myName.value;
@@ -68,7 +69,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const savedFocus = savedConversationFocus.value;
   const badgeCount = inboxUnreadCount.value ?? messagesUnreadCount.value;
   snapshot.current = {
-    view: view === 'requests' ? 'all' : view, unread_only: view === "replies" && unreadOnly, q: query, status, sender, aliases: aliases.split(/[,;]/).map(s => s.trim()).filter(Boolean),
+    view: view === 'requests' ? 'all' : view, unread_only: view === "replies" ? unreadOnly : filter === "unread", saved_only: filter === "saved", response_status: filter === "waiting" || filter === "answered" ? filter : "all", q: query, status, sender, aliases: aliases.split(/[,;]/).map(s => s.trim()).filter(Boolean),
     sent_ids: dashboardSentMessageIds(), read_ids: Object.keys(read).filter(id => read[id]).map(Number),
     saved_threads: saved, saved_focus: savedFocus,
   };
@@ -131,7 +132,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     if (list.current) list.current.scrollTop = 0;
     const timer = setTimeout(() => { void load(false, true); }, query ? 250 : 0);
     return () => clearTimeout(timer);
-  }, [view, query, status, sender, name, aliases, unreadOnly]);
+  }, [view, filter, query, status, sender, name, aliases, unreadOnly]);
   useEffect(() => { if (initialReadEffect.current) { initialReadEffect.current = false; return; } const timer = setTimeout(() => { void load(); }, 600); return () => clearTimeout(timer); }, [read, saved, savedFocus]);
   useEffect(() => {
     const refresh = () => { void load(); };
@@ -144,7 +145,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     window.addEventListener("the-lab:show-inbox", showPersonal);
     return () => { window.removeEventListener("the-lab:refresh-inbox", refresh); window.removeEventListener("the-lab:show-inbox", showPersonal); };
   }, []);
-  useLiveRefresh(["message_received", "thread_changed"], () => load(), 60_000);
+  useLiveRefresh(["message_received", "message_claim_changed", "thread_changed"], () => load(), 60_000);
   useEffect(() => {
     const node = sentinel.current;
     if (view === "requests" || !node || loading || error || next == null) return;
@@ -154,7 +155,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     observer.observe(node);
     return () => observer.disconnect();
   }, [next, loading, error]);
-  const labels: Record<string, string> = {for_you: "For you", replies: "Replies", mine: "Mine", all: "All", saved: "Saved", requests: "Requests"};
+  const labels: Record<string, string> = {for_you: "For you", replies: "Replies", mine: "My threads", all: "All threads", saved: "Saved", requests: "Requests"};
   const titles: Record<string, string> = {
     for_you: "For you: conversations with unread messages for you",
     replies: "Replies: each reply to your messages (and messages to you), to open, mark read or keep unread",
@@ -167,16 +168,18 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const shownReplies = replies.filter(r => !unreadOnly || !isReplyRead(r) || touched.current.has(r.id));
   return <aside class="thread-sidebar message-inbox" aria-label="Conversations">
     <div class="inbox-heading"><strong>Messages</strong><button class="ui-btn" onClick={onNew}>+ New conversation</button></div>
-    <div class="inbox-views" role="tablist" aria-label="Conversation views">{(["for_you", "replies", "requests", "mine", "all"] as const).map(id => <button role="tab" aria-label={labels[id]} aria-selected={view === id} title={titles[id]} class={view === id ? "is-active" : ""} onClick={() => { inboxView.value = id; }}><ViewIcon id={id} /><span class="inbox-view-label">{labels[id]}</span>{id !== "requests" && <span class="inbox-view-count">{id === "for_you" || id === "replies" ? badgeCount : counts[id]}</span>}</button>)}</div>
-    {view !== "requests" && <div class="inbox-search"><input type="search" aria-label="Search all conversation history" placeholder="Search all conversation history…" value={query} onInput={e => setQuery(e.currentTarget.value)} /></div>}
+    <div class="inbox-views" role="tablist" aria-label="Conversation views">{(["mine", "all"] as const).map(id => <button role="tab" aria-label={labels[id]} aria-selected={view === id} title={titles[id]} class={view === id ? "is-active" : ""} onClick={() => { inboxView.value = id; }}><ViewIcon id={id} /><span class="inbox-view-label">{labels[id]}</span><span class="inbox-view-count">{counts[id]}</span></button>)}</div>
+    {view !== "requests" && <div class="inbox-search"><input type="search" aria-label="Search all threads" placeholder="Search all threads…" value={query} onInput={e => setQuery(e.currentTarget.value)} /></div>}
     <div class="inbox-shortcuts">
-      <button class={`ui-btn${view === "saved" ? " is-active" : ""}`} aria-pressed={view === "saved"} onClick={() => { inboxView.value = view === "saved" ? "for_you" : "saved"; }}>Saved · {saved.length}</button>
-      {view !== "requests" && <details class="inbox-filters"><summary>Filters{status !== "all" || sender ? " · active" : ""}</summary><div><label>Status<select aria-label="Conversation status" value={status} onChange={e => setStatus(e.currentTarget.value as typeof status)}><option value="all">Open and closed</option><option value="open">Open</option><option value="closed">Closed</option></select></label><label>Participant<select aria-label="Conversation participant" value={sender} onChange={e => setSender(e.currentTarget.value)}><option value="">Everyone</option>{agents.map(a => <option value={a.agent_id}>{a.role || a.agent_id}</option>)}</select></label><button class="ui-btn" onClick={() => { setStatus("all"); setSender(""); }}>Reset filters</button></div></details>}
+      {view !== "mine" && view !== "all" && <button class="ui-btn" onClick={() => { inboxView.value = "mine"; inboxFilter.value = "all"; }}>Show my threads</button>}
+      <select class="inbox-show" aria-label="Show threads" value={filter} onChange={event => { inboxFilter.value = event.currentTarget.value as typeof filter; if (view !== "mine" && view !== "all") inboxView.value = "mine"; }}><option value="all">Everything</option><option value="unread">Unread for me</option><option value="waiting">Awaiting answers</option><option value="answered">Answered</option><option value="saved">Saved · {saved.length}</option></select>
+      <details class="inbox-filters inbox-bulk"><summary aria-label="Read actions">⋯</summary><div><button class="ui-btn" onClick={async event => { const menu = event.currentTarget.closest('details'); try { const ids = await humanReadScope(); applyHumanReadAction(ids, true, 'All notifications marked read'); if (menu) menu.open = false; } catch { setError('Could not mark notifications read. Please retry.'); } }}>Mark all notifications read</button></div></details>
+      {view !== "requests" && <details class="inbox-filters"><summary>Filters{status !== "all" || sender ? " · active" : ""}</summary><div><label>Status<select aria-label="Conversation status" value={status} onChange={e => setStatus(e.currentTarget.value as typeof status)}><option value="all">Open and closed</option><option value="open">Open</option><option value="closed">Closed</option></select></label><label>Participant<select aria-label="Conversation participant" value={sender} onChange={e => setSender(e.currentTarget.value)}><option value="">Everyone</option>{agents.map(a => <option value={a.agent_id}>{a.role || a.agent_id}</option>)}</select></label><button class="ui-btn" onClick={() => { setStatus("all"); setSender(""); inboxFilter.value = "all"; }}>Reset filters</button></div></details>}
       <button class="ui-btn inbox-identity" onClick={() => { setNameDraft(name); setEditingName(v => !v); }}>You: {name || "set your name"}</button>
     </div>
     {editingName && <form class="inbox-name-form" onSubmit={e => { e.preventDefault(); myName.value = nameDraft.trim(); setEditingName(false); }}><label>Your name<input autoFocus value={nameDraft} onInput={e => setNameDraft(e.currentTarget.value)} /></label><button class="ui-btn">Save</button></form>}
     {!name && <p class="inbox-identity-note">Set your name to include conversations from your other browsers.</p>}
-    <div class="inbox-description">{view === "requests" ? "Questions awaiting a response" : view === "replies" ? <span class="inbox-replies-head">{badgeCount} unread {badgeCount === 1 ? "reply" : "replies"} for you<span class="inbox-reply-filter" role="group" aria-label="Replies shown">{([false, true] as const).map(only => <button type="button" class={`ui-btn${unreadOnly === only ? " is-active" : ""}`} aria-pressed={unreadOnly === only} onClick={() => { touched.current.clear(); repliesUnreadOnly.value = only; }}>{only ? "Unread" : "All"}</button>)}</span></span> : view === "for_you" ? `${badgeCount} unread ${badgeCount === 1 ? "reply or message" : "replies and messages"} for you` : `${labels[view]} · ${total}`}</div>
+    <div class="inbox-description">{view === "requests" ? "Questions awaiting a response" : view === "replies" ? <span class="inbox-replies-head">{badgeCount} unread {badgeCount === 1 ? "reply" : "replies"} for you<span class="inbox-reply-filter" role="group" aria-label="Replies shown">{([false, true] as const).map(only => <button type="button" class={`ui-btn${unreadOnly === only ? " is-active" : ""}`} aria-pressed={unreadOnly === only} onClick={() => { touched.current.clear(); repliesUnreadOnly.value = only; }}>{only ? "Unread" : "All"}</button>)}</span></span> : view === "for_you" ? `${badgeCount} unread ${badgeCount === 1 ? "reply or message" : "replies and messages"} for you` : `${query ? "Search results" : labels[view]} · ${total}${filter !== "all" ? " · filtered" : ""}`}</div>
     <div ref={list} class="inbox-list" role="tabpanel" aria-label={labels[view]}>
       {view === "requests" && <RequestInbox onSelect={onSelectRequest} />}
       {view !== "requests" && error && <div class="inbox-error" role="alert">{error}<button class="ui-btn" onClick={() => load()}>Retry</button></div>}
@@ -215,6 +218,8 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
             <span>{row.message_count} {row.message_count === 1 ? "message" : "messages"}</span>
             <span class="inbox-my-count">{row.my_message_count ?? 0} from you</span>
           </span>
+          {query && row.focus.preview && <span class="inbox-row-preview">{row.focus.preview}</span>}
+          {row.responses && (row.responses.waiting > 0 || row.responses.answered > 0) && <span class={`inbox-response-state${row.responses.waiting ? " is-waiting" : ""}`}>{row.responses.waiting ? `Awaiting ${row.responses.waiting} ${row.responses.waiting === 1 ? "answer" : "answers"} · ${row.responses.waiting_on.join(", ")}` : `${row.responses.answered} answered`}</span>}
           {ideaIds.length > 0 && <span class="inbox-row-ideas" aria-label="Ideas mentioned">Ideas {ideaIds.slice(0, 4).map(id => <IdeaLink key={id} id={id} />)}{ideaIds.length > 5 && <span title={`${ideaIds.length - 5} more ideas mentioned`}>…</span>}{ideaIds.length > 4 && <IdeaLink id={ideaIds[ideaIds.length - 1]} />}</span>}
           {participants.length > 0 && <span class="inbox-row-participants" title={participants.map(id => `${isHuman(id) ? "User" : "Agent"}: ${participantLabel(id)} (${id})`).join(" · ")}>
             <span>{participants.length} {participants.length === 1 ? "participant" : "participants"} · </span>

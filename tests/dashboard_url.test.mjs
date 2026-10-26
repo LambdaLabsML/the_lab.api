@@ -23,7 +23,13 @@ test('a minimal URL has stable defaults and can explicitly remove extra graphs',
 });
 test('thread audience and inbox filters coexist with idea details', () => {
  const path='/messages/threads/42/messages/99/ideas/123/experiments/123.4/log?inbox=mine&audience=me&q=cache&status=closed';
- assert.equal(format(parse(path)),path);
+ assert.equal(format(parse(path)),path.replace('inbox=mine&',''));
+});
+test('complete thread lists and optional filters have reloadable minimal URLs', () => {
+ assert.equal(parse('/messages').inbox.view,'mine');
+ assert.equal(parse('/messages').inbox.layout,'replies');
+ assert.equal(format(parse('/messages?layout=replies')),'/messages');
+ for (const path of ['/messages?inbox=all&show=unread', '/messages?show=waiting', '/messages?show=answered', '/messages?show=saved', '/messages/threads/42/messages/99?layout=timeline']) assert.equal(format(parse(path)), path);
 });
 test('experiment file browsing has a reloadable URL', () => {
  const path='/overview/ideas/123/experiments/123.4/files';

@@ -2,9 +2,14 @@ import { signal } from "@preact/signals";
 import { useSetting } from "./settings";
 
 export type InboxView = "for_you" | "mine" | "all" | "saved" | "replies" | "requests";
-export const threadListWidth = useSetting<number>("threadListWidth", 38);
+export const threadListWidth = useSetting<number>("threadListWidth", 32);
 export const conversationAudience = useSetting<"all" | "me" | "users">("conversationAudience", "all");
-export const inboxView = signal<InboxView>("for_you");
+export const conversationLayout = useSetting<'timeline' | 'replies'>('conversationLayout', 'replies');
+export const inboxView = signal<InboxView>("mine");
+export type InboxFilter = 'all' | 'unread' | 'waiting' | 'answered' | 'saved';
+export const inboxFilter = signal<InboxFilter>('all');
+export const threadReadThrough = useSetting('threadReadThrough', true);
+export const threadPlaces = useSetting<Record<string, number>>('threadPlaces', {});
 export const inboxUnreadCount = signal<number | null>(null);
 export const savedConversations = useSetting<number[]>("savedConversations", []);
 export const savedConversationFocus = useSetting<Record<string, number>>("savedConversationFocus", {});

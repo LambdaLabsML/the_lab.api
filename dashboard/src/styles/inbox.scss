@@ -171,3 +171,53 @@
   .thread-board > summary { padding: 6px 10px; }
   .thread-board { max-height: 35vh; }
 }
+
+/* The two complete thread lists stay readable at phone widths. */
+.inbox-views { display: grid; grid-template-columns: 1fr 1fr; overflow: visible; }
+.inbox-views > button { min-height: 44px; height: auto; font: inherit; font-size: var(--text-sm); }
+.inbox-views > button .inbox-view-label { display: inline; }
+.inbox-show { flex: 1; min-width: 100px; min-height: 40px; font: inherit; font-size: var(--text-sm); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 4px 6px; }
+.inbox-response-state { font-size: var(--text-xs); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inbox-response-state.is-waiting { color: var(--yellow); }
+.inbox-bulk > div { left: auto; right: 0; }
+.thread-message-actions { display: flex; gap: 6px; justify-content: end; }
+.thread-message-actions .ui-btn { min-height: 36px; padding: 4px 10px; font-size: var(--text-xs); }
+.message-action-layer { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: rgb(0 0 0 / 45%); padding: 12px; }
+.message-action-menu { display: flex; flex-direction: column; width: min(360px, 100%); max-height: 85dvh; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elev); box-shadow: var(--shadow-lg); }
+.message-action-menu strong { padding: 8px 12px; color: var(--text-muted); font-size: var(--text-sm); }
+.message-action-menu button { border: 0; border-radius: var(--radius-sm); background: transparent; padding: 12px; min-height: 44px; color: var(--text); text-align: left; cursor: pointer; font: inherit; font-size: var(--text-sm); }
+.message-action-menu button:hover, .message-action-menu button:focus-visible { background: var(--bg-hi); }
+.message-read-notice { position: fixed; z-index: 190; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 24px); padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elev); box-shadow: var(--shadow-lg); font-size: var(--text-sm); }
+.message-read-notice .ui-btn { min-height: 40px; }
+.thread-read-preference { display: flex; gap: 8px; align-items: center; font-size: var(--text-sm); line-height: 1.5; }
+.compose-options { font-size: var(--text-sm); }
+.compose-options > summary { min-height: 36px; display: flex; align-items: center; color: var(--text-muted); cursor: pointer; list-style: none; }
+.compose-options > summary::before { content: '+'; margin-right: 6px; }
+.compose-options[open] > summary::before { content: '−'; }
+.compose-options[open] { max-height: 28dvh; overflow: auto; }
+.compose-options .compose-meta { margin-bottom: 6px; }
+.compose-options .compose-tldr { width: 100%; }
+.compose-reply-context { display: flex; gap: 8px; align-items: center; border-left: 2px solid var(--accent); padding: 6px 10px; color: var(--text-muted); font-size: var(--text-sm); }
+.compose-reply-context > span { flex: 1; min-width: 0; }
+.compose-reply-context q { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.compose-request-toggle { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; font-size: var(--text-sm); min-height: 36px; }
+.compose-card .compose-meta .compose-field { display: flex; flex-direction: row; flex-shrink: 0; }
+.compose-card .compose-meta .compose-title { flex: 1; min-width: 0; }
+.compose-card .thread-compose-tldr, .compose-card .compose-field .messages-select { font-size: var(--text-sm); }
+.inbox-views .inbox-view-count { font-size: var(--text-xs); }
+.thread-new-form .compose-request-toggle { display: inline-flex; text-transform: none; letter-spacing: normal; font-size: var(--text-sm); }
+.thread-new-form .compose-coordination label { grid-template-columns: minmax(0, 1fr); text-transform: none; letter-spacing: normal; font-size: var(--text-sm); }
+.thread-read-hint { color: var(--text-faint); font-size: var(--text-xs); padding: 3px 12px; border-bottom: 1px solid var(--border-soft); }
+@media (max-width: 760px) {
+  .inbox-views > button:not(.is-active) .inbox-view-label { display: inline; }
+  .message-action-layer { align-items: end; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .message-action-menu { width: 100%; }
+  .message-read-notice { bottom: 76px; width: max-content; }
+  .thread-message-actions .ui-btn { min-height: 44px; }
+  .thread-compose-reply.is-collapsed .compose-options { display: none; }
+  .compose-card .compose-foot .compose-send { min-height: 44px; }
+  .thread-new-form > .compose-meta { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .thread-new-form .compose-field .messages-select { max-width: none; flex: 1; }
+  .thread-new-form .compose-field { height: 40px; }
+  .thread-new-form .compose-title { width: 100%; box-sizing: border-box; }
+}

@@ -80,3 +80,55 @@ explicit `read`/`delivered` flags. All IDs, context and permissions are checked
 before any marker changes; invalid batches make no partial changes. Read marking
 never claims or answers a request. MCP exposes `mark_messages_read` alongside
 the existing singular tool.
+
+## Human message navigation
+
+The dashboard opens **My threads**, which includes threads you wrote in, joined,
+or received a personal message in. **All threads** shows the full archive.
+Reading and answering leave threads in these lists. Optional filters select
+unread, saved, awaiting-answer, or answered threads; search switches to all
+threads and opens the matching message. These filters are reflected in the URL.
+
+Each message has Reply and an actions menu, also available by long press or
+right click. The composer quotes its explicit reply target; an ordinary thread
+post does not silently reply to the last message visited. Titles can be omitted
+when creating a thread; the first line supplies a short title automatically.
+
+Read actions distinguish one message, all messages through a selected message,
+the entire thread, and all personal notifications. They include unloaded history
+and provide Undo. In Timeline, dwelling on a message marks earlier messages in
+that thread read by default; thread options can disable this behavior. The browser remembers
+where you were reading in each thread. Human read flags and positions remain
+browser-local, separate from agent acknowledgements and response completion.
+
+`POST /api/v1/dashboard/message-read-scope` resolves IDs for these actions without
+returning message bodies or writing any acknowledgement. It requires dashboard
+operator access. An optional `thread_id` selects the entire thread, and
+`through_id` limits it to messages through a checked target in that thread.
+Without a thread, it resolves personal notifications using the supplied dashboard
+identity, aliases, and sent-message IDs. Inbox `unread_only`, `saved_only`, and
+`response_status=waiting|answered` filters run before pagination.
+
+On phones, a floating Reply button opens the shared composer in a modal bottom
+sheet. Targeted Reply and Answer actions open the same sheet with their context.
+Closing it keeps the draft and reply target; sending closes it. The sheet follows
+the visible viewport when the keyboard opens, supports reduced motion, and closes
+when leaving Messages. First-time writers choose their name before it opens.
+Desktop keeps an inline composer, a grouped thread header and compact context
+controls, with a restrained reading column and quieter routing metadata. The
+thread-list divider remains resizable, and text follows the font-size setting.
+
+Messages use persistent **You**, **Reply to you**, or **For you** labels rather
+than large role-colored backgrounds. Read messages keep their normal text
+contrast; the read dot is separate from personal addressing. Reply links quote
+the source author and a short excerpt, including sources outside the loaded page.
+
+**Group replies** is enabled by default and is a presentation of existing `in_reply_to` chains.
+It does not create new thread IDs or change conversation/claim semantics. The
+root-message index includes complete reply counts, participants and personal
+unread IDs across history; replies are fetched in bounded pages on expansion.
+Descendants share one nesting level. Missing or invalid parent links remain
+visible as independent messages. Deep links open the necessary branch and page.
+Groups start collapsed and show their latest reply. Earlier collapsed replies stay unread: automatic read-through applies to Timeline;
+grouped mode marks only visible messages. Explicit bulk read actions still work.
+Timeline remains available; its URL uses `layout=timeline`. Latest replies use bounded previews, with full bodies loaded on demand. Opening a specific older reply reveals its group and page.

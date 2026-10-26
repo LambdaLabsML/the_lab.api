@@ -16,7 +16,7 @@ export interface OverviewSetup {
 }
 export interface DashboardLocation {
   route: DashboardRoute; overview?: OverviewSetup;
-  inbox?: { view: string; audience: "all" | "me" | "users"; query: string; status: string; sender: string };
+  inbox?: { view: string; audience: "all" | "me" | "users"; query: string; status: string; sender: string; filter?: string; layout?: "timeline" | "replies" };
 }
 export const MAX_INLINE_URL_LENGTH = 240;
 export const DEFAULT_CONTROLS: PlotValues = { chartView: "l", chartXAxis: "experiments", chartTimeCurve: "best", improvementsOnly: true, ideaMean: false, clipOutliers: false, reverseTime: false, colorMode: "status+improve", logScale: false, plotFilter: "" };
@@ -87,11 +87,13 @@ export function formatDashboardUrl(location: DashboardLocation): string {
   }
   if (route.dock) { params.set("dock", ""); if (route.thread) params.set("thread", String(route.thread)); if (route.message) params.set("message", String(route.message)); }
   if (inbox) {
-    if (inbox.view !== "for_you") params.set("inbox", inbox.view);
+    if (inbox.view !== "mine") params.set("inbox", inbox.view);
     if (inbox.audience !== "all") params.set("audience", inbox.audience);
     if (inbox.query) params.set(route.section === "messages" ? "q" : "inbox-search", inbox.query);
     if (inbox.status !== "all") params.set("status", inbox.status);
     if (inbox.sender) params.set("sender", inbox.sender);
+    if (inbox.filter && inbox.filter !== "all") params.set("show", inbox.filter);
+    if (inbox.layout === "timeline") params.set("layout", "timeline");
   }
   if (route.scope && route.section === "database") { params.set("scope", route.scope.label || String(route.scope.ideaId)); }
   if (route.edit) params.set("edit", "");
@@ -159,6 +161,6 @@ export function parseDashboardUrl(input: string): DashboardLocation & { viewRef?
       return { id: `url-${index}`, type: kind === "line" ? "metrics" as const : "scatter" as const, ...(kind === "line" ? { metric: axes[0] } : { x: axes[0], y: axes[1] || "" }), width: opts.has("half") ? "half" as const : "full" as const, height: height(opts.get("height")), controls: readControls(opts) };
     });
   }
-  const inbox = route.section === "messages" || route.dock ? { view: params.get("inbox") || "for_you", audience: ["me", "users"].includes(params.get("audience")!) ? params.get("audience") as "me" | "users" : "all" as const, query: params.get(route.section === "messages" ? "q" : "inbox-search") || "", status: params.get("status") || "all", sender: params.get("sender") || "" } : undefined;
+  const inbox = route.section === "messages" || route.dock ? { view: params.get("inbox") || "mine", audience: ["me", "users"].includes(params.get("audience")!) ? params.get("audience") as "me" | "users" : "all" as const, query: params.get(route.section === "messages" ? "q" : "inbox-search") || "", status: params.get("status") || "all", sender: params.get("sender") || "", filter: params.get("show") || "all", layout: params.get("layout") === "timeline" ? "timeline" as const : "replies" as const } : undefined;
   return { route, overview, inbox, viewRef, home: url.pathname === "/" && !url.search && !hash, legacy: legacy || !!hash || !!oldIdea };
 }

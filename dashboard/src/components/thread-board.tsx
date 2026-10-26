@@ -46,8 +46,12 @@ export function ThreadBoard({ threadId, sourceId, disabled }: { threadId: number
     } finally { setBusy(false); }
   };
   const visible = board?.entries.filter(entry => entry.status === "open") ?? [];
-  return <details class="thread-board" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary><strong>Current state</strong><span>{visible.length ? `${visible.filter(entry => entry.category === "decision").length} decisions · ${visible.filter(entry => entry.category === "item").length} open items · ${visible.filter(entry => entry.category === "pin").length} pins` : "Decisions, open items, and pins"}</span></summary>
+  const counts = ([['decision', 'decision'], ['item', 'open item'], ['pin', 'pin']] as const).flatMap(([category, label]) => {
+    const count = visible.filter(entry => entry.category === category).length;
+    return count ? [`${count} ${label}${count === 1 ? '' : 's'}`] : [];
+  });
+  return <details class={`thread-board${visible.length ? ' has-entries' : ''}`} open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary><strong>Current state</strong><span>{counts.join(' · ') || "Decisions, open items, and pins"}</span></summary>
     {error && <p role="alert" class="inbox-error">{error}</p>}
     {board && <div class="thread-board-content">
       {(["decision", "item", "pin"] as const).map(category => <section key={category}>

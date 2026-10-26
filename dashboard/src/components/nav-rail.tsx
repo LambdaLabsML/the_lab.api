@@ -74,7 +74,7 @@ export function NavRail({
         <span class="nav-rail-label">{it.label}</span>
       </button>
       {it.id === "messages" && unreadMessages > 0 && <button class="nav-rail-unread" title={`${unreadMessages} unread replies and messages for you`} aria-label={`Open ${unreadMessages} unread replies and messages for you`} onClick={() => {
-        inboxView.value = "for_you"; window.dispatchEvent(new Event("the-lab:show-inbox")); onSelect("messages");
+        inboxView.value = "mine"; window.dispatchEvent(new Event("the-lab:show-inbox")); onSelect("messages");
       }}>{fmtCount(unreadMessages)}</button>}
     </div>;
   };

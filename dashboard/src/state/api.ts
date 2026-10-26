@@ -25,7 +25,7 @@ import type {
   ThreadMeta,
   ThreadPage,
 } from "../lib/types";
-import { myName } from "./settings";
+import { myName, messagesMyNames } from "./settings";
 import { nameToSlug } from "../lib/identity";
 import { decodeResearchData, type ResearchData } from "../lib/research-data";
 
@@ -791,6 +791,8 @@ export async function getDashboardMessageNotifications(aliases: string[], sentId
 export async function getDashboardInbox(query: {
   view: import("./inbox").InboxView;
   unread_only?: boolean;
+  saved_only?: boolean;
+  response_status?: 'all' | 'waiting' | 'answered';
   q: string;
   status: "all" | "open" | "closed";
   sender: string;
@@ -807,16 +809,22 @@ export async function getDashboardInbox(query: {
   });
 }
 
+export function getDashboardReadScope(threadId?: number, throughId?: number, identity: { aliases: string[]; sent_ids: number[] } = { aliases: [], sent_ids: [] }): Promise<{ ids: number[] }> {
+  return fetchJson('/api/v1/dashboard/message-read-scope', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ thread_id: threadId, through_id: throughId,
+      ...identity, ...asUserBody() }),
+  });
+}
+
 export interface ThreadGap { after_id: number | null; before_id: number | null; count: number }
 
-export async function getThreadConversation(id: number, page: { before_id?: number; after_id?: number; around_id?: number } = {}, audience: "all" | "me" | "users" = "all", sentIds: number[] = [], signal?: AbortSignal): Promise<ThreadMeta & MessagePage & { next_before_id?: number; next_after_id?: number; gaps?: ThreadGap[] }> {
-  if (audience !== "all") return fetchJson(`/api/v1/dashboard/threads/${id}`, {
+export async function getThreadConversation(id: number, page: { before_id?: number; after_id?: number; around_id?: number; parent_id?: number } = {}, audience: "all" | "me" | "users" = "all", sentIds: number[] = [], signal?: AbortSignal, layout: 'timeline' | 'replies' = 'timeline', readIds: number[] = []): Promise<import('../lib/types').ConversationPage> {
+  return fetchJson(`/api/v1/dashboard/threads/${id}`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    signal, body: JSON.stringify({ ...page, limit: 30, audience, sent_ids: sentIds, ...asUserBody() }),
+    signal, body: JSON.stringify({ ...page, limit: 30, audience, layout, read_ids: readIds,
+      aliases: messagesMyNames.value.split(/[,;]/).map(value => value.trim()).filter(Boolean), sent_ids: sentIds, ...asUserBody() }),
   });
-  const qs = new URLSearchParams({ limit: "30", peek: "true" });
-  for (const [key, value] of Object.entries(page)) if (value != null) qs.set(key, String(value));
-  return fetchJson(`/api/v1/threads/${id}?${qs}`, { signal });
 }
 
 export async function getThreadContext(id: number, gap: Pick<ThreadGap, "after_id" | "before_id">): Promise<MessagePage> {

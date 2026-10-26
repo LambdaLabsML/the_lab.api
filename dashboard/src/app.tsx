@@ -173,7 +173,7 @@ export function App() {
           </>}
           <div class="research-toolbar-actions">
             {selected != null && <button class="ui-btn" aria-expanded={inspectorVisible} onClick={() => setDetailsOpen(v => !v)}>Idea #{selected} · Details</button>}
-            {section === "review" && !settingsOpen && <button class={`ui-btn${messagesDocked ? " is-active" : ""}`} aria-expanded={messagesDocked} onClick={() => { if (!messagesDocked && unread > 0) { inboxView.value = "for_you"; window.dispatchEvent(new Event("the-lab:show-inbox")); } setMessagesDocked(v => !v); setVisited(prev => new Set([...prev, "messages"])); }}>Messages{unread ? ` · ${unread} for you` : ""}</button>}
+            {section === "review" && !settingsOpen && <button class={`ui-btn${messagesDocked ? " is-active" : ""}`} aria-expanded={messagesDocked} onClick={() => { if (!messagesDocked && unread > 0) { inboxView.value = "mine"; window.dispatchEvent(new Event("the-lab:show-inbox")); } setMessagesDocked(v => !v); setVisited(prev => new Set([...prev, "messages"])); }}>Messages{unread ? ` · ${unread} for you` : ""}</button>}
           </div>
         </div>
         <div class={`research-body${messagesDocked && section === "review" ? " has-messages" : ""}`}>

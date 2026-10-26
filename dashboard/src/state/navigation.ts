@@ -7,7 +7,7 @@ import { reviewSearchPills } from "./review-filter";
 import { overviewPlots } from "./plots";
 import { artifactPath, editingPath } from "./artifacts";
 import { databaseScope, databaseTab } from "./database";
-import { inboxView, conversationAudience, inboxQuery, inboxStatus, inboxSender, type InboxView } from "./inbox";
+import { conversationLayout, inboxFilter, inboxView, conversationAudience, inboxQuery, inboxStatus, inboxSender, type InboxView } from "./inbox";
 import { controlsRevision, readPlotControls, restorePlotControls } from "../lib/hooks/use-plot-controls";
 import { parseDashboardUrl, formatDashboardUrl, routePath, MAX_INLINE_URL_LENGTH, type DashboardLocation, type DashboardRoute, type DetailView } from "../lib/dashboard-url";
 
@@ -67,7 +67,7 @@ function capture(): DashboardLocation {
       highlights: reviewSearchPills.value.filter(item => item.active !== false && ["idea", "experiment"].includes(item.category)).map(item => ({ category: item.category as "idea" | "experiment", value: item.value, label: item.category === "idea" ? `#${item.value}` : item.label })),
     };
   }
-  if (route.section === "messages" || route.dock) state.inbox = { view: inboxView.value, audience: conversationAudience.value, query: inboxQuery.value, status: inboxStatus.value, sender: inboxSender.value };
+  if (route.section === "messages" || route.dock) state.inbox = { view: inboxView.value, audience: conversationAudience.value, query: inboxQuery.value, status: inboxStatus.value, sender: inboxSender.value, filter: inboxFilter.value, layout: conversationLayout.value };
   return state;
 }
 function apply(state: DashboardLocation, keepOverview = false) {
@@ -101,11 +101,13 @@ function apply(state: DashboardLocation, keepOverview = false) {
       overviewPlots.value = view.plots.map((plot, index) => { const { controls, ...metadata } = plot; return { ...metadata, id: `url-${index}` }; });
     }
     if (state.inbox) {
-      inboxView.value = ["for_you", "mine", "all", "saved", "replies", "requests"].includes(state.inbox.view) ? state.inbox.view as InboxView : "for_you";
+      inboxView.value = ["for_you", "mine", "all", "saved", "replies", "requests"].includes(state.inbox.view) ? state.inbox.view as InboxView : "mine";
       conversationAudience.value = state.inbox.audience;
       inboxQuery.value = state.inbox.query;
       inboxStatus.value = ["all", "open", "closed"].includes(state.inbox.status) ? state.inbox.status as "all" | "open" | "closed" : "all";
       inboxSender.value = state.inbox.sender;
+      conversationLayout.value = state.inbox.layout === "timeline" ? "timeline" : "replies";
+      inboxFilter.value = ["all", "unread", "waiting", "answered", "saved"].includes(state.inbox.filter || "") ? state.inbox.filter as typeof inboxFilter.value : "all";
     }
   });
 }

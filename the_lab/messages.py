@@ -1259,6 +1259,7 @@ def dashboard_inbox(
     read_ids: set[int], saved_threads: set[int], view: str = "for_you", q: str = "",
     status: str = "all", sender: str = "", before_id: int | None = None, limit: int = 30,
     saved_focus: dict[str, int] | None = None, unread_only: bool = False,
+    saved_only: bool = False, response_status: str = 'all',
 ) -> dict:
     """Distinct dashboard threads, indexed over the entire archive in one pass.
 
@@ -1281,6 +1282,9 @@ def dashboard_inbox(
         return {**_compact_entry(m), "preview": excerpt, "mine": m["id"] in mine,
                 "thread_id": thread_key(m), "in_reply_to": m.get("in_reply_to")}
 
+    from .message_coordination import request_view
+    from .message_claims import list_claims
+    claims = list_claims(repo_dir) if any(message.get('request') for message in messages) else {}
     groups: dict[int, list[dict]] = {}
     for m in messages:
         groups.setdefault(thread_key(m), []).append(m)
@@ -1297,7 +1301,7 @@ def dashboard_inbox(
         own = [m for m in group if m["id"] in mine]
         personal = [m for m in group if addressed(m)]
         unread = [m for m in personal if m["id"] not in read_ids]
-        is_mine = bool(own or (viewer and viewer in (meta.get("members") or {})))
+        is_mine = bool(own or personal or (viewer and viewer in (meta.get("members") or {})))
         is_saved = tid in saved_threads
         counts["all"] += 1
         counts["mine"] += int(is_mine)
@@ -1308,6 +1312,15 @@ def dashboard_inbox(
             titles[tid] = meta.get("title") or ""
             continue
         if view == "for_you" and not unread or view == "mine" and not is_mine or view == "saved" and not is_saved:
+            continue
+        if unread_only and not unread or saved_only and not is_saved:
+            continue
+        requests = [request_view(m, claims) for m in group if m.get('request')]
+        waiting = [r for r in requests if r['status'] == 'open']
+        answered = sum(r['status'] == 'answered' for r in requests)
+        if response_status == 'waiting' and not waiting:
+            continue
+        if response_status == 'answered' and (waiting or not answered):
             continue
         if status != "all" and meta.get("status", "open") != status:
             continue
@@ -1334,7 +1347,10 @@ def dashboard_inbox(
         last = group[-1]
         rows.append({"id": tid, "cursor_id": last["id"], "_meta": meta,
                      "_own": own, "_unread": unread, "_focus": focus,
-                     "_question": question, "_saved": is_saved})
+                     "_question": question, "_saved": is_saved,
+                     "responses": {'waiting': len(waiting), 'answered': answered,
+                         'waiting_on': sorted({identity for r in waiting for identity in
+                             ([r['owner']] if r.get('owner') else [p['identity'] for p in r['responses'] if p['status'] != 'answered'])})}})
     if view == "replies":
         # Slack-style "replies": each message addressed to the viewer (a reply
         # to one of their messages, sent to them, or naming them), newest
@@ -1416,6 +1432,28 @@ def dashboard_inbox(
             "next_before_id": page[-1]["cursor_id"] if len(rows) > limit and page else None}
 
 
+def dashboard_read_scope(repo_dir: Path, *, viewer=None, aliases=(), sent_ids=(), thread_id=None, through_id=None):
+    """Resolve a browser read action across history without returning message bodies.
+
+    This never writes agent acknowledgements. The browser retains its human
+    read flags and can undo the action independently of all agent inboxes.
+    """
+    with _lock:
+        rows = list(_read(repo_dir)['messages'])
+    if through_id is not None:
+        target = next((m for m in rows if m['id'] == through_id), None)
+        if thread_id is None or target is None or thread_key(target) != thread_id:
+            raise ValueError('The read-through message must belong to the selected thread')
+    if thread_id is not None:
+        selected = [m for m in rows if thread_key(m) == thread_id]
+        if not selected:
+            raise KeyError('Thread not found')
+    else:
+        _, addressed = _dashboard_addressing(rows, viewer, list(aliases), set(sent_ids))
+        selected = [m for m in rows if addressed(m)]
+    return {'ids': [m['id'] for m in selected if through_id is None or m['id'] <= through_id]}
+
+
 def _compact_entry(m: dict) -> dict:
     """Skim-friendly message shape: no full text, just enough to triage.
 
@@ -1448,6 +1486,7 @@ def get_thread(
     around_id: int | None = None, after_id: int | None = None,
     audience: str = "all", viewer: str | None = None, sent_ids: set[int] | None = None,
     context: bool = False,
+    layout: str = 'timeline', parent_id: int | None = None, read_ids=(), aliases=(),
 ) -> dict:
     """Thread metadata, members and the messages the caller can see.
 
@@ -1504,6 +1543,15 @@ def get_thread(
                  or (person(m.get("to")) and (audience == "users" or
                      (m.get("to") or "").removeprefix("agent:") in {viewer, UI_USER, f"agent:{UI_USER}"} - {None}))]
     total = len(group)
+    if layout == 'replies':
+        if context or offset is not None:
+            raise ValueError('Grouped replies use message cursors, not context or offset')
+        from .message_branches import page
+        _, addressed = _dashboard_addressing(full_group, viewer, list(aliases), set(sent_ids or ()))
+        out.update(page(full_group, group, limit=limit, before_id=before_id, after_id=after_id,
+            around_id=around_id, parent_id=parent_id, read_ids=set(read_ids), addressed=addressed))
+        out['members'] = members
+        return out
     if sum(value is not None for value in (before_id, around_id, after_id, offset)) > 1:
         raise ValueError("choose one of before_id, around_id, after_id or offset")
     start_override = None
@@ -1544,6 +1592,11 @@ def get_thread(
         "messages": [_compact_entry(m) for m in window] if fields == "tldr" else window,
         "total": total, "limit": limit, "offset": offset_out,
     })
+    if operator:
+        from .message_branches import contexts
+        _, addressed = _dashboard_addressing(full_group, viewer, list(aliases), set(sent_ids or ()))
+        out['reply_contexts'] = contexts(window, full_group)
+        out['messages'] = [{**message, 'addressed_to_me': addressed(message)} for message in out['messages']]
     if next_before_id is not None:
         out["next_before_id"] = next_before_id
     if end < total and window:

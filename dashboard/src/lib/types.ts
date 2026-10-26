@@ -225,6 +225,7 @@ export interface PromptMeta {
 }
 
 export interface MessageEntry {
+  body_truncated?: boolean;
   preview?: string;
   ref?: string;
   notify?: string[];
@@ -307,6 +308,13 @@ export interface MessagePage {
   limit: number;
   offset: number;
 }
+
+export interface ReplyContext { id: number; from_agent: string | null; preview: string }
+export interface ReplyGroup { total: number; unread_ids: number[]; participants: string[]; latest_id: number; latest?: MessageEntry | null }
+export type ConversationPage = ThreadMeta & MessagePage & {
+  next_before_id?: number | null; next_after_id?: number | null; gaps?: { after_id: number | null; before_id: number | null; count: number }[];
+  reply_groups?: Record<string, ReplyGroup>; reply_contexts?: Record<string, ReplyContext>; focus_parent_id?: number | null;
+};
 
 /** A known human identity (GET /api/v1/humans): the catch-all "user" (name
  *  null) or a named "user:<name>". */
@@ -466,6 +474,7 @@ export interface InboxMessagePreview {
   in_reply_to?: number | null;
 }
 export interface InboxThread extends ThreadMeta {
+  responses?: { waiting: number; answered: number; waiting_on: string[] };
   my_message_count: number;
   participants?: string[];
   idea_ids?: number[];

@@ -460,6 +460,8 @@ class DashboardInboxQuery(BaseModel):
     saved_focus: dict[str, int] = Field(default_factory=dict)
     view: Literal["for_you", "mine", "all", "saved", "replies"] = "for_you"
     unread_only: bool = False
+    saved_only: bool = False
+    response_status: Literal['all', 'waiting', 'answered'] = 'all'
     q: str = ""
     status: Literal["all", "open", "closed"] = "all"
     sender: str = ""
@@ -467,7 +469,19 @@ class DashboardInboxQuery(BaseModel):
     limit: int = Field(default=30, ge=1, le=100)
 
 
+class DashboardReadScope(BaseModel):
+    as_user: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+    sent_ids: list[int] = Field(default_factory=list)
+    thread_id: int | None = Field(default=None, ge=1)
+    through_id: int | None = Field(default=None, ge=1)
+
+
 class DashboardConversationQuery(BaseModel):
+    layout: Literal['timeline', 'replies'] = 'timeline'
+    parent_id: int | None = Field(default=None, ge=1)
+    read_ids: list[int] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list)
     context: bool = False
     as_user: str | None = None
     audience: Literal["all", "me", "users"] = "all"

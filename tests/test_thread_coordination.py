@@ -215,6 +215,20 @@ class ThreadCoordinationTests(TestCase):
         result=messages.dashboard_notifications(self.repo,viewer='user:david',aliases=[],sent_ids=set())
         self.assertIn(message['id'],result['personal_ids'])
 
+    def test_grouped_latest_reply_has_a_request_checklist_and_bounded_body(self):
+        tid=self.thread()
+        latest=self.send(tid,'Question body ' * 200,'alpha',in_reply_to=tid,
+            request={'responders':['beta']})
+        response=self.post(f'/dashboard/threads/{tid}',{'layout':'replies','as_user':'david'})
+        self.assertEqual(response.status_code,200,response.text)
+        preview=response.json()['reply_groups'][str(tid)]['latest']
+        self.assertEqual(preview['id'],latest['id'])
+        self.assertTrue(preview['body_truncated'])
+        self.assertLessEqual(len(preview['text']),1200)
+        self.assertEqual(preview['request']['responses'][0]['identity'],'beta')
+        self.assertEqual(preview['request']['status'],'open')
+        self.assertNotIn('read_by',preview)
+
     def test_named_human_can_answer_catch_all_human_request(self):
         tid=self.thread()
         question=self.send(tid,'Please review this','alpha',request={'responders':['user']})

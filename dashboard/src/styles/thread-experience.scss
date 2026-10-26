@@ -1,0 +1,154 @@
+/* Shared structure; desktop adds hierarchy without changing the phone reader. */
+.thread-heading-copy { flex: 1; min-width: 0; }
+.thread-heading-copy .thread-detail-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--text-base); font-weight: 600; }
+.thread-heading-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 5px; color: var(--text-faint); font-size: var(--text-xs); }
+.thread-header-actions { display: flex; align-items: center; flex: 0 0 auto; gap: 6px; margin-left: auto; }
+.thread-header-actions .thread-save { margin-left: 0; }
+.thread-context-strip { flex: 0 0 auto; min-height: 0; }
+.thread-message-recipient { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.thread-desktop-composer { flex: 0 0 auto; min-width: 0; }
+.thread-reply-launcher, .thread-composer-dialog { display: none; }
+
+@media (min-width: 761px) {
+  .thread-layout { background: var(--bg); }
+  .thread-detail { padding: 0; background: var(--bg-elev); }
+  .thread-detail-head { padding: 20px 24px 16px; gap: 12px; background: var(--bg); }
+  .thread-detail-head .thread-detail-title { font-size: var(--text-lg); line-height: 1.4; }
+  .thread-detail-head .thread-heading-copy { min-width: min(180px, calc(100% - 48px)); }
+  .thread-detail-head > .thread-back { min-width: 28px; min-height: 32px; padding: 0; }
+  .thread-detail-head .thread-save, .thread-detail-head .thread-options > summary { min-height: 32px; }
+  .thread-heading-meta { gap: 12px; }
+  .thread-context-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 8px 24px; border-bottom: 1px solid var(--border-soft); background: var(--bg); }
+  .thread-context-strip .thread-board { flex: 1 1 180px; min-width: 0; border: 0; }
+  .thread-context-strip .thread-board > summary { align-items: center; min-height: 30px; padding: 0; overflow: hidden; }
+  .thread-board:not([open]):not(.has-entries) > summary > span { display: none; }
+  .thread-context-strip .thread-board > summary > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .thread-context-strip .thread-board[open] { flex-basis: 100%; order: 2; }
+  .thread-context-strip .thread-board-content { padding: 12px 0; }
+  .thread-context-strip .thread-summary { flex: 1 1 100%; order: 3; border: 0; }
+  .thread-context-strip .thread-audience { flex: 0 1 auto; border: 0; padding: 0; gap: 2px; }
+  .thread-audience .ui-btn { min-height: 30px; padding: 4px 9px; color: var(--text-muted); }
+  .thread-audience .ui-btn.is-active { color: var(--text); background: var(--bg-hi); }
+  .thread-context-strip .thread-read-hint { display: none; }
+  .thread-message-list { padding: 12px max(20px, calc((100% - 820px) / 2)); overscroll-behavior: contain; }
+  .thread-message { position: relative; padding: 14px 16px; margin-bottom: 2px; border-bottom-color: var(--border-soft); border-radius: var(--radius-sm); }
+  .thread-message.is-for-me, .thread-message.is-unread, .thread-message.is-from-human { padding-left: 16px; background: transparent; box-shadow: none; }
+  .thread-message.is-from-user { padding-left: 16px; background: color-mix(in srgb, var(--text) 3%, transparent); box-shadow: inset 2px 0 var(--border); }
+  .thread-message.is-for-me.is-unread { box-shadow: inset 2px 0 color-mix(in srgb, var(--yellow) 65%, transparent); }
+  .thread-message.is-unread:not(.is-for-me) { box-shadow: inset 2px 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+  .thread-message-meta { padding-right: 90px; flex-wrap: wrap; gap: 6px 10px; }
+  .thread-message-meta > .msg-dot, .thread-message-recipient.is-thread { display: none; }
+  .thread-message-meta .thread-participant-avatar { width: 20px; height: 20px; flex-basis: 20px; }
+  .thread-message-body { padding: 8px 0 0 30px; line-height: 1.7; }
+  .thread-message-parent { margin-bottom: 4px; font-size: var(--text-xs); }
+  .thread-message-parent .rt-msg { color: var(--text-faint); text-decoration-color: var(--border); }
+  .thread-message-parent .rt-msg:hover { color: var(--accent); }
+  .thread-message-actions { position: absolute; right: 12px; top: 10px; gap: 2px; }
+  .thread-message-actions .ui-btn { min-height: 28px; padding: 3px 7px; color: var(--text-muted); }
+  .thread-message-actions .ui-btn:hover, .thread-message-actions .ui-btn:focus-visible { color: var(--text); background: var(--bg-hi); }
+  .thread-request { margin-left: 30px; background: transparent; }
+  .thread-desktop-composer { padding: 12px max(20px, calc((100% - 820px) / 2)) 16px; border-top: 1px solid var(--border-soft); background: var(--bg); }
+  .thread-desktop-composer .compose-card.thread-compose-reply { margin: 0; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--bg-elev); }
+  .thread-desktop-composer .compose-options > summary { min-height: 28px; }
+  .thread-desktop-composer .compose-text { min-height: 64px; border-color: transparent; background: transparent; }
+  .thread-desktop-composer .compose-text:focus { border-color: var(--border); }
+  .thread-desktop-composer .compose-foot { padding-top: 2px; }
+  .thread-desktop-composer .compose-card.is-collapsed { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .thread-desktop-composer .is-collapsed .compose-options, .thread-desktop-composer .is-collapsed .compose-request-toggle { display: none; }
+  .thread-desktop-composer .is-collapsed .compose-text { height: 40px !important; min-height: 40px; max-height: 40px; }
+  .thread-desktop-composer .is-collapsed .compose-foot { padding: 0; }
+  .message-inbox { container-type: inline-size; container-name: message-index; }
+  .message-inbox .inbox-heading { padding: 20px 16px 12px; flex-wrap: wrap; }
+  .message-inbox .inbox-views { margin: 0 14px 8px; padding: 3px; gap: 2px; background: var(--bg-elev); border: 0; border-radius: var(--radius-md); }
+  .message-inbox .inbox-views > button { min-height: 34px; border: 0; background: transparent; color: var(--text-muted); }
+  .message-inbox .inbox-views > button.is-active { color: var(--text); background: var(--bg-hi); }
+  .message-inbox .inbox-search { padding: 0 16px 8px; }
+  .message-inbox .inbox-shortcuts { padding-inline: 16px; gap: 4px; }
+  .message-inbox .inbox-show { min-height: 32px; border-color: transparent; background: transparent; padding-left: 0; }
+  .message-inbox .inbox-shortcuts .ui-btn, .message-inbox .inbox-filters summary { min-height: 32px; }
+  .message-inbox .inbox-description { padding: 8px 16px 12px; }
+  .message-inbox .inbox-row { padding: 12px 16px; gap: 5px; }
+  .message-inbox .inbox-row.is-selected { background: var(--bg-elev); box-shadow: inset 2px 0 var(--accent); }
+  .message-inbox .inbox-row-top strong { line-height: 1.5; }
+  @container message-index (max-width: 340px) {
+    .inbox-views { grid-template-columns: minmax(0, 1fr); }
+    .inbox-heading .ui-btn { margin-left: auto; }
+  }
+}
+
+@media (max-width: 760px) {
+  .thread-heading-copy .thread-detail-title { font-size: var(--text-sm); }
+  .thread-heading-meta { display: none; }
+  .thread-context-strip { max-height: 45dvh; overflow: auto; }
+  .thread-detail { position: relative; }
+  .thread-message-list { padding-bottom: 72px; }
+  .thread-reply-launcher { position: absolute; z-index: 5; right: 14px; bottom: max(12px, env(safe-area-inset-bottom)); display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-hi); color: var(--text); box-shadow: var(--shadow-md); cursor: pointer; font: inherit; font-size: var(--text-sm); }
+  .thread-reply-launcher > span { font-size: var(--text-base); }
+  .thread-reply-launcher.has-draft { border-color: var(--accent); }
+  .thread-composer-dialog { position: fixed; inset: auto 0 var(--composer-keyboard, 0px); margin: 0; width: 100%; max-width: none; max-height: min(640px, calc(var(--composer-viewport, 100dvh) - 12px)); box-sizing: border-box; padding: 0 12px max(12px, env(safe-area-inset-bottom)); border: 0; border-top: 1px solid var(--border); border-radius: var(--radius-lg) var(--radius-lg) 0 0; background: var(--bg-elev); color: var(--text); box-shadow: var(--shadow-lg); overflow: auto; overscroll-behavior: contain; }
+  .thread-composer-dialog[open] { display: flex; flex-direction: column; animation: thread-composer-enter 180ms ease-out; }
+  .thread-composer-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+  .thread-composer-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; flex: 0 0 auto; font-size: var(--text-sm); }
+  .thread-composer-sheet-head::before { content: ''; position: absolute; width: 32px; height: 3px; border-radius: var(--radius-sm); background: var(--border); top: 5px; left: calc(50% - 16px); }
+  .thread-composer-sheet-head .ui-btn { min-width: 44px; min-height: 44px; font-size: var(--text-base); }
+  .thread-composer-dialog .compose-card.thread-compose-reply { margin: 0; padding: 0; border: 0; background: transparent; overflow: auto; min-height: 0; }
+  .thread-composer-dialog .compose-options { flex: 0 0 auto; }
+  .thread-composer-dialog .compose-options[open] { max-height: min(240px, 35dvh); overflow: auto; }
+  .thread-composer-dialog .compose-text { flex: 1 0 auto; min-height: min(128px, 24dvh); max-height: 32dvh; }
+  .thread-composer-dialog .compose-foot { position: sticky; bottom: 0; flex: 0 0 auto; padding: 8px 0 0; background: var(--bg-elev); }
+}
+@keyframes thread-composer-enter { from { transform: translateY(24px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .thread-composer-dialog[open] { animation: none; } }
+
+/* Message meaning stays legible after reading; read state only changes its dot. */
+.thread-entry-messages { list-style: none; padding: 0; margin: 0; }
+.thread-message-list .thread-message:is(.is-for-me, .is-from-user, .is-from-human, .is-unread, .is-read) { background: transparent; box-shadow: none; }
+.thread-message-list .thread-message { position: relative; color: var(--text); }
+.thread-message-list .thread-message-body { color: var(--text); opacity: 1; }
+.thread-message-meta > .msg-dot, .thread-message-recipient.is-thread { display: none; }
+.thread-message-meta { flex-wrap: wrap; }
+.thread-message-kind { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--radius-sm); font-size: var(--text-xs); line-height: 1.6; white-space: nowrap; }
+.thread-message-kind.is-you { color: var(--text); border: 1px solid var(--border); }
+.thread-message-kind.is-personal { color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-soft)); }
+.thread-message-list .thread-message-parent { margin: 8px 0 2px 30px; font-size: var(--text-xs); }
+.thread-message-parent .rt-msg { display: flex; align-items: baseline; gap: 7px; min-width: 0; width: fit-content; max-width: 100%; padding: 3px 0; color: var(--text-muted); text-decoration: none; line-height: 1.5; }
+.thread-message-parent .rt-msg:hover { color: var(--accent); }
+.thread-reply-icon { flex: 0 0 auto; }
+.thread-reply-source { flex: 0 0 auto; font-weight: 500; }
+.thread-reply-excerpt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-message-list .thread-request { background: transparent; border-left: 1px solid var(--border); }
+.thread-layout-choice { flex: 0 0 auto; }
+.thread-layout-choice .ui-btn { min-height: 30px; padding: 4px 9px; font-size: var(--text-xs); }
+.thread-group-toggle { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; width: calc(100% - 30px); margin: 0 0 10px 30px; padding: 8px 10px; min-height: 36px; color: var(--text-muted); background: transparent; border: 0; border-radius: var(--radius-sm); text-align: left; font: inherit; font-size: var(--text-sm); cursor: pointer; }
+.thread-group-toggle:hover, .thread-group-toggle:focus-visible { color: var(--text); background: var(--bg-hi); }
+.thread-group-toggle strong { font-weight: 500; }
+.thread-group-toggle.has-unread strong, .thread-group-unread { color: var(--accent); }
+.thread-group-unread { font-size: var(--text-xs); }
+.thread-group-people { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--text-muted); }
+.thread-subthread { margin: 0 0 14px 30px; border-left: 1px solid var(--border); }
+.thread-subthread .thread-message { border-radius: 0; }
+.thread-branch-loading { color: var(--text-muted); font-size: var(--text-sm); padding: 8px 14px; }
+.thread-latest-reply { margin: 0 0 14px 30px; }
+.thread-latest-caption { display: block; padding: 0 16px; color: var(--text-muted); font-size: var(--text-xs); }
+.thread-read-full { margin-top: 6px; color: var(--accent); font-size: var(--text-sm); }
+.message-inbox .inbox-unread-pill { color: var(--accent); background: transparent; border-color: color-mix(in srgb, var(--accent) 35%, var(--border-soft)); }
+@keyframes thread-message-flash {
+  0%, 35% { background: color-mix(in srgb, var(--accent) 6%, transparent); outline: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); outline-offset: -1px; }
+  100% { background: transparent; outline-color: transparent; }
+}
+@media (min-width: 761px) {
+  .thread-message-list .thread-message:is(.is-for-me, .is-from-user, .is-from-human, .is-unread) { padding-left: 16px; }
+}
+@media (max-width: 760px) {
+  .thread-context-strip { display: flex; flex-wrap: wrap; align-items: center; }
+  .thread-context-strip > .thread-board, .thread-context-strip > .thread-summary, .thread-context-strip > .thread-read-hint { flex: 1 1 100%; }
+  .thread-context-strip .thread-audience { flex: 1 1 auto; padding-inline: 0; }
+  .thread-layout-choice { margin-right: 10px; }
+  .thread-layout-choice .ui-btn { min-height: 36px; }
+  .thread-message-list .thread-message { padding-inline: 12px; }
+  .thread-message-list .thread-message-body { padding-left: 0; }
+  .thread-message-list .thread-message-parent { margin-left: 0; }
+  .thread-subthread { margin-left: 10px; }
+  .thread-latest-reply { margin-left: 10px; }
+  .thread-group-toggle { margin-left: 0; width: 100%; min-height: 44px; }
+}

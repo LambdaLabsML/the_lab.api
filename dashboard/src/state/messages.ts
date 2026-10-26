@@ -16,7 +16,7 @@
 // previews cross the network. Websocket events reconcile this bounded feed.
 
 import { effect, signal } from "@preact/signals";
-import { getDashboardMessageNotifications } from "./api";
+import { getDashboardMessageNotifications, getDashboardReadScope } from "./api";
 import { messagesMyNames, messagesReadByMe, myName } from "./settings";
 import { humanIdForName } from "../lib/identity";
 import { subscribeWsEvents } from "./ws";
@@ -155,6 +155,24 @@ export function markMessagesReadByMe(ids: number[], read = true): void {
     else delete next[String(id)];
   }
   messagesReadByMe.value = next;
+}
+
+export const readActionNotice = signal<{ label: string; ids: number[]; read: boolean } | null>(null);
+export async function humanReadScope(threadId?: number, throughId?: number): Promise<number[]> {
+  const result = await getDashboardReadScope(threadId, throughId, {
+    aliases: messagesMyNames.value.split(/[,;]/).map(value => value.trim()).filter(Boolean), sent_ids: dashboardSentMessageIds(),
+  });
+  return result.ids;
+}
+export function applyHumanReadAction(ids: number[], read: boolean, label: string): void {
+  const changed = ids.filter(id => !!messagesReadByMe.peek()[String(id)] !== read);
+  markMessagesReadByMe(changed, read);
+  readActionNotice.value = { label, ids: changed, read };
+}
+export function undoHumanReadAction(): void {
+  const action = readActionNotice.value;
+  if (action) markMessagesReadByMe(action.ids, !action.read);
+  readActionNotice.value = null;
 }
 
 /** Mark every loaded message in a conversation read (safe no-op if paged out). */

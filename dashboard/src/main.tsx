@@ -95,3 +95,4 @@ render(<App />, document.getElementById("app")!);
 import "./styles/research.scss";
 
 import "./styles/inbox.scss";
+import "./styles/thread-experience.scss";
