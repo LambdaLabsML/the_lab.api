@@ -35,3 +35,12 @@ or JSON transport removing spaces.
 Clients that cache MCP schemas and ignore `tools/list_changed` need to reconnect
 or relaunch to see the new types. Existing string calls remain valid. No
 heuristic rewrites of identifiers, code, URLs or historical messages are made.
+
+## Experiment files
+
+Each experiment's **Browse files** button opens its script folder in a lightbox.
+It starts with a file listing, supports subfolders and a selector, and previews
+Markdown, text/JSON/logs, images, sandboxed HTML, PDFs and media. Text previews
+read at most 512 kB; Download retrieves the complete file. The file browser has
+a reloadable `/ideas/<id>/experiments/<label>/files` URL. It is read-only and
+rejects path traversal and symlinks outside the experiment's published files.

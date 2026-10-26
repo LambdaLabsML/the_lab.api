@@ -36,7 +36,7 @@ export function navigateSection(section: DashboardRoute["section"]) {
 export function setDetailLocation(params: { idea?: string | number | null; exp?: string | number | null; view?: string | number | null }) {
   if (params.view == null) { detailLocation.value = null; return; }
   const idea = Number(params.idea ?? settings.selectedIdea.value);
-  if (idea > 0 && ["log", "output", "script", "diff"].includes(String(params.view))) {
+  if (idea > 0 && ["log", "output", "script", "diff", "files"].includes(String(params.view))) {
     const next = { idea, experiment: params.exp == null ? undefined : String(params.exp), view: params.view as DetailView };
     if (JSON.stringify(detailLocation.value) !== JSON.stringify(next)) detailLocation.value = next;
   }

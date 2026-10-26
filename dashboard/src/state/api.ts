@@ -447,6 +447,14 @@ export interface ArtifactEntry {
   external?: boolean;
 }
 
+export function listExperimentFiles(ref: string, path: string, signal?: AbortSignal): Promise<{ path: string; base: string; entries: ArtifactEntry[]; truncated: boolean }> {
+  return fetchJson(`/api/v1/experiments/${encodeURIComponent(ref)}/files?path=${encodeURIComponent(path)}`, { signal });
+}
+
+export function previewExperimentFile(ref: string, path: string, signal?: AbortSignal): Promise<{ text: string; truncated: boolean }> {
+  return fetchJson(`/api/v1/experiments/${encodeURIComponent(ref)}/file-preview?path=${encodeURIComponent(path)}`, { signal });
+}
+
 /** GET /api/v1/artifacts?path= — one directory of .the_lab/artifacts. */
 export async function listArtifacts(path: string): Promise<{ path: string; base: string; entries: ArtifactEntry[]; truncated: boolean }> {
   return fetchJson(`/api/v1/artifacts?path=${encodeURIComponent(path)}`);

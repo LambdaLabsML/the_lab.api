@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { useEscape } from "../lib/hooks";
 import { IconButton } from "./ui";
 
@@ -37,6 +37,12 @@ function CloseIcon() {
 
 export function Lightbox({ title, onClose, children, toolbar, bodyRef, onBodyScroll, bodyClass }: LightboxProps) {
   const [full, setFull] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    root.current?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
+  }, []);
   // Escape-to-close via the shared window-level handler (auto cleanup).
   useEscape(onClose);
 
@@ -49,7 +55,13 @@ export function Lightbox({ title, onClose, children, toolbar, bodyRef, onBodyScr
 
   return (
     <div class={`lightbox-backdrop${full ? " is-full" : ""}`} onClick={handleBackdrop}>
-      <div class={`lightbox${full ? " is-full" : ""}`}>
+      <div ref={root} class={`lightbox${full ? " is-full" : ""}`} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} onKeyDown={e => {
+        if (e.key !== "Tab") return;
+        const nodes = [...root.current!.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, iframe, [tabindex="0"]')].filter(node => node.getClientRects().length && !(node as HTMLButtonElement).disabled);
+        if (!nodes.length) { e.preventDefault(); return; }
+        if (e.shiftKey && (document.activeElement === nodes[0] || document.activeElement === root.current)) { e.preventDefault(); nodes[nodes.length - 1].focus(); }
+        else if (!e.shiftKey && (document.activeElement === nodes[nodes.length - 1] || document.activeElement === root.current)) { e.preventDefault(); nodes[0].focus(); }
+      }}>
         <div class="lightbox-header">
           <span class="lightbox-title">{title}</span>
           {toolbar && <span class="lightbox-toolbar">{toolbar}</span>}

@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 
 from .. import jsonio
+from ..local_credentials import is_local_credential_file
 from ..response_views import FIELDS_HELP, field_names, key_catalog, select, conditional_json
 from ..git_ops import GitError, resolve_commit
 from ..deps import (
@@ -934,6 +935,72 @@ def _not_modified(request: Request, etag: str) -> bool:
 ARTIFACTS_LIST_MAX = 2000
 
 
+def _experiment_file_path(exp_ref: str, path: str = "") -> tuple[Path, Path, str]:
+    exp = _resolve_exp(exp_ref)
+    script = exp.get("script")
+    if not script:
+        raise HTTPException(404, "experiment folder not found")
+    requested = Path(path)
+    if requested.is_absolute() or ".." in requested.parts or "\\" in path:
+        raise HTTPException(403, "access denied")
+    script_path = REPO_DIR / script
+    try:
+        base = script_path.parent.relative_to(REPO_DIR).as_posix()
+    except ValueError:
+        raise HTTPException(403, "access denied")
+    if ".." in Path(base).parts:
+        raise HTTPException(403, "access denied")
+    root = script_path.parent.resolve()
+    repo_root = REPO_DIR.resolve()
+    if root != repo_root and repo_root not in root.parents and not _in_shared_job_dir(root):
+        raise HTTPException(403, "access denied")
+    target = (script_path.parent / requested).resolve()
+    if (target != root and root not in target.parents) and not _in_shared_job_dir(target):
+        raise HTTPException(403, "access denied")
+    if is_local_credential_file(REPO_DIR, target):
+        raise HTTPException(403, "access denied")
+    return root, target, base
+
+
+@router.get("/experiments/{exp_ref}/files", include_in_schema=False)
+def list_experiment_files(exp_ref: str, path: str = ""):
+    """List an experiment's script folder, including saved results and folders."""
+    root, target, base = _experiment_file_path(exp_ref, path)
+    if not target.is_dir():
+        raise HTTPException(404, "directory not found")
+    entries = []
+    with os.scandir(target) as listing:
+        for entry in listing:
+            try:
+                resolved = Path(entry.path).resolve()
+                allowed = (resolved == root or root in resolved.parents or _in_shared_job_dir(resolved)) and not is_local_credential_file(REPO_DIR, resolved)
+                is_dir = entry.is_dir()
+                if not is_dir and not entry.is_file():
+                    continue
+                stat = entry.stat() if allowed else None
+            except OSError:
+                continue
+            entries.append({"name": entry.name, "kind": "dir" if is_dir else "file",
+                            "size": stat.st_size if stat and not is_dir else None,
+                            "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat() if stat else None,
+                            **({"external": True} if not allowed else {})})
+    entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].lower()))
+    return {"path": Path(path).as_posix() if path else "", "base": base,
+            "entries": entries[:ARTIFACTS_LIST_MAX], "truncated": len(entries) > ARTIFACTS_LIST_MAX}
+
+
+@router.get("/experiments/{exp_ref}/file-preview", include_in_schema=False)
+def preview_experiment_file(exp_ref: str, path: str):
+    """Bounded text preview: browsing a large result never downloads it all."""
+    _, target, _ = _experiment_file_path(exp_ref, path)
+    if not target.is_file():
+        raise HTTPException(404, "file not found")
+    limit = 512_000
+    with target.open("rb") as stream:
+        content = stream.read(limit + 1)
+    return {"text": content[:limit].decode("utf-8", errors="replace"), "truncated": len(content) > limit}
+
+
 @router.get("/artifacts", include_in_schema=False)
 def list_artifacts(path: str = Query(default="", description="Directory under .the_lab/artifacts")):
     """List one directory of the shared ``.the_lab/artifacts`` tree (for the
@@ -1114,6 +1181,8 @@ def serve_repo_file(file_path: str, request: Request = None):
     except Exception:
         raise HTTPException(400, "invalid path")
     repo_root = REPO_DIR.resolve()
+    if is_local_credential_file(repo_root, full_path):
+        raise HTTPException(403, "access denied")
     in_repo = full_path == repo_root or repo_root in full_path.parents
     external_image = False
     if not in_repo and _in_shared_job_dir(full_path):

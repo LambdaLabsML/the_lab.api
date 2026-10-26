@@ -2,7 +2,7 @@
 import type { PlotValues } from "./hooks/use-plot-controls";
 import type { Plot } from "../state/plots";
 export type Section = "review" | "messages" | "artifacts" | "database" | "queue";
-export type DetailView = "log" | "output" | "script" | "diff";
+export type DetailView = "log" | "output" | "script" | "diff" | "files";
 export interface DashboardRoute {
   section: Section; settings?: boolean; tool?: string; artifact?: string; edit?: boolean;
   thread?: number; message?: number; dock?: boolean; database?: "experiments" | "ideas" | "graph" | "log";
@@ -124,14 +124,14 @@ export function parseDashboardUrl(input: string): DashboardLocation & { viewRef?
       const key = parts.shift();
       if (key === "ideas") route.idea = id(parts.shift());
       else if (key === "experiments") route.experiment = parts.shift();
-      else if (["log", "output", "script", "diff"].includes(key!)) route.view = key as DetailView;
+      else if (["log", "output", "script", "diff", "files"].includes(key!)) route.view = key as DetailView;
     }
   }
   route.idea ??= oldIdea;
   route.experiment ??= params.get("e") || oldView.get("exp") || undefined;
   const oldPanel = params.get("view")?.split("/");
   const panel = oldPanel?.[0] || oldView.get("view");
-  if (panel && ["log", "output", "script", "diff"].includes(panel)) { route.view = panel as DetailView; route.experiment ||= oldPanel?.slice(1).join("/") || undefined; legacy = true; }
+  if (panel && ["log", "output", "script", "diff", "files"].includes(panel)) { route.view = panel as DetailView; route.experiment ||= oldPanel?.slice(1).join("/") || undefined; legacy = true; }
   route.dock = params.has("dock") || undefined;
   if (route.dock) { route.thread = id(params.get("thread") ?? undefined); route.message = id(params.get("message") ?? undefined); }
   if (route.section === "messages" && params.has("message")) route.message = id(params.get("message") ?? undefined);

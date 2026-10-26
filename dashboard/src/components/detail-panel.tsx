@@ -14,6 +14,8 @@ import { focusMessageId } from "../state/agent-activity";
 import { subscribeWsEvents } from "../state/ws";
 import { formatTime, badgeHtml, escapeHtml, fmtScoreShort } from "../lib/format";
 import { Lightbox } from "./lightbox";
+import { lazy, Suspense } from "preact/compat";
+const ExperimentFiles = lazy(() => import("./experiment-files").then(module => ({ default: module.ExperimentFiles })));
 import { JsonView } from "./json-view";
 import { Eyebrow, Stat, Badge, Toggle, EmptyState, type BadgeTone } from "./ui";
 import { useEntityNav, useDisclosure } from "../lib/hooks";
@@ -67,6 +69,7 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
 
   // Script lightbox
   const [scriptExp, setScriptExp] = useState<Experiment | null>(null);
+  const [filesExp, setFilesExp] = useState<Experiment | null>(null);
   const [scriptContent, setScriptContent] = useState<string | null>(null);
   const [scriptLoading, setScriptLoading] = useState(false);
 
@@ -129,7 +132,7 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
   useEffect(() => {
     const key = requestedDetail ? `${requestedDetail.idea}:${requestedDetail.experiment || ""}:${requestedDetail.view}` : null;
     if (handledDetail.current === key) return;
-    setLogExp(null); setScriptExp(null); setOutputExp(null); setDiffOpen(false);
+    setLogExp(null); setScriptExp(null); setOutputExp(null); setFilesExp(null); setDiffOpen(false);
     if (!requestedDetail) { handledDetail.current = null; return; }
     if (!idea || idea.id !== requestedDetail.idea) return;
     if (requestedDetail.view === "diff") { handledDetail.current = key; openDiff(false); return; }
@@ -139,6 +142,7 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
     if (requestedDetail.view === "log") openLog(experiment);
     else if (requestedDetail.view === "script") openScript(experiment);
     else if (requestedDetail.view === "output") openOutput(experiment);
+    else if (requestedDetail.view === "files") setFilesExp(experiment);
   }, [idea, requestedDetail]);
 
   // Fetch idea data on selection change + poll every 10s for updates
@@ -943,6 +947,7 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
                             onShowLog={() => openLog(item.exp)}
                             onShowScript={() => openScript(item.exp)}
                             onShowOutput={() => openOutput(item.exp)}
+                            onShowFiles={() => setHash({ idea: item.exp.idea_id, exp: item.exp.label || item.exp.id, view: "files" })}
                           />
                         </div>
                       )}
@@ -987,6 +992,7 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
                             onShowLog={() => openLog(exp)}
                             onShowScript={() => openScript(exp)}
                             onShowOutput={() => openOutput(exp)}
+                            onShowFiles={() => setHash({ idea: exp.idea_id, exp: exp.label || exp.id, view: "files" })}
                           />
                         ))}
                       </div>
@@ -1000,6 +1006,7 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
       </div>
 
       {/* Log Lightbox */}
+      {filesExp && <Suspense fallback={<Lightbox title="Experiment files" onClose={() => setHash({ view: null, exp: null })}>Loading file browser…</Lightbox>}><ExperimentFiles key={filesExp.id} experiment={filesExp} onClose={() => setHash({ view: null, exp: null })} /></Suspense>}
       {logExp && (
         <Lightbox
           title={`Log — exp/${logExp.label || logExp.id}: ${logExp.description}`}
@@ -1959,6 +1966,7 @@ function ExperimentItem({
   onShowLog,
   onShowScript,
   onShowOutput,
+  onShowFiles,
 }: {
   exp: Experiment;
   progress?: Record<string, any>;
@@ -1966,6 +1974,7 @@ function ExperimentItem({
   onShowLog: () => void;
   onShowScript: () => void;
   onShowOutput?: () => void;
+  onShowFiles: () => void;
 }) {
   // Runtime-resolved so the colour follows the active theme
   const statusColor = getStatusColor(exp.status);
@@ -2131,6 +2140,7 @@ function ExperimentItem({
         )}
         <Toggle active={false} onClick={onShowLog}>Show log</Toggle>
         <Toggle active={false} onClick={onShowScript}>Show script</Toggle>
+        <Toggle active={false} onClick={onShowFiles}>Browse files</Toggle>
       </div>
     </div>
   );

@@ -25,6 +25,11 @@ test('thread audience and inbox filters coexist with idea details', () => {
  const path='/messages/threads/42/messages/99/ideas/123/experiments/123.4/log?inbox=mine&audience=me&q=cache&status=closed';
  assert.equal(format(parse(path)),path);
 });
+test('experiment file browsing has a reloadable URL', () => {
+ const path='/overview/ideas/123/experiments/123.4/files';
+ assert.equal(format(parse(path)),path);
+ assert.equal(parse(path).route.view,'files');
+});
 test('legacy idea, hash-thread and lightbox links migrate', () => {
  const a=parse('/ideas/123?m=accuracy&e=123.4&view=output/123.4#review');assert.equal(a.route.idea,123);assert.equal(a.route.view,'output');assert.equal(a.overview.metric,'accuracy');
  assert.match(format(a),/^\/overview\/ideas\/123\/experiments\/123.4\/output/);
