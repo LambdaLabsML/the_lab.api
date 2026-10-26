@@ -16,10 +16,18 @@ def is_local_credential_file(repo: Path, path: Path) -> bool:
             or (resolved.parent == (repo / ".the_lab").resolve() and resolved.name.startswith(".env-")))
 
 
-def save_local_credentials(repo: Path, *, scheme: str, port: int) -> None:
+def read_local_credentials(repo: Path) -> tuple[str, str]:
+    """Read saved values for editing, without changing the process environment."""
+    saved = repo / ".the_lab" / "env"
+    values = dotenv_values(saved if saved.exists() else repo / ".env", interpolate=False)
+    return values.get("THE_LAB_USER") or "", values.get("THE_LAB_PASSWORD") or ""
+
+
+def save_local_credentials(repo: Path, *, scheme: str, port: int,
+                           user: str | None = None, password: str | None = None) -> None:
     target = repo / ".the_lab" / "env"
-    user = os.environ.get("THE_LAB_USER", "")
-    password = os.environ.get("THE_LAB_PASSWORD", "")
+    user = os.environ.get("THE_LAB_USER", "") if user is None else user
+    password = os.environ.get("THE_LAB_PASSWORD", "") if password is None else password
     if not user.strip() or not password.strip():
         target.unlink(missing_ok=True)
         return
@@ -35,11 +43,13 @@ def save_local_credentials(repo: Path, *, scheme: str, port: int) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def load_local_credentials(repo: Path, api_base: str, *, explicit_url: bool = False) -> bool:
+def load_local_credentials(repo: Path, api_base: str, *, explicit_url: bool = False,
+                           for_server: bool = False) -> bool:
     """Use a matching local server's credentials; explicit environment wins.
 
     Parse dotenv values as data, without shell execution or ${...} expansion.
-    Never send a discovered password to another host or a different server port.
+    Clients never send a discovered password to another host or server port.
+    A local server may retain its project login when changing scheme or port.
     """
     if os.environ.get("THE_LAB_USER") or os.environ.get("THE_LAB_PASSWORD"):
         return False
@@ -52,7 +62,7 @@ def load_local_credentials(repo: Path, api_base: str, *, explicit_url: bool = Fa
         if saved.is_file():
             values = dotenv_values(saved, interpolate=False)
             source = urlsplit(values.get("THE_LAB_API_URL") or "")
-            if source.scheme != destination.scheme or source.port != port:
+            if not for_server and (source.scheme != destination.scheme or source.port != port):
                 return False
         else:
             # Existing servers predate .the_lab/env; use their project .env.
@@ -61,9 +71,9 @@ def load_local_credentials(repo: Path, api_base: str, *, explicit_url: bool = Fa
             if runtime.is_file():
                 from .sandbox import load_runtime_info
                 info = load_runtime_info(repo)
-                if info["api_port"] != port or info["api_scheme"] != destination.scheme:
+                if not for_server and (info["api_port"] != port or info["api_scheme"] != destination.scheme):
                     return False
-            elif explicit_url:
+            elif explicit_url and not for_server:
                 return False
             values = dotenv_values(repo / ".env", interpolate=False)
     except (OSError, ValueError):

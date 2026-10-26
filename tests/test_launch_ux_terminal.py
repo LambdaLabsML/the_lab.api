@@ -63,7 +63,7 @@ class TerminalLaunchTests(TestCase):
         master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',40,130,0,0))
         process=subprocess.Popen([sys.executable,'-m',module,*args],cwd=cwd or self.repo,env=self.env,
             stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
-        os.close(slave);self.buffer=b''
+        os.close(slave);self.buffer=b'';self.transcript=b''
         def cleanup():
             if process.poll() is None:
                 os.killpg(process.pid,signal.SIGTERM);process.wait(timeout=5)
@@ -83,6 +83,7 @@ class TerminalLaunchTests(TestCase):
                     if error.errno==errno.EIO:break
                     raise
                 self.buffer+=chunk
+                self.transcript+=chunk
             if wanted in self.buffer:
                 self.buffer=self.buffer[self.buffer.index(wanted)+len(wanted):];return
             if process.poll() is not None:break
@@ -251,6 +252,58 @@ class TerminalLaunchTests(TestCase):
         if child_stat.exists():
             self.assertEqual(child_stat.read_text().split()[2], 'Z', 'Child command must no longer be running')
         self.assertEqual(self.requests, [])
+
+    def test_init_offers_a_login_with_masked_password_and_confirmation(self):
+        (self.repo/'.gitignore').write_text('.the_lab/\n.claude/\n.mcp.json\nPROMPT.md\n.the_lab.agentid\n.the_lab.link\n')
+        process, fd = self.terminal(['init'], module='the_lab.cli')
+        self.expect(process, fd, 'Have an agent help configure')
+        os.write(fd, b'n\n')
+        self.expect(process, fd, 'Set up or change the dashboard login')
+        os.write(fd, b'y\n')
+        self.expect(process, fd, 'Username')
+        os.write(fd, b'alice\n')
+        self.expect(process, fd, 'Password:')
+        os.write(fd, b'fixture-private-password\n')
+        self.expect(process, fd, 'Confirm password:')
+        self.assertNotIn(b'fixture-private-password', self.transcript)
+        os.write(fd, b'fixture-private-password\n')
+        self.expect(process, fd, 'Login saved to .the_lab/env')
+        self.assertNotIn(b'fixture-private-password', self.transcript)
+        self.expect(process, fd, 'Next steps:')
+        process.wait(timeout=8)
+        self.assertEqual(process.returncode, 0)
+        from dotenv import dotenv_values
+        values=dotenv_values(self.repo/'.the_lab/env', interpolate=False)
+        self.assertEqual((values['THE_LAB_USER'],values['THE_LAB_PASSWORD']), ('alice','fixture-private-password'))
+        self.assertEqual((self.repo/'.the_lab/env').stat().st_mode & 0o777,0o600)
+        self.assertFalse(self.record.exists())
+
+    def test_settings_can_change_multiple_server_values_in_one_visit(self):
+        self.env['TERM']='dumb'
+        process, fd = self.terminal(['config'], module='the_lab.cli')
+        self.expect(process, fd, 'Defaults')
+        self.expect(process, fd, 'Choice (number or search text):')
+        os.write(fd, b'2\n')  # Server.
+        self.expect(process, fd, 'Server defaults')
+        self.expect(process, fd, 'Choice (number or search text):')
+        os.write(fd, b'1\n')  # Port.
+        self.expect(process, fd, 'Port [8000]:')
+        os.write(fd, b'8123\n')
+        self.expect(process, fd, 'Port · 8123')
+        self.expect(process, fd, 'Choice (number or search text):')
+        os.write(fd, b'2\n')  # Host, without returning to Defaults.
+        self.expect(process, fd, 'Host [127.0.0.1]:')
+        os.write(fd, b'localhost\n')
+        self.expect(process, fd, 'Host · localhost')
+        self.expect(process, fd, 'Choice (number or search text):')
+        os.write(fd, b'6\n')  # Done with Server.
+        self.expect(process, fd, 'Defaults')
+        self.expect(process, fd, 'Choice (number or search text):')
+        os.write(fd, b'5\n')  # Done with settings.
+        process.wait(timeout=8)
+        self.assertEqual(process.returncode,0)
+        config=json.loads((self.repo/'.the_lab/launch.json').read_text())
+        self.assertEqual(config['server'], {'port':8123,'host':'localhost'})
 
     def test_native_options_after_separator_do_not_change_lab_launch_settings(self):
         result = subprocess.run([sys.executable, '-m', 'the_lab.cli', 'agent', 'new',

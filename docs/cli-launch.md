@@ -9,6 +9,9 @@ the proposal before atomically publishing `.the_lab/queue.json`; failed or inval
 proposals do not replace it. Existing queues can be kept. Missing essential
 settings leave scheduling paused. Plain SSH-only execution is currently unsupported.
 `--yes --no-input` continues to use standard files without launching a model.
+Interactive init also offers a dashboard login after project setup. Enter a
+username and a masked password, then confirm the password. `--yes` keeps the
+existing login without asking or creating credentials.
 
 `the-lab --help` is the command directory. Use `the-lab <command> --help` for
 focused options. `the-lab agent …` and `the-lab-agent …` use the same parser,
@@ -150,13 +153,24 @@ workspace-write sandbox. Lab sandbox settings are separate from that native
 provider sandbox.
 
 Use `connection: {"url": "https://host:9009/api/v1"}` for a deliberate API
-endpoint override. Credentials stay in the existing owner-only `.the_lab/env`
-file or credential environment variables. URLs in configuration cannot embed
+endpoint override. Set or change a project's login with `the-lab config` →
+**Login / password**, also available inside **Server**. Blank passwords keep the
+current password; new passwords require confirmation. Credentials stay in the
+gitignored, owner-only (0600) `.the_lab/env` file or credential environment variables.
+They never appear in `config --json`, user defaults, or agent setup prompts.
+URLs in configuration cannot embed
 passwords or query tokens.
-Restarting a local server on the same scheme/port restores its saved credentials
-when credential environment variables are absent. `the-lab serve --no-auth`
+Restart the server to apply a login change. Explicit `THE_LAB_USER` /
+`THE_LAB_PASSWORD` environment values (including values loaded from `.env`)
+take precedence over the saved login. A local server retains its project login
+when changing port or HTTPS; clients still discover credentials only for the
+matching local endpoint. `the-lab serve --no-auth`
 explicitly disables authentication for that launch; existing public-bind rules
 still apply.
+
+Settings stay open after each edit and display updated values. Choose **Done**
+to return to the category list, then **Done** again to leave settings. The server
+launcher's settings return to its launch menu when finished.
 
 ```bash
 the-lab config                      # edit project defaults

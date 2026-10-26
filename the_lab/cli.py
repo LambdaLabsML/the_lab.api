@@ -515,6 +515,11 @@ def _init_project(target: str | None = None, *, advanced=False, assist=False):
     defaults_path = save(repo, {})
     print(f"  {_green(chr(10003))} Launch defaults: {defaults_path}")
 
+    if cli_prompts.interactive() and not _INIT_DEFAULTS.get():
+        from .launch_ui import configure_login
+        if _ask_yn("  Set up or change the dashboard login (username and password)?", default=False):
+            configure_login(repo)
+
     # 9. Next steps ----------------------------------------------------------
     print(f"\n{_bold('Next steps:')}\n")
     prompt_name = '.the_lab/PROMPT.md' if canonical_prompt.exists() else 'PROMPT.md'
@@ -1950,7 +1955,7 @@ def main(argv=None):
     else:
         from .local_credentials import load_local_credentials
         local_api = f"{'https' if args.https else 'http'}://localhost:{args.port}/api/v1"
-        load_local_credentials(repo_path, local_api, explicit_url=True)
+        load_local_credentials(repo_path, local_api, explicit_url=True, for_server=True)
     if args.demo:
         os.environ["THE_LAB_DEMO"] = "1"
 

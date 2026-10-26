@@ -298,17 +298,125 @@ def server_start(args, repo):
             settings.apply(args, "server", repo)
 
 
+def configure_login(repo):
+    """Collect a complete login before saving; passwords never enter launch JSON."""
+    from .local_credentials import read_local_credentials, save_local_credentials
+    try:
+        saved_user, saved_password = read_local_credentials(repo)
+    except (OSError, ValueError):
+        raise settings.LaunchConfigError("Cannot read the project's saved login") from None
+    current_user = saved_user or os.environ.get("THE_LAB_USER", "")
+    current_password = saved_password or os.environ.get("THE_LAB_PASSWORD", "")
+
+    def valid_user(value):
+        if not value or ':' in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("Enter a username without colons or control characters")
+
+    username = prompts.text("Username", default=current_user or "admin", validate=valid_user)
+    while True:
+        entered = prompts.text("Password (leave blank to keep current)" if current_password else "Password", password=True)
+        if not entered:
+            if current_password:
+                password = current_password
+                break
+            ui.notice("Enter a password to set up the login.")
+            continue
+        if prompts.text("Confirm password", password=True) == entered:
+            password = entered
+            break
+        ui.notice("Passwords did not match. Try again.")
+
+    args = settings.apply(SimpleNamespace(), "server", repo)
+    try:
+        # Settings also work before init; keep the secret ignored in that case.
+        ignore = repo / ".gitignore"
+        content = ignore.read_text() if ignore.exists() else ""
+        if not any(line.strip() in {".the_lab/", "/.the_lab/", ".the_lab", "/.the_lab",
+                                    ".the_lab/env", "/.the_lab/env"} for line in content.splitlines()):
+            with ignore.open("a") as stream:
+                stream.write(("\n" if content and not content.endswith("\n") else "") + "/.the_lab/env\n")
+        save_local_credentials(repo, scheme="https" if args.https else "http", port=args.port,
+                               user=username, password=password)
+    except OSError:
+        raise settings.LaunchConfigError("Could not save the project login to .the_lab/env") from None
+    ui.notice("Login saved to .the_lab/env. Restart the server to apply it.")
+    if os.environ.get("THE_LAB_USER") or os.environ.get("THE_LAB_PASSWORD"):
+        ui.notice("THE_LAB_USER / THE_LAB_PASSWORD environment values take precedence over the saved login.")
+
+
+def _edit_server(repo, *, global_defaults=False):
+    while True:
+        args = settings.apply(SimpleNamespace(), "server", repo, include_project=not global_defaults)
+        choices = [(f"Port · {args.port}", "port"), (f"Host · {args.host}", "host"),
+                   (f"HTTPS · {'on' if args.https else 'off'}", "https"),
+                   (f"Serve git · {'on' if args.serve_git else 'off'}", "serve_git")]
+        if not global_defaults:
+            choices.append(("Login / password", "login"))
+        field = prompts.choose("Server defaults", choices + [("Done", prompts.BACK)], default=prompts.BACK)
+        if field == prompts.BACK:
+            return
+        if field == "login":
+            configure_login(repo)
+            continue
+        if field in {"https", "serve_git"}:
+            value = prompts.confirm(field.replace("_", " ").capitalize() + "?", default=getattr(args, field))
+        else:
+            def valid(value):
+                if field == "port" and not value.isdigit():
+                    raise ValueError("Port must be a number between 1 and 65535")
+                settings.validate({"server": {field:int(value) if field == "port" else value}})
+            value = prompts.text(field.capitalize(), default=str(getattr(args, field)), validate=valid)
+            if field == "port":
+                value = int(value)
+        path = settings.save(repo, {"server": {field:value}}, global_defaults=global_defaults)
+        ui.notice(f"Saved defaults to {path}")
+
+
+def _edit_connection(repo, *, global_defaults=False):
+    while True:
+        config = settings.user_defaults() if global_defaults else settings.merged(repo)
+        current = config.get("connection", {}).get("url") or settings.api_base(SimpleNamespace(), None if global_defaults else repo)
+        field = prompts.choose("Connection defaults", [(f"Lab API URL · {current}", "url"),
+                               ("Done", prompts.BACK)], default=prompts.BACK)
+        if field == prompts.BACK:
+            return
+        value = prompts.text("Lab API URL", default=current,
+                             validate=lambda value:settings.validate({"connection":{"url":value}}))
+        path = settings.save(repo, {"connection": {"url":value}}, global_defaults=global_defaults)
+        ui.notice(f"Saved defaults to {path}")
+
+
 def configure(repo, *, section=None, global_defaults=False):
     while True:
-        group = section or prompts.choose("Defaults", [("Agent", "agent"), ("Server", "server"), ("Connection", "connection"), ("Back", prompts.BACK)])
+        groups = [("Agent", "agent"), ("Server", "server"), ("Connection", "connection")]
+        if not global_defaults:
+            groups.append(("Login / password", "login"))
+        group = section or prompts.choose("Defaults", groups + [("Done", prompts.BACK)])
         if group == prompts.BACK:
             return
+        if group == "server":
+            _edit_server(repo, global_defaults=global_defaults)
+            if section:
+                return
+            continue
+        if group == "connection":
+            _edit_connection(repo, global_defaults=global_defaults)
+            if section:
+                return
+            continue
+        if group == "login":
+            configure_login(repo)
+            if section:
+                return
+            continue
         if group == "agent":
             args = SimpleNamespace()
             settings.apply(args, "agent", repo, include_project=not global_defaults)
             args._global_defaults = global_defaults
             if not _edit_agent(args, repo):
-                return
+                if section:
+                    return
+                continue
             agent = {"provider":args.agent, "mode":args.mode, "duration":args.duration, "sandbox":args.sandbox, "isolated":not args.no_isolated,
                      "permissions":"ask" if args.no_skip_permissions else "automatic"}
             if args.role:
@@ -317,27 +425,6 @@ def configure(repo, *, section=None, global_defaults=False):
             changes = {"agent":agent}
             if args._launch_sources.get("url") == "choice":
                 changes["connection"] = {"url":args.url}
-        elif group == "server":
-            args = settings.apply(SimpleNamespace(), "server", repo, include_project=not global_defaults)
-            field = prompts.choose("Server defaults", [("Port", "port"), ("Host", "host"), ("HTTPS", "https"), ("Serve git", "serve_git"), ("Back", prompts.BACK)])
-            if field == prompts.BACK:
-                return
-            if field in {"https", "serve_git"}:
-                value = prompts.confirm(field.replace("_", " ").capitalize() + "?", default=getattr(args, field))
-            else:
-                def valid(value):
-                    if field == "port" and not value.isdigit():
-                        raise ValueError("Port must be a number between 1 and 65535")
-                    settings.validate({"server": {field:int(value) if field == "port" else value}})
-                value = prompts.text(field.capitalize(), default=str(getattr(args, field)), validate=valid)
-                if field == "port":
-                    if not value.isdigit():
-                        raise settings.LaunchConfigError("Port must be a number")
-                    value = int(value)
-            changes = {"server": {field:value}}
-        else:
-            value = prompts.text("Lab API URL", default=settings.api_base(SimpleNamespace(), repo), validate=lambda value:settings.validate({"connection":{"url":value}}))
-            changes = {"connection": {"url":value}}
         path = settings.save(repo, changes, global_defaults=global_defaults)
         print(f"Saved defaults to {path}", file=sys.stderr)
         if section:
@@ -345,7 +432,7 @@ def configure(repo, *, section=None, global_defaults=False):
 
 
 def config_command(argv, repo, *, prog="the-lab config"):
-    parser = ui.Parser(prog=prog, description="View or edit non-secret launch defaults")
+    parser = ui.Parser(prog=prog, description="Edit launch defaults and the project login; JSON output omits credentials")
     parser.add_argument("--global", dest="global_defaults", action="store_true", help="Edit user defaults instead of this project")
     parser.add_argument("--json", action="store_true", help="Print saved effective defaults")
     parser.add_argument("--no-input", action="store_true", help="Print defaults without prompting")

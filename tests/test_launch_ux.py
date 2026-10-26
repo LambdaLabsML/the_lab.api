@@ -196,6 +196,64 @@ class LauncherFlowTests(_LaunchFixture, TestCase):
         labels=[title for title,value in menu.call_args.args[1]]
         self.assertNotIn('Start server',labels)
 
+    def test_server_settings_stay_open_for_multiple_edits_and_refresh_values(self):
+        with patch.object(cli_prompts, 'choose', side_effect=['port', 'https', cli_prompts.BACK]) as choose, \
+             patch.object(cli_prompts, 'text', return_value='8123'), \
+             patch.object(cli_prompts, 'confirm', return_value=True), \
+             contextlib.redirect_stderr(io.StringIO()):
+            launch_ui.configure(self.repo, section='server')
+        self.assertEqual(launch_config.merged(self.repo)['server'], {'port':8123, 'https':True})
+        self.assertEqual([call.args[0] for call in choose.call_args_list], ['Server defaults'] * 3)
+        self.assertIn(('Port · 8123', 'port'), choose.call_args_list[1].args[1])
+        self.assertIn(('HTTPS · on', 'https'), choose.call_args_list[2].args[1])
+
+    def test_done_returns_to_settings_categories_until_explicit_exit(self):
+        with patch.object(cli_prompts, 'choose', side_effect=[
+                'server', cli_prompts.BACK, 'agent', cli_prompts.BACK,
+                'connection', cli_prompts.BACK, cli_prompts.BACK]) as choose:
+            launch_ui.configure(self.repo)
+        self.assertEqual([call.args[0] for call in choose.call_args_list], [
+            'Defaults', 'Server defaults', 'Defaults', 'Change launch settings',
+            'Defaults', 'Connection defaults', 'Defaults'])
+        self.assertFalse((self.repo/'.the_lab').exists())
+
+    def test_login_is_private_confirmed_and_not_in_json_or_environment(self):
+        from the_lab.local_credentials import read_local_credentials
+        with patch.object(cli_prompts, 'text', side_effect=['alice', 'mismatch', 'different', 'new-secret', 'new-secret']) as text, \
+             contextlib.redirect_stderr(io.StringIO()) as output:
+            launch_ui.configure_login(self.repo)
+        self.assertEqual(read_local_credentials(self.repo), ('alice', 'new-secret'))
+        self.assertEqual((self.repo/'.the_lab/env').stat().st_mode & 0o777, 0o600)
+        self.assertIn('/.the_lab/env', (self.repo/'.gitignore').read_text())
+        self.assertNotIn('THE_LAB_PASSWORD', os.environ)
+        self.assertFalse((self.repo/'.the_lab/launch.json').exists())
+        self.assertIn('did not match', output.getvalue())
+        self.assertNotIn('new-secret', output.getvalue())
+        self.assertNotIn('mismatch', output.getvalue())
+        self.assertTrue(all(call.kwargs.get('password') for call in text.call_args_list[1:]))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            launch_ui.config_command(['--json'], self.repo)
+        self.assertNotIn('new-secret', output.getvalue())
+
+    def test_login_can_keep_existing_password_and_cancellation_leaves_it_unchanged(self):
+        from the_lab.local_credentials import read_local_credentials, save_local_credentials
+        save_local_credentials(self.repo, scheme='http', port=8000, user='alice', password='old-secret')
+        with patch.object(cli_prompts, 'text', side_effect=['bob', '']), contextlib.redirect_stderr(io.StringIO()):
+            launch_ui.configure_login(self.repo)
+        self.assertEqual(read_local_credentials(self.repo), ('bob', 'old-secret'))
+        original=(self.repo/'.the_lab/env').read_bytes()
+        with patch.object(cli_prompts, 'text', side_effect=['bob', 'new-secret', SystemExit(130)]):
+            with self.assertRaises(SystemExit):
+                launch_ui.configure_login(self.repo)
+        self.assertEqual((self.repo/'.the_lab/env').read_bytes(), original)
+
+    def test_global_defaults_never_offer_or_write_a_project_login(self):
+        with patch.object(cli_prompts, 'choose', side_effect=['server', cli_prompts.BACK, cli_prompts.BACK]) as choose:
+            launch_ui.configure(self.repo, global_defaults=True)
+        for call in choose.call_args_list:
+            self.assertNotIn('login', [value for title, value in call.args[1]])
+        self.assertFalse((self.repo/'.the_lab').exists())
+
     def test_sandbox_preflight_fails_before_agent_registration(self):
         (self.repo/'.the_lab').mkdir();(self.repo/'.the_lab/PROMPT.md').write_text('Project')
         with patch.object(agent_cli,'_agent_binary',return_value=sys.executable),patch.object(agent_cli,'sandbox_capabilities',return_value={'available':False,'details':'Fixture sandbox is missing'}),patch('urllib.request.urlopen') as api,contextlib.redirect_stderr(io.StringIO()):
@@ -230,6 +288,18 @@ class LauncherFlowTests(_LaunchFixture, TestCase):
         self.assertEqual(stopped.exception.code,2)
         self.assertEqual((self.repo/'.the_lab/env').read_text(),original)
         self.assertEqual(launch_config.runtime_defaults(self.repo)['api_port'],8123)
+
+    def test_server_retains_project_login_when_changing_its_port(self):
+        from the_lab.local_credentials import save_local_credentials, load_local_credentials
+        save_local_credentials(self.repo, scheme='http', port=8000, user='alice', password='private-secret')
+        with patch.object(cli,'_find_dashboard_dir',return_value=None),patch('uvicorn.run') as serve, \
+             contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            cli.main(['serve',str(self.repo),'--port','8123','--no-input'])
+        serve.assert_called_once()
+        self.assertEqual(os.environ.get('THE_LAB_PASSWORD'), 'private-secret')
+        os.environ.pop('THE_LAB_USER');os.environ.pop('THE_LAB_PASSWORD')
+        self.assertFalse(load_local_credentials(self.repo, 'http://localhost:8000/api/v1'))
+        self.assertTrue(load_local_credentials(self.repo, 'http://localhost:8123/api/v1'))
 
     def test_single_mode_flag_overrides_a_saved_loop_default(self):
         launch_config.save(self.repo,{'agent':{'mode':'loop'}})
