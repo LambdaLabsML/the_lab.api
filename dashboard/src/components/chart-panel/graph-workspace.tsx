@@ -1,9 +1,10 @@
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { useSetting, selectedMetric, scatterXMetric, scatterYMetric, reviewChartHeight } from "../../state/settings";
 import { Stepper } from "../ui";
 import { MetricsChart } from "./metrics-chart";
 import { LazyScatterChart } from "./lazy-scatter";
+import { graphData } from "../../state/signals";
 
 import { overviewPlots as plots, type Plot } from "../../state/plots";
 
@@ -44,11 +45,32 @@ export function GraphWorkspace({ head }: { head?: ComponentChildren } = {}) {
       {plots.value.map(plot => <article class={`graph-card${plot.width === "half" ? " is-half" : ""}`} key={plot.id}>
         <div class="graph-card-head"><span class="ui-eyebrow">{plot.type === "metrics" ? "Performance" : "Correlation"}</span><div class="graph-card-controls"><label class="graph-placement"><span class="ui-eyebrow">Width</span><select aria-label="Graph width" value={plot.width ?? "full"} onChange={e => update(plot.id, { width: e.currentTarget.value as Plot["width"] })}><option value="full">Full width</option><option value="half">Side by side</option></select></label><PlotHeight value={plot.height ?? 360} onChange={height => update(plot.id, { height })} /><button class="ui-btn" aria-label={`Remove ${plot.type === "metrics" ? "performance graph" : "correlation plot"}`} onClick={() => { plots.value = plots.value.filter(p => p.id !== plot.id); }}>×</button></div></div>
         <div class="graph-canvas" style={{ height: `${plot.height ?? 360}px` }}>
+          <VisiblePlot>
           {plot.type === "metrics" ? <MetricsChart instanceId={plot.id} initialMetric={plot.metric || selectedMetric.value} onMetricChange={metric => update(plot.id, { metric })} hideClone /> : <LazyScatterChart instanceId={plot.id} initialXMetric={plot.x} initialYMetric={plot.y} onAxesChange={(x,y) => update(plot.id, {x,y})} hideClone />}
+          </VisiblePlot>
         </div>
       </article>)}
     </div>
   </section>;
+}
+
+/** Keep offscreen charts from competing with the main graph on mobile. */
+function VisiblePlot({ children }: { children: ComponentChildren }) {
+  const element = useRef<HTMLDivElement>(null);
+  const ready = graphData.value !== null;
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (!ready || visible || !element.current) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        setVisible(true);
+        observer.disconnect();
+      }
+    });
+    observer.observe(element.current);
+    return () => observer.disconnect();
+  }, [ready, visible]);
+  return <div ref={element} style={{ height: "100%" }}>{ready && visible ? children : <span class="ui-muted">{ready ? "Graph loads when visible" : "Loading graph data…"}</span>}</div>;
 }
 
 /** The original compact height stepper, shared by every plot. */

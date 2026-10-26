@@ -55,6 +55,8 @@ export function usePlotControls(id?: string): Controls {
 
 /** Workspace search applies to all plots; a plot can additionally narrow its data. */
 export function matchesPlotSearch(exp: import("../types").Experiment, ideaDescription: string, localQuery: string): boolean {
+  const queries = [filterText.value, localQuery].map(query => query.toLowerCase().trim()).filter(Boolean);
+  if (queries.length === 0) return true;
   const haystack = `${exp.label ?? exp.id} ${exp.description} ${ideaDescription} ${(exp.tags ?? []).join(" ")}`.toLowerCase();
-  return [filterText.value, localQuery].every(query => query.toLowerCase().trim().split(/\s+/).filter(Boolean).every(word => haystack.includes(word)));
+  return queries.every(query => query.split(/\s+/).every(word => haystack.includes(word)));
 }

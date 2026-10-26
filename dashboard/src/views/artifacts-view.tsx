@@ -9,7 +9,8 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import { listArtifacts, artifactUrl, getArtifactText, writeArtifactFile, type ArtifactEntry } from "../state/api";
 import { renderMarkdown } from "../components/detail-panel";
 import { Eyebrow, EmptyState } from "../components/ui";
-import { CollabEditor } from "../components/collab-editor";
+import { lazy, Suspense } from "preact/compat";
+const CollabEditor = lazy(() => import("../components/collab-editor").then(module => ({ default: module.CollabEditor })));
 import { collabActiveCounts } from "../state/collab";
 
 /** Selected artifact path ("" = root), shared with the URL state. */
@@ -240,6 +241,7 @@ function NewFile({ folder }: { folder: string }) {
 
 function ArtifactEditor({ path }: { path: string }) {
   return (
+    <Suspense fallback={<p role="status">Loading editor…</p>}>
     <CollabEditor
       key={path}
       path={path}
@@ -248,6 +250,7 @@ function ArtifactEditor({ path }: { path: string }) {
         fileRevision.value += 1; // pick up the latest saved content in the read-only view
       }}
     />
+    </Suspense>
   );
 }
 

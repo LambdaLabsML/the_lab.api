@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import json
 import secrets
+import threading
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -1151,6 +1153,19 @@ def orient(
     return conditional_json(request, data)
 
 
+@router.get("/reference-index")
+@cached_response(lambda: ())
+def get_reference_index():
+    """Small entity labels for messages and the monitor, without chart metrics."""
+    return {
+        "nodes": [{"id": idea["id"], "description": (idea.get("description") or "")[:160],
+                   "status": idea["status"], "parent_ids": idea.get("parent_ids", []),
+                   "created_at": idea.get("created_at"), "source": idea.get("source", "agent")}
+                  for idea in store.list_ideas()],
+        "labels": [exp.get("label") or str(exp["id"]) for exp in store.list_all_experiments()],
+    }
+
+
 @router.get("/graph")
 @cached_response(lambda: ())
 def get_graph():
@@ -1253,6 +1268,58 @@ def _chart_data_etag() -> str:
 
 
 _chart_data_last: tuple[str, dict] | None = None
+_research_data_last: tuple[str, bytes, bytes] | None = None
+_research_data_lock = threading.Lock()
+
+
+def _chart_columns(rows: list[dict], *, omit: tuple[str, ...] = ()) -> dict:
+    """Group values by field to keep related text inside gzip's dictionary."""
+    fields = dict.fromkeys(key for row in rows for key in row if key not in omit)
+    return {key: [row.get(key) for row in rows] for key in fields}
+
+
+@router.get("/dashboard/research-data")
+def get_research_data(request: Request):
+    """Lossless dashboard snapshot: shared idea text, columnar experiment data.
+
+    The regular graph/chart APIs retain their existing agent-facing contract.
+    Cache the serialized/compressed representation as well as the data: warm
+    requests must not repeat JSON encoding and compression on the threadpool.
+    """
+    global _research_data_last
+    etag = _chart_data_etag().replace('W/"', 'W/"research-1-')
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
+    if etag in {tag.strip() for tag in request.headers.get("if-none-match", "").split(",")}:
+        return Response(status_code=304, headers=headers)
+    with _research_data_lock:
+        last = _research_data_last
+        if last is None or last[0] != etag:
+            graph = get_graph()
+            chart = _build_chart_data()
+            data = {
+                "nodes": _chart_columns(graph["nodes"]),
+                "edges": [[edge["from"], edge["to"]] for edge in graph["edges"]],
+                "experiments": _chart_columns(chart["experiments"], omit=("idea_description", "idea_status")),
+                "running": _chart_columns(chart["running"], omit=("idea_description", "idea_status")),
+                "metric_directions": chart["metric_directions"],
+            }
+            raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
+            last = (etag, raw, gzip.compress(raw, compresslevel=6, mtime=0))
+            _research_data_last = last
+    # Respect an explicit gzip;q=0 (ordinary browsers advertise gzip).
+    accepts_gzip = False
+    for coding in request.headers.get("accept-encoding", "").lower().split(","):
+        parts = [part.strip() for part in coding.split(";")]
+        if parts[0] == "gzip":
+            try:
+                accepts_gzip = all(float(part[2:]) > 0 for part in parts[1:] if part.startswith("q="))
+            except ValueError:
+                accepts_gzip = False
+            break
+    if accepts_gzip:
+        headers["Content-Encoding"] = "gzip"
+    headers["X-The-Lab-Uncompressed-Bytes"] = str(len(last[1]))
+    return Response(content=last[2] if accepts_gzip else last[1], media_type="application/json", headers=headers)
 
 
 @router.get("/chart-data")

@@ -1,3 +1,5 @@
+import { researchDataVisible, subscribeDataDemand } from "./data-demand";
+import { knownExperimentLabels } from "./references";
 // ------------------------------------------------------------
 // Centralized polling setup.
 //
@@ -25,7 +27,8 @@
 //   costs       60 s         60 s   (pull-sampled server-side; no events)
 // ------------------------------------------------------------
 
-import { getBacklog, getGraph, getChartData, getAllIdeas, getExperimentProgress } from "./api";
+import { getBacklog, getResearchData, getAllIdeas, getExperimentProgress } from "./api";
+import { batch } from "@preact/signals";
 import { progressPct } from "../lib/progress";
 import { resetGlobalBestBeforeCache, setMetricDirectionOverrides } from "../lib/colors";
 import {
@@ -66,8 +69,8 @@ export function _setStreamHealthProbe(fn: () => boolean): void {
 // ---------------------------------------------------------------------------
 
 let backlogInflight: Promise<void> | null = null;
-let graphInflight: Promise<void> | null = null;
 let chartInflight: Promise<void> | null = null;
+let appliedResearch: Awaited<ReturnType<typeof getResearchData>> | null = null;
 let logInflight: Promise<void> | null = null;
 let agentCostInflight: Promise<void> | null = null;
 let costRetry: ReturnType<typeof setTimeout> | null = null;
@@ -113,32 +116,18 @@ function pollBacklog(): Promise<void> {
 }
 
 function pollGraph(): Promise<void> {
-  if (graphInflight) return graphInflight;
-  graphInflight = (async () => {
-    try {
-      const data = await getGraph();
-      graphData.value = data;
-
-      // Merge nodes into the allIdeas map.
-      const updated: Record<number, IdeaNode> = { ...allIdeas.value };
-      for (const n of data.nodes) {
-        updated[n.id] = n;
-      }
-      allIdeas.value = updated;
-    } catch {
-      // Network error — keep stale data.
-    } finally {
-      graphInflight = null;
-    }
-  })();
-  return graphInflight;
+  // Graph and chart are one snapshot; concurrent refreshes share its request.
+  return pollChartData();
 }
 
 function pollChartData(): Promise<void> {
+  if (!researchDataVisible) return Promise.resolve();
   if (chartInflight) return chartInflight;
   chartInflight = (async () => {
     try {
-      const data = await getChartData();
+      const snapshot = await getResearchData();
+      if (snapshot === appliedResearch) return;
+      const { graph, chart: data } = snapshot;
       // Mark running experiments with a synthetic flag (matches dashboard.html behaviour).
       const running: Experiment[] = data.running.map((e) => ({
         ...e,
@@ -148,7 +137,14 @@ function pollChartData(): Promise<void> {
       merged.sort(compareExps);
       setMetricDirectionOverrides(data.metric_directions);
       resetGlobalBestBeforeCache();
-      allExperiments.value = merged;
+      batch(() => {
+        const updated = { ...allIdeas.value };
+        for (const node of graph.nodes) updated[node.id] = { ...updated[node.id], ...node };
+        graphData.value = graph;
+        allIdeas.value = updated;
+        allExperiments.value = merged;
+      });
+      appliedResearch = snapshot;
 
       // Progress pct for running experiments. /chart-data already embeds the
       // flattened progress body in each running row's metrics (pct_complete
@@ -263,7 +259,7 @@ function pollLog(): Promise<void> {
 let logViewers = 0;
 
 function pollLogIfViewed(): Promise<void> {
-  return logViewers > 0 ? pollLog() : Promise.resolve();
+  return researchDataVisible && logViewers > 0 ? pollLog() : Promise.resolve();
 }
 
 /** Call from a LogView mount effect; returns the release fn for unmount. */
@@ -474,6 +470,24 @@ export function refreshBacklogData(): Promise<void> {
   return pollBacklog();
 }
 
+let stopDemand: (() => void) | null = null;
+async function pollReferenceIndex(): Promise<void> {
+  if (researchDataVisible) return;
+  try {
+    const response = await fetch("/api/v1/reference-index", { headers: { "X-The-Lab-Source": "dashboard" } });
+    if (!response.ok) return;
+    const index = await response.json() as { nodes: IdeaNode[]; labels: string[] };
+    const updated = { ...allIdeas.value };
+    for (const node of index.nodes) {
+      const previous = updated[node.id];
+      updated[node.id] = { ...previous, ...node,
+        description: previous?.description?.startsWith(node.description) ? previous.description : node.description };
+    }
+    allIdeas.value = updated;
+    knownExperimentLabels.value = new Set(index.labels);
+  } catch { /* Keep labels already loaded. */ }
+}
+
 // ---------------------------------------------------------------------------
 // Public: start / stop
 // ---------------------------------------------------------------------------
@@ -492,6 +506,11 @@ export function startPolling(): void {
 
   // Immediate initial fetches — run in parallel, then build log once chart
   // data is available so it can be joined against allExperiments.
+  stopDemand = subscribeDataDemand(() => {
+    if (researchDataVisible) { void pollGraph(); void pollChartData(); }
+    else void pollReferenceIndex();
+  });
+  if (!researchDataVisible) void pollReferenceIndex();
   pollBacklog();
   pollGraph();
   const chartPromise = pollChartData();
@@ -500,8 +519,8 @@ export function startPolling(): void {
 
   const pollers: Poller[] = [
     { fn: pollBacklog,    fastMs: 10_000, slowMs: 60_000 },
-    { fn: pollGraph,      fastMs: 15_000, slowMs: 90_000 },
-    { fn: pollChartData,  fastMs: 30_000, slowMs: 120_000 },
+    { fn: pollReferenceIndex, fastMs: 60_000, slowMs: 120_000 },
+    { fn: pollChartData,  fastMs: 15_000, slowMs: 90_000 },
     // Log polling reuses the experiments already in `allExperiments`, so it
     // only needs to re-fetch the ideas list.
     { fn: pollLogIfViewed,       fastMs: 15_000, slowMs: 60_000 },
@@ -543,6 +562,7 @@ function onVisibility(): void {
 /** Stop all polling intervals. */
 export function stopPolling(): void {
   if (costRetry != null) { clearTimeout(costRetry); costRetry = null; }
+  stopDemand?.(); stopDemand = null;
   pollersStarted = false;
   for (const t of pollTimers) clearTimeout(t);
   pollTimers = [];

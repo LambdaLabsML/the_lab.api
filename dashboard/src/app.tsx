@@ -1,3 +1,6 @@
+import { SectionVisibility } from "./lib/section-visibility";
+import { lazy, Suspense } from "preact/compat";
+import { setResearchDataVisible } from "./state/data-demand";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { DetailPanel } from "./components/detail-panel";
 import { NavRail, SecondaryPanel, type NavSection } from "./components/nav-rail";
@@ -10,11 +13,11 @@ import { MessagesView } from "./views/messages-view";
 import { QueueView } from "./views/queue-view";
 import { DatabaseView } from "./views/database-view";
 import { ArtifactsSidebar, ArtifactsView, artifactPath } from "./views/artifacts-view";
-import { AgentsView } from "./views/agents-view";
-import { SandboxView } from "./views/sandbox-view";
-import { PromptsView } from "./views/prompts-view";
-import { StatsView } from "./views/stats-view";
-import { ApiView } from "./views/api-view";
+const AgentsView = lazy(() => import("./views/agents-view").then(module => ({ default: module.AgentsView })));
+const SandboxView = lazy(() => import("./views/sandbox-view").then(module => ({ default: module.SandboxView })));
+const PromptsView = lazy(() => import("./views/prompts-view").then(module => ({ default: module.PromptsView })));
+const StatsView = lazy(() => import("./views/stats-view").then(module => ({ default: module.StatsView })));
+const ApiView = lazy(() => import("./views/api-view").then(module => ({ default: module.ApiView })));
 import { RecentIdeas } from "./components/recent-ideas";
 import { GraphWorkspace } from "./components/chart-panel/graph-workspace";
 import {
@@ -23,7 +26,7 @@ import {
   clipOutliers, ideaMean, scatterXMetric, scatterYMetric, applyServerDefaults,
   filterText, useSetting,
 } from "./state/settings";
-import { allExperiments, allIdeas, selectedExperiment, setActivatePanel, totalAgentCost } from "./state/signals";
+import { allExperiments, allIdeas, selectedExperiment, setActivatePanel, totalAgentCost, agentCostMap } from "./state/signals";
 import { reviewSearchPills, activeHighlights, isIdeaHighlighted, toggleIdeaHighlight, type ReviewPill } from "./state/review-filter";
 import { plotExperiments, selectionLabels, activeSelection, activeFilter } from "./state/filters";
 import { FilterPicker } from "./components/filter-picker";
@@ -95,6 +98,7 @@ export function App() {
     setVisited(previous => previous.has(section) ? previous : new Set([...previous, section]));
     requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
   }, [section, artifact, settingsOpen, utility, messagesDocked, detailsOpen]);
+  useEffect(() => { setResearchDataVisible(!settingsOpen && (section === "review" || section === "database")); }, [section, settingsOpen]);
   useEffect(() => {
     let disposed = false;
     let disposeUrl = () => {};
@@ -129,6 +133,7 @@ export function App() {
   }
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector(".lightbox-backdrop")) return;
       if (e.key === "Escape") { closeDetails(); setMessagesDocked(false); }
       if (e.key !== "Tab") return;
       const root = inspectorVisible && matchMedia("(max-width: 1100px)").matches ? inspectorRef.current
@@ -173,15 +178,15 @@ export function App() {
         </div>
         <div class={`research-body${messagesDocked && section === "review" ? " has-messages" : ""}`}>
           <div class={`research-center${messagesDocked && section === "review" && !settingsOpen ? " has-drawer" : ""}`}>
-            {settingsOpen && <div class="research-page app-scroll">{UtilityView ? <UtilityView /> : mobile ? <div class="research-mobile-settings">{settingsContent}</div> : <div class="research-welcome"><h2>Settings</h2><p>Adjust appearance and preferences in the settings panel. Administration tools are below.</p></div>}</div>}
+            {settingsOpen && <div class="research-page app-scroll">{UtilityView ? <Suspense fallback={<p role="status">Loading…</p>}><UtilityView /></Suspense> : mobile ? <div class="research-mobile-settings">{settingsContent}</div> : <div class="research-welcome"><h2>Settings</h2><p>Adjust appearance and preferences in the settings panel. Administration tools are below.</p></div>}</div>}
             {(["review", "database", "queue", "artifacts"] as NavSection[]).filter(v => visited.has(v) || v === section).map(view => (
               <div key={view} class="research-page app-scroll" hidden={settingsOpen || section !== view}>
-                {view === "review" ? <Overview /> : view === "database" ? <DatabaseView /> : view === "queue" ? <QueueView /> : <ArtifactsView />}
+                <SectionVisibility.Provider value={!settingsOpen && section === view}>{view === "review" ? <Overview /> : view === "database" ? <DatabaseView /> : view === "queue" ? <QueueView /> : <ArtifactsView />}</SectionVisibility.Provider>
               </div>
             ))}
             {(visited.has("messages") || section === "messages" || messagesDocked) && <section ref={messageRef} tabIndex={-1} class={`research-messages${section === "messages" ? " is-page" : " is-drawer"}`} hidden={!showMessages || settingsOpen} aria-label="Messages">
               {section !== "messages" && <div class="research-panel-head"><strong>Messages</strong><div><button class="ui-btn" onClick={() => rememberView("messages")}>Full view ↗</button><button class="ui-btn" aria-label="Close messages" onClick={() => setMessagesDocked(false)}>×</button></div></div>}
-              <MessagesView />
+              <SectionVisibility.Provider value={showMessages && !settingsOpen}><MessagesView /></SectionVisibility.Provider>
             </section>}
           </div>
           {inspectorVisible && <button class="research-detail-scrim" aria-label="Close details" onClick={closeDetails} />}
@@ -230,7 +235,7 @@ function Overview() {
     { label: "Experiments", value: String(done.length), sub: `${experiments.filter(e => e._running || e.status === "running").length} running` },
     { label: "Since best", value: best == null ? "—" : String(sinceBest), sub: `${records} records` },
     { label: "Ideas", value: String(Object.values(ideas).filter(i => !["abandoned", "concluded"].includes(i.status)).length), sub: "active" },
-    { label: "Agent cost", value: totalAgentCost.value == null ? "—" : `$${totalAgentCost.value.toFixed(0)}`, sub: "all sessions" },
+    { label: Object.values(agentCostMap.value).some(entry => entry.cost_estimated) ? "Est. agent cost" : "Agent cost", value: totalAgentCost.value == null ? "—" : `$${totalAgentCost.value.toFixed(0)}`, sub: "all sessions" },
   ];
   return <main class="research-overview">
     {/* KPI cards share the graphs' header line (one row instead of three). */}

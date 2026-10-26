@@ -82,3 +82,13 @@ and shows their state instead of treating a running experiment as model activity
 The later nudge policy can use these fields to choose its delay and exclusions.
 Telemetry schemas are local Codex implementation details; unsupported data must
 remain unknown when Codex changes its storage format.
+
+## Loading changes
+
+Messages and the monitor use `/api/v1/reference-index` for short idea labels and
+experiment handles. Full graph/chart data loads when Overview or Database is
+visible. Experiment links fetch individual preview details on hover or focus.
+Preserved hidden sections pause live refresh and refresh once shown again.
+Concurrent roster consumers share requests, and the artifact editor and admin
+screens load as separate JavaScript chunks. Content-hashed static assets use
+private immutable caching; the authenticated HTML entry point is not cached.

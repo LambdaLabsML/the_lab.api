@@ -1,3 +1,4 @@
+import { knownExperimentLabels } from "../state/references";
 import { navigateSection } from "../state/navigation";
 /** Safe, small Markdown renderer for messages. It always creates Preact nodes
  * and never assigns message text to innerHTML. */
@@ -83,7 +84,7 @@ function entityNodes(text: string, key: { value: number }): ComponentChildren[] 
   const token = /((?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:\/|,|&|and)\s*#?\d+)*\b|exp\/\d+\.\d+|idea\/\d+|#\d+|@[a-z][a-z0-9_-]*\b|\b\d+\.\d+\b|\b\d+\b|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,12}\b)/gi;
   const out: ComponentChildren[] = [];
   let last = 0;
-  const hasExperiment = (label: string) => experiments.some((exp) => String(exp.label ?? exp.id) === label);
+  const hasExperiment = (label: string) => knownExperimentLabels.value.has(label) || experiments.some((exp) => String(exp.label ?? exp.id) === label);
 
   for (let match = token.exec(text); match; match = token.exec(text)) {
     const value = match[0], lower = value.toLowerCase();

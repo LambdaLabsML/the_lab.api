@@ -1009,7 +1009,8 @@ if _STATIC_DIR.exists() and (_STATIC_DIR / "index.html").exists():
         _SPA_HTML = _SPA_HTML.replace("</head>", f"{_token_script}</head>", 1)
     _ASSETS_DIR = _STATIC_DIR / "assets"
     if _ASSETS_DIR.exists():
-        app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
+        from .static_assets import DashboardAssets
+        app.mount("/assets", DashboardAssets(directory=_ASSETS_DIR), name="assets")
 else:
     _SPA_HTML = None
 
@@ -1551,5 +1552,5 @@ def spa_fallback(path: str):
                 f'"{_AUTH_EXPECTED}")}}catch(e){{}}</script></head>',
                 1,
             )
-        return html
-    return _load_dashboard()
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_load_dashboard(), headers={"Cache-Control": "no-store"})

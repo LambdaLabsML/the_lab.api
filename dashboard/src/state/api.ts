@@ -27,6 +27,7 @@ import type {
 } from "../lib/types";
 import { myName } from "./settings";
 import { nameToSlug } from "../lib/identity";
+import { decodeResearchData, type ResearchData } from "../lib/research-data";
 
 /** This browser's `as_user` slug, or {} once there's no name set — spread
  *  into a POST body so every composer identifies the same way automatically. */
@@ -70,6 +71,28 @@ export async function getGraph(): Promise<GraphResponse> {
 /** GET /api/v1/chart-data */
 export async function getChartData(): Promise<ChartDataResponse> {
   return fetchJson<ChartDataResponse>("/api/v1/chart-data");
+}
+
+let researchSnapshot: { etag: string; data: ReturnType<typeof decodeResearchData> } | null = null;
+export async function getResearchData() {
+  const headers: Record<string, string> = { "X-The-Lab-Source": "dashboard" };
+  if (researchSnapshot) headers["If-None-Match"] = researchSnapshot.etag;
+  const response = await fetch("/api/v1/dashboard/research-data", { headers });
+  if (response.status === 304 && researchSnapshot) return researchSnapshot.data;
+  // Allow cached/new frontend assets to work during a rolling server restart.
+  if (response.status === 404) {
+    const [graph, chart] = await Promise.all([getGraph(), getChartData()]);
+    return { graph, chart };
+  }
+  if (!response.ok) throw new Error(`Research data returned ${response.status}`);
+  const etag = response.headers.get("ETag");
+  if (etag && researchSnapshot?.etag === etag) {
+    void response.body?.cancel();
+    return researchSnapshot.data;
+  }
+  const data = decodeResearchData(await response.json() as ResearchData);
+  if (etag) researchSnapshot = { etag, data };
+  return data;
 }
 
 // ---------------------------------------------------------------------------

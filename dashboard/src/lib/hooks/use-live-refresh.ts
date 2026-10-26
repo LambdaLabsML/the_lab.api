@@ -11,7 +11,8 @@
  *
  * Pass `types: null` for fallback-only behaviour (no matching event exists).
  */
-import { useEffect } from "preact/hooks";
+import { useContext, useEffect, useRef } from "preact/hooks";
+import { SectionVisibility } from "../section-visibility";
 import { subscribeWsEvents, wsConnected } from "../../state/ws";
 
 const DEBOUNCE_MS = 300;
@@ -20,17 +21,30 @@ export function useLiveRefresh(
   types: string[] | null,
   refresh: () => unknown,
   fallbackMs = 30_000,
+  acceptsEvent?: (event: { type: string; [key: string]: unknown }) => boolean,
 ): void {
+  const visible = useContext(SectionVisibility);
+  const latest = useRef({ refresh, acceptsEvent, visible });
+  latest.current = { refresh, acceptsEvent, visible };
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    const resumed = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if (resumed && !document.hidden) void latest.current.refresh();
+  }, [visible]);
   useEffect(() => {
     let debounce: ReturnType<typeof setTimeout> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let stopped = false;
 
-    const fire = () => { try { void refresh(); } catch { /* guard */ } };
+    const fire = () => {
+      if (document.hidden || !latest.current.visible) return;
+      try { void latest.current.refresh(); } catch { /* guard */ }
+    };
 
     const onEvent = types && types.length
       ? subscribeWsEvents((ev) => {
-          if (!types.includes(ev.type)) return;
+          if (!latest.current.visible || !types.includes(ev.type) || (latest.current.acceptsEvent && !latest.current.acceptsEvent(ev))) return;
           if (debounce !== null) return; // burst → one fetch
           debounce = setTimeout(() => {
             debounce = null;
