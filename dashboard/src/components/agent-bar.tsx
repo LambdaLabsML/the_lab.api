@@ -110,7 +110,7 @@ export function AgentBar({ vertical = false }: { vertical?: boolean } = {}) {
                   style={{ background: agentColor(a.agent_id) }}
                 />
                 <span class="agent-bar-role">{a.role || a.agent_id}</span>
-                <span class="agent-bar-idea">{idea ? `idea/${idea.id}` : "idle"}</span>
+                <span class="agent-bar-idea">{a.activity ? a.activity.state : idea ? `idea/${idea.id}` : "unknown"}</span>
               </button>
             </Tooltip>
           );

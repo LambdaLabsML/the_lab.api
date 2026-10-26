@@ -43,6 +43,10 @@ function ago(ts: number): string {
 const THINKING_MS = 30_000;
 
 function head(st: AgentState): { kind: "thinking" | "waiting" | "active" | "idle"; text: string } {
+  if (st.presence) {
+    const state = st.presence.state;
+    return { kind: state === "working" ? "active" : state === "waiting" ? "waiting" : "idle", text: state };
+  }
   if (st.active && st.lastWorkTs > 0 && Date.now() - st.lastWorkTs < THINKING_MS) {
     return { kind: "thinking", text: "thinking" };
   }
@@ -145,7 +149,7 @@ export function AgentTree({ compact = false, activeOnly = false, historyLimit = 
   if (activeOnly) {
     const now = Date.now();
     states = states.filter(
-      (s) => s.active || (s.lastActiveTs > 0 && now - s.lastActiveTs < LINGER_MS),
+      (s) => s.presence || s.active || (s.lastActiveTs > 0 && now - s.lastActiveTs < LINGER_MS),
     );
   }
   if (states.length === 0) {
@@ -159,7 +163,8 @@ export function AgentTree({ compact = false, activeOnly = false, historyLimit = 
     <div class={`aa-tree${compact ? " aa-compact" : ""}`}>
       {states.map((st) => {
         const h = head(st);
-        const active = h.kind !== "idle";
+        const lastOwn = st.presence ? Date.parse(st.presence.last_activity_at || "") || 0 : st.lastActiveTs;
+        const active = st.presence ? st.presence.state === "working" : h.kind !== "idle";
         // Head prefers the assigned/running experiment (persists past other
         // events); then thinking… / on idea/N / idle.
         const showExp = active && st.currentExp;
@@ -228,7 +233,7 @@ export function AgentTree({ compact = false, activeOnly = false, historyLimit = 
                   (Identity color lives on the agent id only.) */}
               <span
                 class={`aa-dot aa-dot--state${active ? " is-active" : ""}${st.listening ? " is-listening" : ""}${st.listening && active ? " aa-pulse" : ""}`}
-                title={`${st.listening ? "listening" : "not listening"} · ${active ? "working" : "quiet"}`}
+                title={st.presence ? `${st.presence.state}: ${st.presence.reason}${st.presence.goal_status ? ` · goal ${st.presence.goal_status}` : ""}` : `${st.listening ? "listening" : "not listening"} · ${active ? "working" : "quiet"}`}
               />
               <AgentPill id={st.agentId} />
               <span class="aa-role">{st.role}</span>
@@ -258,7 +263,7 @@ export function AgentTree({ compact = false, activeOnly = false, historyLimit = 
                   </span>
                 </>
               )}
-              {st.lastActiveTs > 0 && <span class="aa-age">{ago(st.lastActiveTs)}</span>}
+              {lastOwn > 0 && <span class="aa-age" title="Last observed agent work">{ago(lastOwn)}</span>}
               <span class="aa-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
             </div>
             <div class="aa-subs">

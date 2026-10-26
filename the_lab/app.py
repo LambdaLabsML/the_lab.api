@@ -759,6 +759,9 @@ async def inject_notifications(request, call_next):
     # (below) so the event can carry duration + response size + top-level keys
     # for the sidebar hover card; early-return paths emit without body info.
     agent_id = getattr(request.state, "agent_id", None)
+    if agent_id and not getattr(request.state, "agent_unknown", False) and _should_emit_api_call(request.method, path, response.status_code) and path != "/api/v1/wait":
+        from .agent_presence import note_work
+        note_work(REPO_DIR, agent_id)
     _want_call_emit = bool(
         agent_id
         and not getattr(request.state, "agent_unknown", False)

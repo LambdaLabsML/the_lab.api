@@ -25,9 +25,11 @@ interface HistorySession {
   output_tokens: number;
   cache_read_tokens: number;
   cache_creation_tokens: number;
-  cost_usd: number;
+  cost_usd: number | null;
 }
 interface HistoryData {
+  provider?: string;
+  cost_status?: string;
   sessions: HistorySession[];
   totals: {
     sessions: number;
@@ -36,7 +38,7 @@ interface HistoryData {
     output_tokens: number;
     cache_read_tokens: number;
     cache_creation_tokens: number;
-    cost_usd: number;
+    cost_usd: number | null;
   };
 }
 
@@ -66,13 +68,21 @@ function AgentHistoryLightbox({ agentId, onClose }: { agentId: string; onClose: 
   useEscape(onClose);
 
   useEffect(() => {
-    fetch(`/api/v1/agents/${agentId}/history`)
-      .then(async (r) => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json() as Promise<HistoryData>;
-      })
-      .then(setData)
-      .catch((e) => setError(e.message));
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setData(null); setError(null);
+    const load = async () => {
+      try {
+        const response = await fetch(`/api/v1/agents/${agentId}/history`);
+        if (!response.ok) throw new Error(await response.text());
+        const data = await response.json() as HistoryData;
+        if (cancelled) return;
+        setData(data);
+        if (data.cost_status === "loading") timer = setTimeout(load, 5_000);
+      } catch (error) { if (!cancelled) setError(String(error)); }
+    };
+    void load();
+    return () => { cancelled = true; clearTimeout(timer); };
   }, [agentId]);
 
   return (
@@ -91,7 +101,7 @@ function AgentHistoryLightbox({ agentId, onClose }: { agentId: string; onClose: 
               <div class="agents-history-totals">
                 {[
                   ["SESSIONS",    String(data.totals.sessions)],
-                  ["MESSAGES",    String(data.totals.message_count)],
+                  [data.provider === "codex" ? "RESPONSES" : "MESSAGES", String(data.totals.message_count)],
                   ["INPUT",       fmtK(data.totals.input_tokens)],
                   ["OUTPUT",      fmtK(data.totals.output_tokens)],
                   ["CACHE READ",  fmtK(data.totals.cache_read_tokens)],
@@ -104,12 +114,12 @@ function AgentHistoryLightbox({ agentId, onClose }: { agentId: string; onClose: 
                   size="sm"
                   tone="accent"
                   label="EST. COST"
-                  value={`$${data.totals.cost_usd.toFixed(3)}`}
+                  value={data.totals.cost_usd == null ? "—" : `$${data.totals.cost_usd.toFixed(3)}`}
                 />
               </div>
               {/* Per-session table */}
               {data.sessions.length === 0 ? (
-                <div class="agents-lb-empty">No session files found yet.</div>
+                <div class="agents-lb-empty">{data.cost_status === "loading" ? "Sampling Codex usage…" : "No session files found yet."}</div>
               ) : (
                 <table class="agents-history-table">
                   <thead>
@@ -141,7 +151,7 @@ function AgentHistoryLightbox({ agentId, onClose }: { agentId: string; onClose: 
                         <td class="num muted">{fmtK(s.output_tokens)}</td>
                         <td class="num muted">{fmtK(s.cache_read_tokens)}</td>
                         <td class="num muted">{fmtK(s.cache_creation_tokens)}</td>
-                        <td class="num accent">${s.cost_usd.toFixed(3)}</td>
+                        <td class="num accent">{s.cost_usd == null ? "—" : `$${s.cost_usd.toFixed(3)}`}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -446,8 +456,8 @@ export function AgentsView() {
 
                 {agentCost(agent.agent_id) != null && (
                   <div class="agents-card-row">
-                    <div class="agents-card-label">Cost</div>
-                    <div class="agents-card-value agents-card-cost">
+                    <div class="agents-card-label">{agentCostMap.value[agent.agent_id]?.cost_estimated ? "Est. cost" : "Cost"}</div>
+                    <div class="agents-card-value agents-card-cost" title={agentCostMap.value[agent.agent_id]?.pricing_basis}>
                       ${agentCost(agent.agent_id)!.toFixed(2)}
                     </div>
                   </div>

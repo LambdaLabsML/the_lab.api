@@ -289,6 +289,7 @@ export interface HumanEntry {
 }
 
 export interface AgentEntry {
+  activity?: { state: "working" | "waiting" | "idle" | "paused" | "blocked" | "complete" | "limited" | "offline" | "unknown"; working: boolean; goal_status?: string | null; last_activity_at?: string | null; idle_since?: string | null; idle_seconds?: number | null; idle_candidate: boolean; reason: string; source?: string };
   agent_id: string;
   role: string;
   branch: string;

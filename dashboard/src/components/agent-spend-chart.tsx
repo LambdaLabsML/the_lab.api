@@ -15,11 +15,12 @@ import { agentColor } from "../lib/colors";
 
 export interface CostEntry {
   live?: boolean;
-  cost?: number;
+  cost_estimated?: boolean;
+  cost?: number | null;
   ts?: string;
   inTok?: number;
   outTok?: number;
-  readings?: { ts: string; cost: number; inTok: number; outTok: number }[];
+  readings?: { ts: string; cost: number | null; inTok: number; outTok: number }[];
 }
 
 const PERIODS: { id: string; label: string; hours: number | null }[] = [
@@ -41,9 +42,9 @@ function readingsOf(e: CostEntry, mode: "cost" | "tokens"): Series {
   const rs = e.readings ?? (e.cost != null && e.ts
     ? [{ ts: e.ts, cost: e.cost, inTok: e.inTok ?? 0, outTok: e.outTok ?? 0 }]
     : []);
-  return rs.map((r) => ({
+  return rs.filter(r => mode === "tokens" || r.cost != null).map((r) => ({
     ts: Date.parse(r.ts),
-    v: mode === "cost" ? r.cost : (r.inTok ?? 0) + (r.outTok ?? 0),
+    v: mode === "cost" ? r.cost! : (r.inTok ?? 0) + (r.outTok ?? 0),
   })).filter((r) => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts);
 }
 

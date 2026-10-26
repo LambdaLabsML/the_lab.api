@@ -96,15 +96,24 @@ export const runningProgress = signal<Record<string, number>>({});
 
 export interface AgentCostReading {
   ts: string;
-  cost: number;
+  cost: number | null;
   inTok: number;
   outTok: number;
 }
 
 /** Per-agent cost+token data. Key = agent_id. Updated by pollAgentCosts(). */
 export interface AgentCostEntry {
+  provider?: "claude" | "codex" | "mixed";
+  cost_estimated?: boolean;
+  cost_complete?: boolean;
+  cost_status?: "loading" | "ready";
+  pricing_basis?: string;
+  models?: string[];
+  cachedInTok?: number;
+  cacheWriteInTok?: number;
+  reasoningOutTok?: number;
   // Completed agents: flat record
-  cost?: number;
+  cost?: number | null;
   inTok?: number;
   outTok?: number;
   /** Completion time (completed) or creation time (live). */

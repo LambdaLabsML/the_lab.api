@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
+from .. import agent_presence, codex_usage
 from .. import agents as agents_mod
 from .. import jsonio
 from .. import messages as messages_mod
@@ -67,6 +68,12 @@ def _enrich(entry: dict) -> dict:
         out["listening"] = agents_mod.is_listening(lp)
     except Exception:
         out["listening"] = False
+    try:
+        exact_claude = Path.home() / ".claude" / "projects" / _worktree_project_dir(worktree) if worktree else None
+        out["activity"] = agent_presence.snapshot(REPO_DIR, out, claude_dir=exact_claude)
+    except Exception:
+        out["activity"] = {"state": "unknown", "working": False, "idle_candidate": False,
+                           "reason": "Session telemetry unavailable"}
     return out
 
 
@@ -258,7 +265,7 @@ def get_agent_costs():
         seen_past.add(aid)
         existing = cache.get(aid, {})
         # Re-compute if: never cached, or was previously live (now finalise it)
-        if not existing or existing.get("live"):
+        if not existing or existing.get("live") or existing.get("cost_status") == "loading":
             to_compute.append({**a, "_live": False})
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -270,26 +277,42 @@ def get_agent_costs():
         is_live = a["_live"]
         ts = a.get("completed_at") or a.get("created_at") or now_iso
 
-        project_dir = _find_agent_project_dir(worktree) if worktree else None
-        if not project_dir:
-            continue
-
+        codex = codex_usage.usage_snapshot(worktree) if worktree else None
         exact_dir = Path.home() / ".claude" / "projects" / _worktree_project_dir(worktree)
-        since: float | None = None
-        if project_dir != exact_dir:
+        # Never charge a Codex agent for an unrelated shared Claude project.
+        project_dir = exact_dir if codex and exact_dir.exists() else None if codex else _find_agent_project_dir(worktree) if worktree else None
+        since = None
+        if project_dir and project_dir != exact_dir:
             if not is_live:
-                continue  # shared fallback dir — skip past agents (ambiguous)
-            created_at = a.get("created_at")
-            if created_at:
-                try:
-                    since = datetime.fromisoformat(created_at).timestamp()
-                except Exception:
-                    pass
-
+                continue
+            try:
+                since = datetime.fromisoformat(a.get("created_at") or "").timestamp()
+            except ValueError:
+                pass
         try:
-            data = _parse_jsonl_dir(project_dir, since=since)
-            t = data["totals"]
-            if not (t["cost_usd"] > 0 or t["input_tokens"] > 0):
+            claude = _parse_jsonl_dir(project_dir, since=since)["totals"] if project_dir else None
+            if not claude and codex is None:
+                continue
+            if codex and codex.get("cost_status") == "loading":
+                if aid in cache:
+                    cache[aid] = {**cache[aid], "cost_status": "loading"}
+                else:
+                    cache[aid] = {"live": is_live, "ts": ts, "cost": None, "inTok": 0, "outTok": 0,
+                                  "provider": "codex", "cost_status": "loading", "cost_estimated": True}
+                continue
+            t = dict(claude or {"cost_usd": 0, "input_tokens": 0, "output_tokens": 0})
+            details = {}
+            if codex:
+                for field in ("input_tokens", "output_tokens"):
+                    t[field] += codex.get(field, 0)
+                t["cost_usd"] = None if codex.get("cost_usd") is None else t["cost_usd"] + codex["cost_usd"]
+                details = {"provider": "mixed" if claude else "codex", "cost_estimated": True,
+                           "cost_complete": codex.get("cost_complete", False), "cost_status": "ready",
+                           "cachedInTok": codex.get("cached_input_tokens", 0),
+                           "reasoningOutTok": codex.get("reasoning_output_tokens", 0),
+                           "cacheWriteInTok": codex.get("cache_write_input_tokens", 0),
+                           "models": codex.get("models", []), "pricing_basis": codex.get("pricing_basis")}
+            if not (t["input_tokens"] > 0 or t["output_tokens"] > 0 or (t["cost_usd"] or 0) > 0):
                 continue
 
             if is_live:
@@ -303,7 +326,7 @@ def get_agent_costs():
                     "outTok": t["output_tokens"],
                 })
                 readings = readings[-500:]  # cap history
-                cache[aid] = {"live": True, "ts": ts, "readings": readings}
+                cache[aid] = {"live": True, "ts": ts, "readings": readings, **details}
             else:
                 # Completed — single flat record
                 cache[aid] = {
@@ -311,7 +334,7 @@ def get_agent_costs():
                     "inTok": t["input_tokens"],
                     "outTok": t["output_tokens"],
                     "ts": ts,
-                    "live": False,
+                    "live": False, **details,
                 }
             changed = True
         except Exception:
@@ -323,7 +346,7 @@ def get_agent_costs():
         if entry.get("live") and aid not in live_ids:
             readings = entry.get("readings", [])
             last = readings[-1] if readings else {}
-            cache[aid] = {
+            cache[aid] = {**{k: v for k, v in entry.items() if k not in {"readings", "live"}},
                 "cost": last.get("cost", 0),
                 "inTok": last.get("inTok", 0),
                 "outTok": last.get("outTok", 0),
@@ -701,6 +724,19 @@ def get_agent_history(agent_id: str, request: Request):
     worktree = entry.get("worktree")
     if not worktree:
         raise HTTPException(404, "agent has no worktree recorded")
+
+    codex = codex_usage.usage_snapshot(worktree)
+    if codex:
+        summaries = codex.get("session_summaries", [])
+        return {
+            "provider": "codex", "cost_estimated": True, "cost_status": codex.get("cost_status", "ready"),
+            "sessions": [{**item, "cache_read_tokens": item.get("cached_input_tokens", 0),
+                          "cache_creation_tokens": item.get("cache_write_input_tokens", 0)} for item in summaries],
+            "totals": {"sessions": codex.get("sessions", 0), "message_count": sum(item["message_count"] for item in summaries),
+                       "input_tokens": codex.get("input_tokens", 0), "output_tokens": codex.get("output_tokens", 0),
+                       "cache_read_tokens": codex.get("cached_input_tokens", 0), "cache_creation_tokens": codex.get("cache_write_input_tokens", 0),
+                       "cost_usd": codex.get("cost_usd")},
+        }
 
     # Determine whether the project dir is the exact worktree hash (ideal) or a
     # fallback repo-root dir shared by many agents.

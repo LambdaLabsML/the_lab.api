@@ -70,6 +70,7 @@ let graphInflight: Promise<void> | null = null;
 let chartInflight: Promise<void> | null = null;
 let logInflight: Promise<void> | null = null;
 let agentCostInflight: Promise<void> | null = null;
+let costRetry: ReturnType<typeof setTimeout> | null = null;
 
 // Shared list-ideas fetch — used by pollLog. Exposed so callers can await
 // the same list-response if one is already in flight.
@@ -279,7 +280,7 @@ export function retainLogPolling(): () => void {
 function lastReading(e: AgentCostEntry): { cost: number; inTok: number; outTok: number } {
   if (e.live && e.readings?.length) {
     const r = e.readings[e.readings.length - 1];
-    return { cost: r.cost, inTok: r.inTok, outTok: r.outTok };
+    return { cost: r.cost ?? 0, inTok: r.inTok, outTok: r.outTok };
   }
   return { cost: e.cost ?? 0, inTok: e.inTok ?? 0, outTok: e.outTok ?? 0 };
 }
@@ -292,7 +293,7 @@ function recomputeTotals(map: Record<string, AgentCostEntry>): void {
     const r = lastReading(e);
     cost += r.cost; inTok += r.inTok; outTok += r.outTok;
   }
-  totalAgentCost.value = cost;
+  totalAgentCost.value = vals.some(entry => entry.cost_status === "loading" || entry.cost_complete === false) ? null : cost;
   totalAgentInputTokens.value = inTok;
   totalAgentOutputTokens.value = outTok;
   totalAgentTokens.value = inTok + outTok;
@@ -307,6 +308,9 @@ function pollAgentCosts(): Promise<void> {
       const data = await resp.json() as Record<string, AgentCostEntry>;
       agentCostMap.value = data;
       recomputeTotals(data);
+      if (Object.values(data).some(entry => entry.cost_status === "loading") && costRetry == null) {
+        costRetry = setTimeout(() => { costRetry = null; if (!document.hidden && pollersStarted) void pollAgentCosts(); }, 5_000);
+      }
     } catch { /* network error — keep stale data */ }
     finally {
       agentCostInflight = null;
@@ -538,6 +542,7 @@ function onVisibility(): void {
 
 /** Stop all polling intervals. */
 export function stopPolling(): void {
+  if (costRetry != null) { clearTimeout(costRetry); costRetry = null; }
   pollersStarted = false;
   for (const t of pollTimers) clearTimeout(t);
   pollTimers = [];

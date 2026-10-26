@@ -136,19 +136,7 @@ export async function getExperimentLog(
 
 /** GET /api/v1/agents/costs — per-agent cost/token records (completed = one
  *  record at completion ts; live = a readings time-series). */
-export async function getAgentCosts(): Promise<
-  Record<
-    string,
-    {
-      cost?: number;
-      inTok?: number;
-      outTok?: number;
-      ts?: string;
-      live?: boolean;
-      readings?: { ts: string; cost: number; inTok: number; outTok: number }[];
-    }
-  >
-> {
+export async function getAgentCosts(): Promise<Record<string, import("./signals").AgentCostEntry>> {
   return fetchJson("/api/v1/agents/costs");
 }
 
@@ -355,8 +343,15 @@ export async function deletePromptRole(
 // ---------------------------------------------------------------------------
 
 /** GET /api/v1/agents */
+let agentsInflight: Promise<AgentEntry[]> | null = null;
+let agentsSnapshot: { at: number; value: AgentEntry[] } | null = null;
 export async function listAgents(): Promise<AgentEntry[]> {
-  return fetchJson<AgentEntry[]>("/api/v1/agents");
+  if (agentsSnapshot && Date.now() - agentsSnapshot.at < 1_000) return agentsSnapshot.value;
+  if (agentsInflight) return agentsInflight;
+  agentsInflight = fetchJson<AgentEntry[]>("/api/v1/agents").then(value => {
+    agentsSnapshot = value.some(agent => agent.activity?.reason === "Checking session telemetry") ? null : { at: Date.now(), value }; return value;
+  }).finally(() => { agentsInflight = null; });
+  return agentsInflight;
 }
 
 /** GET /api/v1/messages */

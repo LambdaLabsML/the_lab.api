@@ -212,6 +212,7 @@ export function hideRunPreview(): void {
 }
 
 export interface AgentState {
+  presence?: AgentEntry["activity"];
   agentId: string;
   role: string;
   ideaId: number | null;
@@ -349,6 +350,7 @@ function mkState(id: string): AgentState {
   const entry = _agentMeta[id];
   return {
     agentId: id,
+    presence: entry?.activity,
     role: entry?.role || "agent",
     ideaId: entry?.current_idea?.id ?? null,
     listening: !!entry?.listening,
@@ -359,7 +361,7 @@ function mkState(id: string): AgentState {
     recent: [],
     apiCalls: _apiByAgent[id] ?? [],
     pendingCall: _pendingByAgent[id] ?? null,
-    lastActiveTs: _lastActive[id] ?? 0,
+    lastActiveTs: Math.max(_lastActive[id] ?? 0, Date.parse(entry?.activity?.last_activity_at || "") || 0),
     lastWorkTs: _lastWork[id] ?? 0,
   };
 }
@@ -410,9 +412,9 @@ function rebuildAgentStates(events: ActivityEvent[]): void {
   }
   // Recency-based "active": trust observed activity, not the registry pid.
   for (const st of Object.values(next)) {
-    st.lastActiveTs = _lastActive[st.agentId] ?? 0;
+    st.lastActiveTs = Math.max(_lastActive[st.agentId] ?? 0, st.lastActiveTs);
     st.lastWorkTs = _lastWork[st.agentId] ?? 0;
-    st.active = st.listening || (st.lastActiveTs > 0 && now - st.lastActiveTs < ACTIVE_WINDOW_MS);
+    st.active = st.presence ? st.presence.working : st.listening || (st.lastActiveTs > 0 && now - st.lastActiveTs < ACTIVE_WINDOW_MS);
   }
   registerAgents(Object.keys(next));
   agentStates.value = next;

@@ -11,7 +11,7 @@ export function ActivitySidebar() {
       <PersonalMessages />
       <div class="activity-sidebar-agents">
         <div class="nav-secondary-head nav-secondary-head--row">
-          <Eyebrow>Active agents</Eyebrow>
+          <Eyebrow>Agents</Eyebrow>
         </div>
         <div class="activity-sidebar-scroll">
           <AgentTree compact activeOnly historyLimit={0} />

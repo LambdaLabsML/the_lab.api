@@ -1,0 +1,84 @@
+# Codex usage and agent presence
+
+## Usage extraction
+
+The existing `/api/v1/agents/costs` endpoint includes Codex alongside Claude.
+Codex sessions are attributed by their recorded working directory, using the
+read-only `state_*.sqlite` index under `CODEX_HOME` (default `~/.codex`). Database
+and WAL files are copied to a private temporary directory and checked for
+concurrent changes before querying locally, avoiding cross-host SQLite locking
+on shared filesystems. The source databases are never opened for writing. A bounded
+metadata read of rollout files is the fallback when the index is unavailable.
+Unrelated sessions in a shared repository are not assigned by modification time.
+
+Rollout usage parsing runs on one background worker. The first request returns
+`cost_status: loading`; later requests return the last completed sample while a
+refresh is queued. The dashboard retries loading samples every five seconds.
+Append-only files are parsed incrementally. File replacement and truncation reset
+the parser, and partial final lines are retried after they are complete.
+
+Native `token_usage_record` and legacy `token_count` events can repeat the same
+cumulative counters. Only counter increases are counted; repeated response IDs
+are ignored. Foreign parent-thread native records in forked logs are skipped.
+`inTok` includes cached input, and `outTok` includes reasoning output. Neither
+cached input nor reasoning is added a second time. `cachedInTok` and
+`reasoningOutTok` expose these subsets separately.
+
+USD amounts are **API-equivalent estimates, not subscription charges or invoices**.
+The checked-in rates come from [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+(2026-10-22), with separate input, cached-input, and output rates, attributed to
+the model recorded in each turn. Known service tiers apply their listed rate
+multipliers. For models with published long-context pricing, requests above
+272,000 input tokens use the input/cache and output uplifts from their model
+pages. Cache writes, when recorded, use the 30-minute write rate. Estimates do
+not reconstruct negotiated discounts, tool fees, regional charges, or an
+unrecorded service tier or cache-retention policy.
+Unknown models or tiers preserve token counts and report `cost: null` with
+`cost_complete: false`, rather than assigning another model's price. The UI marks
+estimates and leaves unpriced costs out of the cost chart. Claude extraction
+remains available, including mixed-provider agents with exact session attribution.
+
+`/api/v1/agents/{id}/history` also exposes Codex session token and cost summaries;
+the response identifies its provider. Codex's message count in this view means
+usage-bearing responses, rather than individual text/tool blocks.
+
+## Working, waiting, paused, and idle
+
+Registered agents carry an `activity` object in `/api/v1/agents`:
+
+- `state`: `working`, `waiting`, `idle`, `paused`, `blocked`, `limited`,
+  `complete`, `offline`, or `unknown`.
+- `working`, `goal_status`, `last_activity_at`, `idle_since`, `idle_seconds`.
+- `reason`, `source`, and `observed_at`, so the UI can explain its conclusion.
+- `idle_candidate`, as evidence for a future nudge policy.
+
+Codex goal status comes from a read-only query of `goals_*.sqlite`, with rollout
+goal events as a fallback. Turn-start/turn-complete/abort events and recent
+session output distinguish work from a paused goal or a completed turn. A
+currently running turn takes precedence while a paused goal is winding down.
+Goals in paused, blocked, completed, or limited states remain distinct. Resuming
+a goal resets the inactivity grace period.
+
+Presence reads at most 256 KiB from each session tail and caches unchanged tails.
+These probes also run in the background: roster requests return the last sample
+or `unknown` while checking. Samples older than 90 seconds become unknown and
+lose their idle-candidate flag. Neither metadata discovery nor full usage scans
+run on a roster request. Claude session tails use
+turn completion evidence where available. Recent non-polling lab actions provide
+another work signal. Process death is checked only when the recorded host is this
+host; a remote PID cannot prove that an agent is dead or idle.
+
+Experiment heartbeats do not prove that the model is working. A PID's existence,
+an active goal, or silence alone also does not prove work or idleness. Stale open
+turns and unavailable telemetry produce `unknown` rather than an idle candidate.
+
+After a positively observed turn completion, five minutes without work makes an
+agent an idle candidate. An external message listener can remain `waiting` while
+qualifying for this flag. Explicitly paused/blocked/limited/completed goals and
+unknown/offline agents are excluded. The sidebar retains registered quiet agents
+and shows their state instead of treating a running experiment as model activity.
+
+**No nudges, messages, goal resumes, or process changes are sent by this feature.**
+The later nudge policy can use these fields to choose its delay and exclusions.
+Telemetry schemas are local Codex implementation details; unsupported data must
+remain unknown when Codex changes its storage format.
