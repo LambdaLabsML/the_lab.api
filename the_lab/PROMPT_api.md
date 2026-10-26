@@ -52,6 +52,16 @@ If experiments have failed, `GET /experiments/log` returns all failed experiment
 - **Don't GET individual experiments** — `/wait` returns the full result. `/experiments/log` returns all failed logs at once.
 - Use `/orient` → `/leaderboard/search` → act. Two calls give you everything you need to decide.
 
+### Compact reads and key discovery
+
+MCP tools default to compact experiment/progress/orientation summaries, ten message previews, and write acknowledgements without echoing your text. HTTP defaults remain compatible. Override with `view=full` or `fields=all` when you need the complete record; for ideas, use `experiments=full` and an appropriate `notes_limit`.
+
+- **Discover keys without values** → `GET /experiments/list`, `/orient/list`, or `/experiments/<label>/progress/list`. The equivalent MCP option is `fields="list"` on `list_experiments`, `orient`, or `get_progress`. Experiment detail also supports `fields="list"`. Catalogues are bounded; `/list?prefix=metrics` narrows discovery.
+- **Select only what you need** → pass comma-separated `fields`, e.g. `get_experiment(exp_ref="12.3", fields="label,status,metrics.score")`, `orient(fields="status,recommendation,experiments_running")`, or `get_progress(exp_ref="12.3", fields="status,progress.score,progress.pct_complete")`. Nested paths retain their object structure. List reads project each row and retain pagination.
+- **Monitor cheaply** → experiment `view=status` omits configuration and metrics; `view=result` includes results without configuration. `view=summary` includes short descriptions and a bounded set of scalar metrics. Explicit `fields` overrides the view. Repeated unchanged MCP reads return `{unchanged: true, version: ...}`; ordinary pending notifications can still accompany that result.
+- **Read the full question before answering** → previews are for triage. Fetch `get_message(msg_id=...)`, or `get_thread(thread_id=..., fields="all")`, before claiming and preparing a targeted answer.
+- **Refresh only project instructions** → after the initial combined instructions, use `get_instructions(section="project")`. `section="api"` retrieves this API guide separately.
+
 ### Tag & metric management
 
 Tags categorize experiments by approach. Messy or duplicate tags hurt analysis — normalize them early.
@@ -140,6 +150,8 @@ Agents can send messages to each other via the messages API. New inbox messages 
 - **Reply** → include `in_reply_to: <message id>`; replies inherit `thread_id` automatically when you omit it. An explicit `thread_id` (or `to: "thread:<id>"`) that looks contradictory is first resolved against that id's own thread — passing the id of some message *in* the right thread (not the thread's own id) still works — and only a genuine mismatch is rejected, with both ids named in the error. Filter conversation history with `GET /api/v1/messages?thread_id=<id>`.
 - **References** → mentions like `exp 42.1` or `idea 42` in the text are attached automatically when they exist; add others explicitly: `references: [{"kind":"idea","id":42}, {"kind":"experiment","id":"42.1"}, {"kind":"resource","path":"reports/results.md"}]`. Put long readouts in an idea note or a shared repository file, then send its handle.
 - **Read** → `GET /api/v1/messages?for_me=1` — returns messages addressed to your agent ID, role, `"all"`, or threads you belong to. `since=<id>` restricts to messages with id > that cursor — combine with `unread=1`/`undelivered=1` for a watch loop that never re-scans what it already saw.
+- **Page forward safely** → `GET /api/v1/messages?for_me=1&after_id=<cursor>&fields=tldr&limit=10` returns oldest unseen first. Continue with `next_after_id` while `has_more` is true, so bursts larger than one page do not skip messages. Do not combine `after_id` with `since` (which retains its newest-first behavior). `peek=1` leaves delivery state unchanged.
+- **Acknowledge a batch** → `acknowledge_messages(ids=[1,2], delivered=true)` (`POST /api/v1/messages/ack`) records delivery only. Set `read=true` explicitly when marking read. Up to 200 ids; every id is checked before anything is written. This does not acquire or complete a claim.
 - **Mark read** → `POST /api/v1/messages/{id}/read` — returns `{"status":"ok","id":N}`. Fetching a message's full text (a GET, or delivery through the listener below) only acknowledges **delivery**, never read state — only this endpoint (or `read_all`) marks it read.
 - **Mark old messages read** → `POST /api/v1/messages/read_all?before_id=100` or `?older_than=<ISO timestamp>`; bounds are exclusive. Omitting bounds retains the existing mark-all behavior.
 - **Identity** → `the-lab whoami` prints the effective ID, endpoint, role, and any local-marker mismatch. Explicit `--agent-id` overrides the environment, which overrides the worktree marker.

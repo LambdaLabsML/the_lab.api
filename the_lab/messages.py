@@ -779,6 +779,26 @@ def mark_read_many(repo_dir: Path, ids, agent_id: str) -> int:
     return n
 
 
+def acknowledge_many(repo_dir: Path, ids, agent_id: str, *, delivered: bool, read: bool) -> dict:
+    """Write a validated acknowledgement batch once; delivery never implies read."""
+    want = set(ids)
+    delivered_count = read_count = 0
+    with _lock:
+        data = _read(repo_dir)
+        for message in data["messages"]:
+            if message["id"] not in want:
+                continue
+            if delivered and not _delivered(message, agent_id):
+                message.setdefault("delivered_by", []).append(agent_id)
+                delivered_count += 1
+            if read and agent_id not in (message.get("read_by") or []):
+                message.setdefault("read_by", []).append(agent_id)
+                read_count += 1
+        if delivered_count or read_count:
+            _write(repo_dir, data)
+    return {"status": "ok", "ids": sorted(want), "delivered": delivered_count, "read": read_count}
+
+
 def mark_all_read(
     repo_dir: Path, agent_id: str, role: str | None,
     *, before_id: int | None = None, older_than: datetime | None = None,

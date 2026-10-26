@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from .. import jsonio
+from ..response_views import conditional_json
 from ..deps import (
     store,
     api_stats,
@@ -54,7 +55,7 @@ _PROMPT_API_PATH = Path(__file__).parent.parent / "PROMPT_api.md"
 
 
 @router.get("/api/v1/instructions")
-def get_instructions(role: str | None = None):
+def get_instructions(role: str | None = None, include_api: bool = True, section: str | None = None, request: Request = None):
     """Return the combined project instructions (PROMPT<.role>.md + PROMPT_api.md).
 
     Role-specific prompts live in ``.the_lab/`` — ``PROMPT.md`` for the
@@ -74,6 +75,10 @@ def get_instructions(role: str | None = None):
             "requested_role": "typo",
             "available_roles": ["default", "instructor", "worker"]}
     """
+    if section not in {None, "project", "api", "all"}:
+        raise HTTPException(400, "section must be project, api or all")
+    if section is not None:
+        include_api = section in {"api", "all"}
     requested = role
     resolved = role if role else DEFAULT_ROLE
     # Validate role syntax — invalid syntax falls back to default, not an error.
@@ -91,15 +96,17 @@ def get_instructions(role: str | None = None):
         content = read_prompt(REPO_DIR, DEFAULT_ROLE)
 
     parts = []
-    if content:
+    if content and section != "api":
         parts.append(f"# Problem\n\n{content.strip()}")
-    if _PROMPT_API_PATH.exists():
+    if include_api and _PROMPT_API_PATH.exists():
         parts.append(_PROMPT_API_PATH.read_text().strip())
 
     response: dict = {
         "content": "\n\n---\n\n".join(parts),
         "role": resolved,
     }
+    if not include_api:
+        response["api_reference"] = "GET /api/v1/instructions?section=api"
     # Hint back which roles exist if the caller asked for something unknown
     # and we actually have more than just the default configured.
     if fell_back:
@@ -107,7 +114,7 @@ def get_instructions(role: str | None = None):
         if len(roles) > 1:
             response["requested_role"] = requested
             response["available_roles"] = roles
-    return response
+    return conditional_json(request, response)
 
 
 # --- Current task ---
@@ -402,7 +409,8 @@ async def get_events(
 @router.get("/api/v1/stats")
 def get_api_stats(
     pattern_length: int = Query(default=2, ge=2, le=5, description="Length of call patterns to return (2=pairs, 3=triples, etc.)"),
-    since_hours: float | None = Query(default=None, gt=0, description="Filter call counts to the last N hours (hourly-bucketed; patterns/sizes stay all-time)."),
+    since_hours: float | None = Query(default=None, gt=0, description="Filter call counts, sizes and traffic to the last N hours (hourly buckets; patterns remain all-time)."),
+    source: str | None = Query(default=None, description="Filter comprehensive traffic telemetry: agent, mcp, dashboard or internal. Legacy counters remain unchanged."),
 ):
     """Get API endpoint usage statistics.
 
@@ -416,7 +424,9 @@ def get_api_stats(
             "calls": [{"endpoint": "GET /api/v1/digest", "count": 420}, ...],
             "patterns": [{"sequence": "digest -> suggested -> new", "count": 80}, ...]}
     """
-    result = api_stats.get_stats(pattern_length=pattern_length, since_hours=since_hours)
+    if source not in {None, "agent", "mcp", "dashboard", "internal"}:
+        raise HTTPException(400, "source must be agent, mcp, dashboard or internal")
+    result = api_stats.get_stats(pattern_length=pattern_length, since_hours=since_hours, source=source)
     result["history"] = api_stats.get_history(limit=100)
     return result
 

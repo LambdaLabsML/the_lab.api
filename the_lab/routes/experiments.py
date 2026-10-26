@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from typing import Annotated, Literal
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 
 from .. import jsonio
+from ..response_views import FIELDS_HELP, field_names, key_catalog, select, conditional_json
 from ..git_ops import GitError, resolve_commit
 from ..deps import (
     select_experiments,
@@ -50,6 +52,14 @@ from ..schemas import (
 )
 
 router = APIRouter(prefix="/api/v1")
+
+_EXPERIMENT_FIELDS = ("id", "label", "idea_id", "description", "status", "status_msg", "metrics", "meta", "tags", "error", "created_at", "started_at", "actual_started_at", "attempt_started_at", "attempt", "scheduler_state", "runtime_seconds", "finished_at", "runtime", "script")
+_EXPERIMENT_VIEWS = {
+    "status": "id,label,idea_id,status,status_msg,actual_started_at,finished_at,runtime_seconds,attempt,scheduler_state",
+    "result": "id,label,idea_id,status,status_msg,metrics,error,actual_started_at,finished_at,runtime_seconds",
+    "summary": "id,label,idea_id,description,status,status_msg,metrics,tags,runtime_seconds,selected_score",
+    "full": "all",
+}
 
 
 def _truncate_soft(text: str | None, limit: int = 240) -> str | None:
@@ -404,6 +414,7 @@ def list_all_experiments(
     show_all: bool = Query(default=False, alias="all", description="Escape hatch: return EVERY row unpaged. Expensive on large projects — prefer filters + paging."),
     filter: str | None = Query(default=None, description=FILTER_QUERY_DOC),
     where: str | None = Query(default=None, description=WHERE_QUERY_DOC),
+    fields: Annotated[str | None, Query(description=FIELDS_HELP)] = None,
 ):
     """List experiments across all ideas — PAGED, newest first.
 
@@ -428,6 +439,13 @@ def list_all_experiments(
         GET /api/v1/experiments?tags=baseline&all=true
         GET /api/v1/experiments?where=meta.MAX_WALL_SECONDS%20%3E%3D%209000
     """
+    if fields is not None and fields.strip() == "list":
+        return list_experiment_keys()
+    names = field_names(fields)
+    def row(exp):
+        if names is None:
+            return _list_row(exp, idea_cache, metric, tag_list)
+        return select({**exp, "meta": _visible_meta(exp)}, fields, known=_EXPERIMENT_FIELDS)
     all_exps = select_experiments(store.list_all_experiments(), filter, where)
     idea_cache: dict[int, dict] = {}
 
@@ -449,7 +467,7 @@ def list_all_experiments(
     )
 
     if show_all:
-        results = [_list_row(e, idea_cache, metric, tag_list) for e in filtered]
+        results = [row(e) for e in filtered]
         resp = {"experiments": results, "count": len(results)}
         if tag_hint:
             resp["tag_hint"] = tag_hint
@@ -460,7 +478,7 @@ def list_all_experiments(
     total_pages = math.ceil(total / page_size) if total else 0
     window = ordered[(page - 1) * page_size:(page - 1) * page_size + page_size]
     resp = {
-        "experiments": [_list_row(e, idea_cache, metric, tag_list) for e in window],
+        "experiments": [row(e) for e in window],
         "page": page,
         "page_size": page_size,
         "total": total,
@@ -1177,10 +1195,27 @@ def _visible_meta(exp: dict) -> dict:
     return {k: v for k, v in (exp.get("meta") or {}).items() if k not in _META_STRIP}
 
 
+@router.get("/experiments/list")
+def list_experiment_keys(prefix: str = ""):
+    """Discover experiment field paths without returning their values."""
+    return key_catalog(({**exp, "meta": _visible_meta(exp)} for exp in store.list_all_experiments()),
+                       known=_EXPERIMENT_FIELDS, prefix=prefix, views=_EXPERIMENT_VIEWS)
+
+
+@router.get("/experiments/{exp_ref}/list")
+def list_one_experiment_keys(exp_ref: str, prefix: str = ""):
+    exp = _resolve_exp(exp_ref)
+    return key_catalog([{**exp, "meta": _visible_meta(exp)}], known=_EXPERIMENT_FIELDS,
+                       prefix=prefix, views=_EXPERIMENT_VIEWS)
+
+
 @router.get("/experiments/{exp_ref}")
 def get_experiment(
     exp_ref: str,
     metric: str | None = Query(default=None, description="Surface this metric as `selected_score` at the top level."),
+    request: Request = None,
+    fields: Annotated[str | None, Query(description=FIELDS_HELP)] = None,
+    view: Literal["full", "summary", "status", "result"] = "full",
 ):
     """Get detail for a single experiment.
 
@@ -1200,10 +1235,32 @@ def get_experiment(
     """
     # Shallow-copy the store record (and meta) — this handler trims fields,
     # and the store hands out its live dict.
+    if fields is not None and fields.strip() == "list":
+        return list_one_experiment_keys(exp_ref)
+    effective_fields = fields if fields is not None else _EXPERIMENT_VIEWS[view]
+    names = field_names(effective_fields)
     exp = dict(_resolve_exp(exp_ref))
     label = exp.get("label", str(exp["id"]))
     if exp.get("status") == "failed":
         exp["read_log"] = f"GET /api/v1/experiments/{label}/log?tail=50"
+
+    if names is not None:
+        if any(name == "meta" or name.startswith("meta.") for name in names):
+            exp["meta"] = _visible_meta(exp)
+        if metric:
+            exp["selected_score"] = {"metric": metric, "value": (exp.get("metrics") or {}).get(metric)}
+        if fields is None and view == "summary":
+            exp["description"] = (exp.get("description") or "")[:240]
+            metrics = exp.get("metrics") or {}
+            if metric:
+                exp["metrics"] = {metric: metrics.get(metric)}
+            else:
+                keys = list(dict.fromkeys(["score", "accuracy", "loss", *metrics]))
+                exp["metrics"] = dict([(key, metrics[key]) for key in keys if key in metrics and isinstance(metrics[key], (int, float, bool, type(None)))][:16])
+        selected = select(exp, effective_fields, known=(*_EXPERIMENT_FIELDS, "selected_score"))
+        if fields is None and view == "summary":
+            selected["_more"] = f"GET /api/v1/experiments/{exp_ref}?fields=all"
+        return conditional_json(request, selected)
 
     # Startup meta only: strip internal keys, collapse accumulated result blobs.
     meta: dict = {}
@@ -1231,7 +1288,7 @@ def get_experiment(
             "metric": metric,
             "value": (exp.get("metrics") or {}).get(metric),
         }
-    return exp
+    return conditional_json(request, exp)
 
 
 @router.get("/experiments/{exp_ref}/meta")
@@ -1856,8 +1913,7 @@ def _heartbeat_summary(script: str) -> dict:
     return summary
 
 
-@router.get("/experiments/{exp_ref}/progress")
-def get_experiment_progress(exp_ref: str):
+def _experiment_progress_data(exp_ref: str):
     """Read script-reported progress for an experiment.
 
     Returns the experiment's current status and, if the script has written a
@@ -1892,6 +1948,39 @@ def get_experiment_progress(exp_ref: str):
         except (json.JSONDecodeError, OSError):
             pass
     return result
+
+
+@router.get("/experiments/{exp_ref}/progress/list")
+def list_progress_keys(exp_ref: str, prefix: str = ""):
+    data = _experiment_progress_data(exp_ref)
+    return key_catalog([data], known=("status", "heartbeat", "progress"), prefix=prefix,
+                       views={"summary": "bounded scalar progress + heartbeat", "full": "all"})
+
+
+@router.get("/experiments/{exp_ref}/progress")
+def get_experiment_progress(
+    exp_ref: str, request: Request = None,
+    fields: Annotated[str | None, Query(description=FIELDS_HELP + " Progress keys may omit the progress. prefix.")] = None,
+    view: Literal["full", "summary"] = "full",
+):
+    """Read live or final progress. Use /progress/list or fields=list to discover keys."""
+    if fields is not None and fields.strip() == "list":
+        return list_progress_keys(exp_ref)
+    data = _experiment_progress_data(exp_ref)
+    names = field_names(fields)
+    payload = data.get("progress") or {}
+    if names is not None:
+        paths = ["progress." + name if any(".".join(name.split(".")[:end]) in payload
+                  for end in range(1, len(name.split(".")) + 1)) and name.split(".")[0] not in data else name for name in names]
+        data = select(data, ",".join(paths), known=("status", "heartbeat", "progress"))
+    elif view == "summary" and fields is None:
+        preferred = ["_final", "pct_complete", "score", "step", "epoch", "loss", "accuracy", "msg"]
+        keys = list(dict.fromkeys([*preferred, *payload]))
+        compact = {key: (payload[key][:300] if isinstance(payload[key], str) else payload[key]) for key in keys
+                   if key in payload and isinstance(payload[key], (str, int, float, bool, type(None)))}
+        data = {**data, "progress": dict(list(compact.items())[:24]),
+                "_more": f"GET /api/v1/experiments/{exp_ref}/progress?fields=all"}
+    return conditional_json(request, data)
 
 
 @router.post("/experiments/{exp_ref}/progress")
@@ -2305,6 +2394,8 @@ async def slurm_done(exp_ref: str, req: SlurmDoneRequest | None = None):
 
 
 @router.get("/ideas/{idea_id}/experiments/{exp_ref}/progress")
-def get_experiment_progress_via_idea(idea_id: int, exp_ref: str):
+def get_experiment_progress_via_idea(idea_id: int, exp_ref: str, request: Request = None,
+                                   fields: Annotated[str | None, Query(description=FIELDS_HELP)] = None,
+                                   view: Literal["full", "summary"] = "full"):
     """Convenience alias — redirects to GET /experiments/{exp_ref}/progress."""
-    return get_experiment_progress(exp_ref)
+    return get_experiment_progress(exp_ref, request=request, fields=fields, view=view)

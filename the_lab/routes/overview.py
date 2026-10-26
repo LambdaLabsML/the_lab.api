@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from ..cache import cached_response
+from ..response_views import FIELDS_HELP, field_names, select, key_catalog, conditional_json
 from ..deps import (
     experiment_selection,
     FILTER_QUERY_DOC,
@@ -892,12 +894,12 @@ def get_backlog(
     return project_fields(resp, fields)
 
 
-@router.get("/orient")
-def orient(
+def _orient_data(
     request: Request,
     tags: str | None = Query(default=None, description="Comma-separated tags to filter best score and active ideas (running experiments always shown)"),
     filter: str | None = Query(default=None, description=FILTER_QUERY_DOC),
     where: str | None = Query(default=None, description=WHERE_QUERY_DOC),
+    include_fields: set[str] | None = None,
 ):
     """Get a compact orientation summary with recommended next action.
 
@@ -1044,7 +1046,7 @@ def orient(
 
     # Suggested ideas: always shown (unfiltered)
     suggested = store.list_ideas(status="suggested")
-    if suggested:
+    if suggested and (include_fields is None or "suggested_ideas" in include_fields):
         resp["suggested_ideas"] = [
             {"id": s["id"], "description": s["description"], "priority": s.get("priority", "normal")}
             for s in suggested
@@ -1056,7 +1058,7 @@ def orient(
     for exp in all_exps_orient:
         for tag in exp.get("tags") or []:
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
-    if tag_counts:
+    if tag_counts and (include_fields is None or "tag_health" in include_fields):
         by_lower: dict[str, list[str]] = {}
         for tag in tag_counts:
             by_lower.setdefault(tag.lower().replace("-", "").replace("_", ""), []).append(tag)
@@ -1071,7 +1073,7 @@ def orient(
     # Enumerate all metric keys seen across completed experiments so agents know
     # what to pass to ?metric=, /leaderboard, and /leaderboard/search.
     metric_key_counts: dict[str, int] = {}
-    for exp in all_exps_orient:
+    for exp in all_exps_orient if include_fields is None or "known_metric_keys" in include_fields else []:
         if exp.get("status") == "completed":
             for k in (exp.get("metrics") or {}):
                 metric_key_counts[k] = metric_key_counts.get(k, 0) + 1
@@ -1098,13 +1100,55 @@ def orient(
     # Ongoing discussions the caller can see, so agents join existing threads
     # rather than re-broadcasting the same topic.
     agent_id = getattr(request.state, "agent_id", None)
-    if agent_id:
+    if agent_id and (include_fields is None or include_fields & {"active_threads", "active_threads_total", "active_threads_hint"}):
         from .. import agents as agents_mod
         from .. import messages as messages_mod
         role = (agents_mod.lookup_agent(REPO_DIR, agent_id) or {}).get("role")
         resp.update(messages_mod.threads_digest(REPO_DIR, agent_id=agent_id, role=role, limit=3))
 
     return resp
+
+
+_ORIENT_FIELDS = ("current_branch", "ideas_active", "experiments_completed", "experiments_running", "experiments_failed", "tags_filter", "selection", "status", "recommendation", "next_step", "alternatives", "running_experiment_labels", "then", "failures", "suggested_ideas", "tag_health", "known_metric_keys", "metric_hint", "filter_hint", "active_threads", "active_threads_total", "active_threads_hint")
+
+
+@router.get("/orient/list")
+def list_orient_keys(prefix: str = ""):
+    """Discover orientation fields; metric names are at /experiments/list?prefix=metrics."""
+    return key_catalog([], known=_ORIENT_FIELDS, prefix=prefix,
+                       views={"summary": "recommendations, counters, three short suggestions", "full": "all"})
+
+
+@router.get("/orient")
+def orient(
+    request: Request,
+    tags: str | None = Query(default=None, description="Comma-separated tags"),
+    filter: str | None = Query(default=None, description=FILTER_QUERY_DOC),
+    where: str | None = Query(default=None, description=WHERE_QUERY_DOC),
+    fields: Annotated[str | None, Query(description=FIELDS_HELP)] = None,
+    view: Literal["full", "summary"] = "full",
+):
+    """Orientation and recommendations. /orient/list discovers fields; fields selects them."""
+    if fields is not None and fields.strip() == "list":
+        return list_orient_keys()
+    names = field_names(fields)
+    included = {name.split(".")[0] for name in names} if names is not None else None
+    if included is None and fields is None and view == "summary":
+        included = set(_ORIENT_FIELDS) - {"known_metric_keys", "tag_health"}
+    data = _orient_data(request, tags, filter, where, include_fields=included)
+    if names is not None:
+        data = select(data, fields, known=_ORIENT_FIELDS)
+    elif fields is None and view == "summary":
+        suggestions = data.get("suggested_ideas", [])
+        if suggestions:
+            data["suggested_count"] = len(suggestions)
+            data["suggested_ideas"] = [{**idea, "description": idea["description"][:200]} for idea in suggestions[:3]]
+        if "running_experiment_labels" in data:
+            data["running_experiment_labels"] = data["running_experiment_labels"][:10]
+        if "active_threads" in data:
+            data["active_threads"] = [{**thread, "summary": (thread.get("summary") or "")[:200]} for thread in data["active_threads"]]
+        data["_more"] = "GET /api/v1/orient?fields=all; GET /api/v1/experiments/list?prefix=metrics"
+    return conditional_json(request, data)
 
 
 @router.get("/graph")

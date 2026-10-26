@@ -1,7 +1,7 @@
 """Pydantic request schemas shared across route modules."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -281,6 +281,12 @@ class MessageRequest(BaseModel):
                     "'user:<name>' instead of the plain 'user' catch-all. Ignored "
                     "for agent callers — an agent can never post as a human.",
     )
+
+
+class MessageAckRequest(BaseModel):
+    ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=200, description="Positive message ids to acknowledge (max 200).")
+    delivered: bool = Field(default=False, description="Acknowledge delivery only when explicitly true; does not mark read.")
+    read: bool = Field(default=False, description="Mark read only when explicitly true; independent of delivery.")
 
 
 class MessageClaimRequest(BaseModel):

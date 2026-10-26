@@ -292,6 +292,8 @@ class SafeJSONResponse(HTMLResponse):
 
 
 app = FastAPI(title="The Lab", version="0.1.0", default_response_class=SafeJSONResponse)
+from .schema_cache import install_schema_cache
+install_schema_cache(app)
 
 
 # --- Middleware ---
@@ -528,55 +530,9 @@ async def track_api_stats(request, call_next):
             body_preview = _redact_secrets(raw.decode(errors="replace"))[:200]
         except Exception:
             pass
-    t0 = _time.perf_counter()
-    response = await call_next(request)
-    duration_ms = (_time.perf_counter() - t0) * 1000.0
-    path = request.url.path
-    # Classify source:
-    #   "dashboard" — explicit header from dashboard JS, or browser UA fallback
-    #   "mcp"       — MCP bridge (sets X-MCP-Proxy)
-    #   "agent"     — anything else hitting /api/v1/ (curl, python, httpx)
-    is_dashboard = request.headers.get("x-the-lab-source") == "dashboard"
-    if not is_dashboard:
-        ua = request.headers.get("user-agent", "")
-        is_dashboard = "Mozilla/" in ua
-    is_mcp = request.headers.get("x-mcp-proxy") == "true"
-    source = "dashboard" if is_dashboard else ("mcp" if is_mcp else "agent")
-
-    if (path.startswith("/api/v1/")
-            and not path.startswith("/api/v1/stats")
-            and not is_dashboard):
-        client = request.client.host if request.client else ""
-        api_stats.record(
-            request.method, path, client_ip=client,
-            query=str(request.url.query) if request.url.query else "",
-            body_preview=body_preview,
-            status_code=response.status_code,
-            mcp=is_mcp,
-        )
-
-    # Perf log: opt-in via THE_LAB_PERF_LOG. Unlike stats, we log dashboard
-    # calls too — that's the point. Skip the stats endpoint itself to avoid
-    # self-referential noise.
-    if perf_log.enabled() and not path.startswith("/api/v1/stats"):
-        resp_len_hdr = response.headers.get("content-length")
-        try:
-            resp_bytes = int(resp_len_hdr) if resp_len_hdr else 0
-        except ValueError:
-            resp_bytes = 0
-        perf_log.log_request(
-            method=request.method,
-            path=path,
-            normalized_path=_normalize_path(path),
-            status=response.status_code,
-            duration_ms=duration_ms,
-            source=source,
-            query=str(request.url.query) if request.url.query else "",
-            body_bytes=body_bytes,
-            response_bytes=resp_bytes,
-            client_ip=request.client.host if request.client else "",
-        )
-    return response
+    request.scope["lab_body_preview"] = body_preview
+    request.scope["lab_body_bytes"] = body_bytes
+    return await call_next(request)
 
 
 def build_notifications(request) -> list[dict]:
@@ -834,7 +790,6 @@ async def inject_notifications(request, call_next):
     if "application/json" not in content_type:
         _emit_call()
         return response
-    is_mcp_req = request.headers.get("x-mcp-proxy") == "true"
     # Never buffer a body we already know we won't touch. /files/ serves raw
     # repo files (a *.json there is data, e.g. a 95 MB chat_history.json the
     # output viewer loads) and anything with a declared length over the
@@ -849,17 +804,11 @@ async def inject_notifications(request, call_next):
     if path.startswith("/api/v1/files/") or (
             declared_len is not None and declared_len > _NOTIF_INJECT_MAX_BYTES):
         _emit_call(resp_bytes=declared_len)
-        if is_mcp_req and declared_len is not None and response.status_code < 400:
-            api_stats.record_response_size(request.method, path, declared_len)
         return response
     body_parts = []
     async for chunk in response.body_iterator:
         body_parts.append(chunk if isinstance(chunk, bytes) else chunk.encode())
     body = b"".join(body_parts)
-
-    def _track_size(final_body: bytes) -> None:
-        if is_mcp_req and response.status_code < 400:
-            api_stats.record_response_size(request.method, path, len(final_body))
 
     # Size guard: parsing + re-serializing a multi-MB body on the event loop
     # just to append _notifications is a bad trade. Oversized responses pass
@@ -869,14 +818,12 @@ async def inject_notifications(request, call_next):
     # Stats size table, which is exactly what that table is for.
     if len(body) > _NOTIF_INJECT_MAX_BYTES:
         _emit_call(resp_bytes=len(body))
-        _track_size(body)
         return Response(content=body, status_code=response.status_code,
                         headers=dict(response.headers), media_type=response.media_type)
     try:
         data = _json.loads(body)
     except (ValueError, TypeError):
         _emit_call(resp_bytes=len(body))
-        _track_size(body)
         return Response(content=body, status_code=response.status_code,
                         headers=dict(response.headers), media_type=response.media_type)
     _emit_call(
@@ -885,23 +832,19 @@ async def inject_notifications(request, call_next):
     )
     # Never consume shown-once events for a list body that cannot carry them.
     if not isinstance(data, dict):
-        _track_size(body)
         return Response(content=body, status_code=response.status_code,
                         headers=dict(response.headers), media_type=response.media_type)
     notifications = await asyncio.to_thread(build_notifications, request)
 
     if not notifications:
-        _track_size(body)
         return Response(content=body, status_code=response.status_code,
                         headers=dict(response.headers), media_type=response.media_type)
     data["_notifications"] = notifications
     try:
         new_body = _json.dumps(data, allow_nan=True).encode()
     except (ValueError, TypeError):
-        _track_size(body)
         return Response(content=body, status_code=response.status_code,
                         headers=dict(response.headers), media_type=response.media_type)
-    _track_size(new_body)
     headers = dict(response.headers)
     headers.pop("content-length", None)
     return Response(content=new_body, status_code=response.status_code,
@@ -970,13 +913,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# GZip goes outermost (added last) so it compresses the already-assembled
-# response after CORS and auth headers have been injected.
+# GZip compresses the assembled response after CORS and auth. Streaming
+# telemetry measures payload bytes inside it and transmitted bytes outside it.
 # compresslevel=4 instead of Starlette's default 9: level 9 costs ~6x the CPU
 # for ~7% smaller bodies, which dominates time-to-first-byte on multi-MB
 # payloads (a 95 MB chat_history.json for the output viewer took 8.6 s at
 # level 9 vs ~1 s uncompressed; /chart-data ~2x faster to compress).
+from .api_telemetry import ApiBodySizeMiddleware, ApiTelemetryMiddleware
+app.add_middleware(ApiBodySizeMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=4)
+app.add_middleware(ApiTelemetryMiddleware, stats=api_stats, perf=perf_log)
 
 
 # --- Lifecycle ---

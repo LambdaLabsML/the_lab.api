@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+import copy
 
 from . import jsonio
 from collections import defaultdict, deque
@@ -27,6 +28,7 @@ _LITERAL_SEGMENTS = frozenset({
     "rerun", "done", "slurm_done", "timeseries", "compare", "analyze",
     "read", "read_all", "batch", "rename", "new", "checkout", "conclude",
     "abandon", "adopt", "note", "notes", "suggest",
+    "clone", "reload", "claim", "delivered", "ack", "costs", "past", "list", "recover-budget-completion", "recover-context-budget-completion",
 })
 _SLUG_RE = re.compile(
     r"(/(agents|messages|experiments|ideas|tasks|runs|jobs))/([A-Za-z0-9][A-Za-z0-9_-]{1,40})(?=/|$)"
@@ -47,6 +49,7 @@ def normalize_path(path: str) -> str:
 
 
 MAX_HISTORY = 200  # recent calls to keep in memory
+_LATENCY_BOUNDS = (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30000, 120000, None)
 
 try:
     _FLUSH_INTERVAL_S = float(os.environ.get("THE_LAB_STATS_FLUSH_INTERVAL", "300") or 300)
@@ -79,6 +82,8 @@ class ApiStats:
         self._hourly: dict[str, dict[str, int]] = {}
         # Same idea for response sizes: bucket -> {key: [total_b, count, max_b]}.
         self._resp_hourly: dict[str, dict[str, list]] = {}
+        self._telemetry: dict[str, dict] = {}
+        self._telemetry_since: str | None = None
         self._last_flush = time.monotonic()
         self._dirty = False
         self._load()
@@ -100,6 +105,8 @@ class ApiStats:
                                 if isinstance(v, dict)}
                 self._resp_hourly = {k: dict(v) for k, v in data.get("resp_hourly", {}).items()
                                      if isinstance(v, dict)}
+                self._telemetry = data.get("telemetry", {})
+                self._telemetry_since = data.get("telemetry_since")
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -157,6 +164,8 @@ class ApiStats:
             data["resp_bytes_max"]   = dict(self._resp_bytes_max)
             data["hourly"] = {k: dict(v) for k, v in self._hourly.items()}
             data["resp_hourly"] = {k: dict(v) for k, v in self._resp_hourly.items()}
+            data["telemetry"] = copy.deepcopy(self._telemetry)
+            data["telemetry_since"] = self._telemetry_since
             self._dirty = False
         # Compact: indent forces the pure-Python encoder (~90 ms for the 8 MB
         # file vs ~35 ms), and this runs every flush interval.
@@ -164,20 +173,22 @@ class ApiStats:
 
     def record(self, method: str, path: str, client_ip: str = "",
                query: str = "", body_preview: str = "", status_code: int = 0,
-               mcp: bool = False):
+               mcp: bool = False, actual_path: str | None = None, source: str | None = None):
         """Record an API call and update n-gram pattern tracking."""
         key = f"{method} {normalize_path(path)}"
         import datetime as _dt
         entry = {
             "t": _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "method": method,
-            "path": path,
+            "path": actual_path or path,
             "query": query,
             "body": body_preview[:200] if body_preview else "",
             "status": status_code,
         }
         if mcp:
             entry["mcp"] = True
+        if source:
+            entry["source"] = source
         self._recent.append(entry)
         with self._lock:
             self._calls[key] += 1
@@ -196,7 +207,7 @@ class ApiStats:
             for n in range(2, min(len(items), MAX_NGRAM) + 1):
                 ngram = items[-n:]
                 # Skip if all calls are the same endpoint (polling noise)
-                if len(set(ngram)) == 1:
+                if len(set(ngram)) == 1 or source == "internal":
                     continue
                 pattern = " → ".join(ngram)
                 self._patterns[n][pattern] += 1
@@ -210,7 +221,70 @@ class ApiStats:
             threading.Thread(target=self._flush_quiet, daemon=True,
                              name="api-stats-flush").start()
 
-    def get_stats(self, pattern_length: int = 2, since_hours: float | None = None) -> dict:
+    def observe(self, method: str, path: str, *, source: str, status: int,
+                payload_bytes: int, wire_bytes: int, elapsed_ms: float, header_ms: float) -> None:
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        with self._lock:
+            if self._telemetry_since is None:
+                self._telemetry_since = now
+            bucket = self._telemetry.setdefault(now[:13], {})
+            key = f"{method} {path}\t{source}"
+            cell = bucket.setdefault(key, {"n": 0, "bytes": 0, "wire": 0, "ms": 0., "header_ms": 0., "max_ms": 0., "max_bytes": 0, "latency": [0] * len(_LATENCY_BOUNDS), "statuses": {}})
+            cell["n"] += 1; cell["bytes"] += payload_bytes; cell["wire"] += wire_bytes
+            cell["ms"] += elapsed_ms; cell["header_ms"] += header_ms
+            cell["max_ms"] = max(cell["max_ms"], elapsed_ms)
+            cell["max_bytes"] = max(cell["max_bytes"], payload_bytes)
+            index = next(i for i, bound in enumerate(_LATENCY_BOUNDS) if bound is None or elapsed_ms <= bound)
+            cell["latency"][index] += 1
+            statuses = cell["statuses"]; statuses[str(status)] = statuses.get(str(status), 0) + 1
+            self._prune_buckets(self._telemetry)
+            self._dirty = True
+        if time.monotonic() - self._last_flush > _FLUSH_INTERVAL_S:
+            self._last_flush = time.monotonic()
+            threading.Thread(target=self._flush_quiet, daemon=True, name="api-stats-flush").start()
+
+    def _traffic_stats(self, since_hours, source):
+        import datetime as dt
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=since_hours)).isoformat()[:13] if since_hours else ""
+        merged = {}
+        with self._lock:
+            since = self._telemetry_since
+            for hour, cells in self._telemetry.items():
+                if hour < cutoff:
+                    continue
+                for key, cell in cells.items():
+                    endpoint, kind = key.rsplit("\t", 1)
+                    if source and kind != source:
+                        continue
+                    out = merged.setdefault(key, {"endpoint": endpoint, "source": kind, "n": 0, "bytes": 0, "wire": 0, "ms": 0., "header_ms": 0., "max_ms": 0., "max_bytes": 0, "latency": [0] * len(_LATENCY_BOUNDS), "statuses": {}})
+                    for field in ("n", "bytes", "wire", "ms", "header_ms"):
+                        out[field] += cell[field]
+                    for field in ("max_ms", "max_bytes"):
+                        out[field] = max(out[field], cell[field])
+                    out["latency"] = [a + b for a, b in zip(out["latency"], cell["latency"])]
+                    for code, count in cell["statuses"].items():
+                        out["statuses"][code] = out["statuses"].get(code, 0) + count
+        sources, statuses, rows = defaultdict(int), defaultdict(int), []
+        for cell in merged.values():
+            n = cell["n"]; sources[cell["source"]] += n
+            def percentile(frac):
+                count = 0
+                for bound, size in zip(_LATENCY_BOUNDS, cell["latency"]):
+                    count += size
+                    if count >= n * frac:
+                        return bound
+            for code, count in cell["statuses"].items():
+                statuses[code] += count
+            rows.append({"endpoint": cell["endpoint"], "source": cell["source"], "calls": n,
+                "response_bytes": cell["bytes"], "wire_bytes": cell["wire"], "max_response_bytes": cell["max_bytes"],
+                "avg_ms": round(cell["ms"] / n, 2), "avg_header_ms": round(cell["header_ms"] / n, 2),
+                "max_ms": round(cell["max_ms"], 2), "p50_ms_upper": percentile(.5), "p95_ms_upper": percentile(.95), "statuses": cell["statuses"]})
+        return {"measured_since": since, "source_counts": dict(sources), "status_counts": dict(statuses),
+                "latency_note": "Percentiles are histogram upper bounds; null means above 120000ms. Durations include long-poll waiting.",
+                "endpoints": sorted(rows, key=lambda row: -row["response_bytes"])}
+
+    def get_stats(self, pattern_length: int = 2, since_hours: float | None = None, source: str | None = None) -> dict:
         """Return current stats for the API response.
 
         ``since_hours`` filters the per-endpoint call counts AND the response
@@ -249,13 +323,15 @@ class ApiStats:
         sorted_calls = sorted(calls.items(), key=lambda x: x[1], reverse=True)
         sorted_patterns = sorted(patterns.items(), key=lambda x: x[1], reverse=True)
         total = sum(calls.values())
-        mcp_calls = sum(1 for r in self._recent if r.get("mcp"))
+        traffic = self._traffic_stats(since_hours, source)
+        mcp_calls = traffic["source_counts"].get("mcp", 0)
 
         # Build response-size table — sort by total bytes descending.
-        # Only successful MCP responses are measured (see app.py::_track_size),
+        # This legacy table measures successful MCP responses only; the traffic
+        # section covers every source and status via api_telemetry.py.
         # so "calls" here is the *measured* count — otherwise avg x calls would
         # not reconcile with total. all_calls carries the full traffic count
-        # (MCP + curl + dashboard polling) for context.
+        # (MCP + other non-dashboard requests) for context.
         size_rows = []
         for key in rb_total:
             total_b = rb_total.get(key, 0)
@@ -277,7 +353,9 @@ class ApiStats:
             "pattern_length": n,
             "total_calls": total,
             "mcp_calls": mcp_calls,
-            "curl_calls": total - mcp_calls,
+            "curl_calls": traffic["source_counts"].get("agent", 0),
+            "source_counts_since": traffic["measured_since"],
+            "traffic": traffic,
             "period_hours": since_hours,
             # patterns are all-time aggregates (not bucketed); call counts and
             # response sizes honor since_hours via the hourly buckets.

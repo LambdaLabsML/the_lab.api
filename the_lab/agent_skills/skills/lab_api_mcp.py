@@ -15,6 +15,7 @@ agents to manually reconnect the MCP server.
 import base64 as _base64
 import hashlib as _hashlib
 import json
+import gzip
 import os
 import socket as _socket
 import ssl as _ssl
@@ -27,6 +28,7 @@ import urllib.parse
 # ── Configuration ─────────────────────────────────────────────────────────────
 
 API_BASE = os.environ.get("THE_LAB_API_URL", "http://localhost:8000/api/v1")
+_BRIDGE_CLIENT_ID = "mcp-" + os.urandom(8).hex()
 
 # Self-signed localhost https can't be verified. The agent launcher sets
 # THE_LAB_API_INSECURE=1 when it points us at such an endpoint; in that case we
@@ -92,10 +94,12 @@ INCLUDE = {
     ("get",  "/api/v1/filters/{ref}"):             "get_filter",
     # Notifications + inter-agent messaging
     ("get",  "/api/v1/notifications"):             "get_notifications",
+    ("post", "/api/v1/messages/ack"):              "acknowledge_messages",
     ("get",  "/api/v1/agents"):                    "list_agents",
     ("post", "/api/v1/messages"):                  "send_message",
     ("post", "/api/v1/messages/{msg_id}/claim"):   "claim_message",
     ("get",  "/api/v1/messages"):                  "list_messages",
+    ("get",  "/api/v1/messages/{msg_id}"):         "get_message",
     ("post", "/api/v1/messages/{msg_id}/read"):    "mark_message_read",
     ("post", "/api/v1/messages/read_all"):         "mark_all_messages_read",
     ("get",  "/api/v1/messages/search"):           "search_messages",
@@ -111,10 +115,38 @@ INCLUDE = {
 
 # ── OpenAPI parsing ───────────────────────────────────────────────────────────
 
+_COMPACT_DEFAULTS = {
+    "get_experiment": {"view": "summary"},
+    "get_progress": {"view": "summary"},
+    "orient": {"view": "summary"},
+    "get_idea": {"experiments": "none", "notes_limit": 1},
+    "list_messages": {"fields": "tldr", "limit": 10},
+    "search_messages": {"fields": "tldr", "limit": 10},
+    "get_thread": {"fields": "tldr", "limit": 10},
+    "send_message": {"view": "ack"},
+    "create_thread": {"view": "ack"},
+    "update_thread": {"view": "ack"},
+}
+_conditional_etags = {}
+_schema_cache = {}
+_api_instance = None
+
+
+def _observe_instance(headers):
+    global _api_instance
+    instance = (headers or {}).get("X-The-Lab-Instance")
+    if instance and instance != _api_instance:
+        _api_instance = instance
+        if getattr(globals().get("_state"), "tools", []):
+            _wake_refresh.set()
+
+
 def fetch_openapi_spec():
     """Fetch /openapi.json from the Lab API (with connection-error retries)."""
     url = f"{_api_root()}/openapi.json"
-    headers = {}
+    headers = {"Accept-Encoding": "gzip", "X-The-Lab-Source": "mcp-internal", "X-The-Lab-Client": _BRIDGE_CLIENT_ID}
+    if _schema_cache.get("url") == url and _schema_cache.get("etag"):
+        headers["If-None-Match"] = _schema_cache["etag"]
     _user = os.environ.get("THE_LAB_USER", "").strip()
     _pw   = os.environ.get("THE_LAB_PASSWORD", "").strip()
     if _user and _pw:
@@ -128,9 +160,20 @@ def fetch_openapi_spec():
     for attempt in range(_MAX_RETRIES):
         try:
             with urllib.request.urlopen(req, timeout=15, context=_SSL_CTX) as resp:
+                _observe_instance(resp.headers)
                 if attempt > 0:
                     _wake_refresh.set()  # recovered after a transient failure — recheck soon
-                return json.loads(resp.read())
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                spec = json.loads(raw)
+                _schema_cache.update(url=url, etag=resp.headers.get("ETag"), spec=spec)
+                return spec
+        except urllib.error.HTTPError as e:
+            _observe_instance(e.headers)
+            if e.code == 304 and _schema_cache.get("url") == url and "spec" in _schema_cache:
+                return _schema_cache["spec"]
+            raise
         except (urllib.error.URLError, ConnectionError, _socket.timeout, OSError) as e:
             last_err = e
             if attempt < _MAX_RETRIES - 1:
@@ -156,7 +199,7 @@ def probe_health():
     to fetch the spec. Only a connection-level failure counts as "down".
     """
     url = f"{_api_root()}/api/v1/health"
-    headers = {}
+    headers = {"X-The-Lab-Source": "mcp-internal", "X-The-Lab-Client": _BRIDGE_CLIENT_ID}
     _user = os.environ.get("THE_LAB_USER", "").strip()
     _pw   = os.environ.get("THE_LAB_PASSWORD", "").strip()
     if _user and _pw:
@@ -281,6 +324,9 @@ def build_tools(spec):
             if len(desc) > 300:
                 desc = desc[:297] + "..."
 
+            for key, value in _COMPACT_DEFAULTS.get(tool_name, {}).items():
+                if key in query_params and key in properties:
+                    properties[key]["default"] = value
             input_schema = {"type": "object", "properties": properties}
             if required:
                 input_schema["required"] = required
@@ -320,7 +366,7 @@ def build_tools(spec):
 # module-level `_state` name is a single atomic operation (no reader lock
 # needed; `_state_lock` only serializes the writers against each other).
 
-_REFRESH_INTERVAL_S = float(os.environ.get("LAB_MCP_REFRESH_S", "30") or 30)
+_REFRESH_INTERVAL_S = float(os.environ.get("LAB_MCP_REFRESH_S", "300") or 300)
 _SOURCE_PATH = os.path.abspath(__file__)
 
 _stdout_lock = threading.Lock()       # every stdout write (response or notification)
@@ -458,15 +504,16 @@ def _check_self_reload():
 
 
 def _check_tool_refresh():
-    if not probe_health():
-        return  # server down — stay quiet, retried on the next tick
     try:
         spec = fetch_openapi_spec()
     except Exception as e:
         print(f"[hot-reload] refresh fetch failed: {e}", file=sys.stderr)
         return
+    fingerprint = _hash_spec(spec)
+    if _state.spec_hash == fingerprint and _state.tools:
+        return
     new_tools, new_meta = build_tools(spec)
-    if _publish_tools(new_tools, new_meta, _hash_spec(spec)):
+    if _publish_tools(new_tools, new_meta, fingerprint):
         print(f"[hot-reload] tool set changed ({len(new_tools)} tools)", file=sys.stderr)
         _notify_tools_changed()
 
@@ -530,6 +577,8 @@ def proxy_call(tool_name, arguments, tool_meta):
     for p in meta["query_params"]:
         if p in arguments and arguments[p] is not None:
             query[p] = arguments[p]
+        elif p not in arguments and p in _COMPACT_DEFAULTS.get(tool_name, {}):
+            query[p] = _COMPACT_DEFAULTS[tool_name][p]
     if query:
         url += "?" + urllib.parse.urlencode(query)
 
@@ -559,7 +608,7 @@ def proxy_call(tool_name, arguments, tool_meta):
     # Include Basic Auth when THE_LAB_USER + THE_LAB_PASSWORD are set so
     # agents work transparently behind the auth gate.
     import base64 as _b64
-    headers = {"X-MCP-Proxy": "true"}
+    headers = {"X-MCP-Proxy": "true", "Accept-Encoding": "gzip", "X-The-Lab-Client": _BRIDGE_CLIENT_ID}
     agent_id = os.environ.get("THE_LAB_AGENT_ID")
     if agent_id:
         headers["X-Agent-Id"] = agent_id
@@ -571,6 +620,10 @@ def proxy_call(tool_name, arguments, tool_meta):
         ).decode()
     if body_data:
         headers["Content-Type"] = "application/json"
+    cache_key = (url, agent_id)
+    conditional = method == "GET" and tool_name in {"get_experiment", "get_progress", "orient"}
+    if conditional and cache_key in _conditional_etags:
+        headers["If-None-Match"] = _conditional_etags[cache_key]
     req = urllib.request.Request(url, data=body_data, headers=headers, method=method)
 
     # Feedback: "API restarts mid-session ... return empty replies (curl exit
@@ -583,11 +636,28 @@ def proxy_call(tool_name, arguments, tool_meta):
     for attempt in range(_MAX_RETRIES):
         try:
             with urllib.request.urlopen(req, timeout=300, context=_SSL_CTX) as resp:
+                _observe_instance(resp.headers)
                 if attempt > 0:
                     _wake_refresh.set()  # recovered after a transient failure — recheck soon
-                return resp.read().decode()
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                if conditional and resp.headers.get("ETag"):
+                    if len(_conditional_etags) >= 64:
+                        _conditional_etags.pop(next(iter(_conditional_etags)))
+                    _conditional_etags[cache_key] = resp.headers["ETag"]
+                return raw.decode()
         except urllib.error.HTTPError as e:
-            body = e.read().decode() if e.fp else ""
+            _observe_instance(e.headers)
+            if conditional and e.code == 304:
+                return json.dumps({"unchanged": True, "version": _conditional_etags.get(cache_key)})
+            raw = e.read() if e.fp else b""
+            try:
+                if raw and (e.headers or {}).get("Content-Encoding", "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                body = raw.decode("utf-8", errors="replace")
+            except (OSError, EOFError) as decode_error:
+                body = f"Could not decode compressed API error response: {decode_error}"
             return json.dumps({"error": e.code, "reason": e.reason, "detail": body})
         except (urllib.error.URLError, ConnectionError, _socket.timeout, OSError) as e:
             # Connection-level failure — server likely bouncing. Back off + retry.

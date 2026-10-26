@@ -27,7 +27,8 @@ from .. import agents as agents_mod
 from .. import messages as messages_mod
 from .. import message_claims
 from ..deps import REPO_DIR, store
-from ..schemas import DashboardConversationQuery, DashboardInboxQuery, MessageRequest, MessageClaimRequest, ThreadCreateRequest, ThreadMembersRequest, ThreadUpdateRequest
+from ..schemas import DashboardConversationQuery, DashboardInboxQuery, MessageRequest, MessageClaimRequest, MessageAckRequest, ThreadCreateRequest, ThreadMembersRequest, ThreadUpdateRequest
+from typing import Literal
 
 
 router = APIRouter()
@@ -70,7 +71,7 @@ def _as_user(request: Request, agent_id: str | None, as_user: str | None) -> str
 
 
 @router.post("/api/v1/messages", status_code=201)
-def send_message(req: MessageRequest, request: Request):
+def send_message(req: MessageRequest, request: Request, view: Literal["full", "ack"] = "full"):
     """Send a message to an agent, a role, all agents, a human, or a thread.
 
     The sender's ``X-Agent-Id`` (and role, looked up from the registry) is
@@ -185,7 +186,18 @@ def send_message(req: MessageRequest, request: Request):
         out["hints"] = hints
     if warnings:
         out["warnings"] = warnings
-    return out
+    return _message_ack(out) if view == "ack" else out
+
+
+def _message_ack(message: dict) -> dict:
+    return {**{key: message[key] for key in ("id", "to", "created_at", "recipients", "warnings", "hints") if key in message},
+            "thread_id": messages_mod.thread_key(message)}
+
+
+def _message_preview(message: dict) -> dict:
+    return {**messages_mod._compact_entry(message), "thread_id": messages_mod.thread_key(message),
+            **({"preview": message["snippet"]} if "snippet" in message else {}),
+            **{key: message[key] for key in ("in_reply_to", "references", "claim") if key in message}}
 
 
 def _resolve_thread_id_conflict(expected: int, given: int, *, what: str) -> int:
@@ -346,6 +358,8 @@ def list_messages(
     peek: bool = False,
     thread_id: int | None = None,
     undelivered: bool = False,
+    fields: Literal["full", "all", "tldr"] = "full",
+    after_id: int | None = Query(default=None, ge=0, description="Forward cursor: return oldest unseen messages first, and next_after_id. Unlike since, safe to advance after every page."),
     since: int | None = Query(
         default=None,
         description="Only messages with id > since. A cursor for a long-running "
@@ -365,6 +379,10 @@ def list_messages(
 
     Returns ``{messages, total, limit, offset}`` so callers can page through.
     """
+    if after_id is not None:
+        if since is not None:
+            raise HTTPException(400, "use either after_id or since")
+        since = after_id
     agent_id, role = _resolve_sender(request)
     if (for_me or unread) and not agent_id:
         raise HTTPException(
@@ -412,8 +430,14 @@ def list_messages(
         page = msgs[offset: offset + limit]
     elif _is_operator(request):
         # The dashboard/operator view legitimately shows the whole message log.
-        page, total = messages_mod.list_messages(REPO_DIR, limit=limit, offset=offset)
-        if since is not None:
+        if after_id is not None:
+            msgs, _ = messages_mod.list_messages(REPO_DIR, limit=None)
+            msgs = [message for message in msgs if message["id"] > after_id]
+            total = len(msgs)
+            page = msgs[offset:offset + limit]
+        else:
+            page, total = messages_mod.list_messages(REPO_DIR, limit=limit, offset=offset)
+        if since is not None and after_id is None:
             page = [m for m in page if m.get("id", 0) > since]
     else:
         raise HTTPException(
@@ -437,6 +461,9 @@ def list_messages(
         total = len(msgs)
         page = msgs[offset: offset + limit]
 
+    if after_id is not None:
+        page = sorted(msgs, key=lambda message: message["id"])[offset:offset + limit]
+
     # Listing an inbox is an automatic delivery acknowledgement, never a
     # read acknowledgement.  `peek` and the explicit CLI undelivered mode are
     # deliberately side-effect free so a client can render then POST /delivered.
@@ -451,7 +478,32 @@ def list_messages(
         if ids:
             messages_mod.mark_delivered_many(REPO_DIR, ids, agent_id)
 
-    return {"messages": _with_claims(page), "total": total, "limit": limit, "offset": offset}
+    shown = _with_claims(page)
+    if fields == "tldr":
+        shown = [_message_preview(message) for message in shown]
+    result = {"messages": shown, "total": total, "limit": limit, "offset": offset}
+    if after_id is not None:
+        result.update(next_after_id=page[-1]["id"] if page else after_id, has_more=offset + len(page) < total)
+    return result
+
+
+@router.post("/api/v1/messages/ack")
+def acknowledge_messages(req: MessageAckRequest, request: Request):
+    """Batch explicit delivery/read acknowledgements. Validate every id before writing."""
+    agent_id, role = _resolve_sender(request)
+    if not agent_id:
+        raise HTTPException(400, "X-Agent-Id required")
+    if not (req.delivered or req.read):
+        raise HTTPException(400, "set delivered and/or read explicitly")
+    requested = set(req.ids)
+    all_messages, _ = messages_mod.list_messages(REPO_DIR, limit=None)
+    selected = {message["id"]: message for message in all_messages if message["id"] in requested}
+    if len(selected) != len(requested):
+        raise HTTPException(404, "one or more messages not found")
+    for message in selected.values():
+        if not messages_mod.can_see(message, agent_id=agent_id, role=role) or (req.delivered and not messages_mod.is_for(message, agent_id=agent_id, role=role)):
+            raise HTTPException(403, "one or more messages are not accessible for this acknowledgement")
+    return messages_mod.acknowledge_many(REPO_DIR, requested, agent_id, delivered=req.delivered, read=req.read)
 
 
 def _caller(request: Request) -> tuple[str | None, str | None, bool]:
@@ -511,6 +563,7 @@ def search_messages(
     ref: str | None = Query(default=None, description="Reference handle, e.g. experiment:12.3, idea:42, resource:path"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    fields: Literal["full", "all", "tldr"] = "full",
 ):
     """Search the messages you can see, newest first, with a text snippet.
 
@@ -531,7 +584,7 @@ def search_messages(
         REPO_DIR, agent_id=agent_id, role=role, operator=operator, q=q,
         from_agent=from_agent, thread_id=thread_id, ref=ref, limit=limit, offset=offset,
     )
-    return {"results": results, "total": total, "limit": limit, "offset": offset}
+    return {"results": [_message_preview(message) for message in results] if fields == "tldr" else results, "total": total, "limit": limit, "offset": offset}
 
 
 def _with_claims(messages: list[dict]) -> list[dict]:
@@ -660,7 +713,7 @@ def _thread_errors(fn, *args, **kwargs):
 
 
 @router.post("/api/v1/threads", status_code=201)
-def create_thread(req: ThreadCreateRequest, request: Request):
+def create_thread(req: ThreadCreateRequest, request: Request, view: Literal["full", "ack"] = "full"):
     """Start a titled thread (a shared conversation) with an opening message.
 
     ``visibility=public`` (default) lets every agent find, read and join it;
@@ -701,7 +754,9 @@ def create_thread(req: ThreadCreateRequest, request: Request):
         out["warnings"] = [
             f"tldr exceeded {messages_mod.TLDR_MAX_LENGTH} characters; shortened to fit."
         ]
-    return out
+    return {"thread": {key: meta[key] for key in ("id", "title", "status") if key in meta}, "message": _message_ack(out["message"]), **{key: out[key] for key in ("warnings", "hints") if key in out}} if view == "ack" else out
+
+
 
 
 @router.post("/api/v1/dashboard/inbox")
@@ -819,6 +874,8 @@ def get_thread(
     preview. Reading acknowledges delivery of messages addressed to you
     unless ``peek=1``.
     """
+    if fields in ("all", "full"):
+        fields = None
     if fields is not None and fields != "tldr":
         raise HTTPException(400, "fields must be 'tldr' if given")
     agent_id, role, operator = _caller(request)
@@ -886,7 +943,7 @@ def add_thread_members(thread_id: int, req: ThreadMembersRequest, request: Reque
 
 
 @router.patch("/api/v1/threads/{thread_id}")
-def update_thread(thread_id: int, req: ThreadUpdateRequest, request: Request):
+def update_thread(thread_id: int, req: ThreadUpdateRequest, request: Request, view: Literal["full", "ack"] = "full"):
     """Edit a thread you belong to: title, rolling ``summary`` (keep it current
     so newcomers can catch up without reading everything), visibility, or
     ``status`` — closing posts the ``conclusion`` to the thread.
@@ -908,4 +965,4 @@ def update_thread(thread_id: int, req: ThreadUpdateRequest, request: Request):
         operator=operator, title=req.title, summary=req.summary,
         status=req.status, conclusion=req.conclusion, visibility=req.visibility,
     )
-    return meta
+    return {key: meta[key] for key in ("id", "title", "status", "updated_at") if key in meta} if view == "ack" else meta
