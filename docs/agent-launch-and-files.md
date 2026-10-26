@@ -1,4 +1,25 @@
-# Message spacing
+# Local agent launches and experiment files
+
+The no-argument server/agent commands now provide guided launch and resume
+menus. See [CLI launch settings](cli-launch.md) for saved defaults, resume by
+agent name, `--no-input`, and read-only `--dry-run` plans.
+
+`the-lab-agent` discovers the local server's scheme and port from its runtime
+metadata when `--url` / `--port` are omitted. Explicit flags retain precedence.
+
+An authenticated `the-lab` server saves its launch credentials to
+`.the_lab/env` using an atomic, owner-only (0600) write. Local agent launches
+read this file without executing shell code or expanding dotenv variables.
+Existing servers can use the project's `.env` until their next restart.
+Credentials are discovered only for the matching local host, scheme and port;
+explicit credential environment variables win. Starting without authentication
+removes the saved credentials. Credential files cannot be served by the file API.
+
+New agent IDs use `adjective_animal`, such as `calm_otter`. Existing IDs and
+resume sessions retain their names. Allocation checks collisions against the
+registry and never renames an existing agent.
+
+## Message spacing
 
 Message and thread-opening requests accept either the existing string `tldr`
 or an array of words:
@@ -36,7 +57,11 @@ Clients that cache MCP schemas and ignore `tools/list_changed` need to reconnect
 or relaunch to see the new types. Existing string calls remain valid. No
 heuristic rewrites of identifiers, code, URLs or historical messages are made.
 
-## Experiment files
+## Dashboard
+
+Replies has persistent **All / Unread** buttons. Unread filtering happens on
+the server before pagination and search results are returned, so older unread
+replies are not hidden behind pages of read replies.
 
 Each experiment's **Browse files** button opens its script folder in a lightbox.
 It starts with a file listing, supports subfolders and a selector, and previews
@@ -44,9 +69,3 @@ Markdown, text/JSON/logs, images, sandboxed HTML, PDFs and media. Text previews
 read at most 512 kB; Download retrieves the complete file. The file browser has
 a reloadable `/ideas/<id>/experiments/<label>/files` URL. It is read-only and
 rejects path traversal and symlinks outside the experiment's published files.
-
-## Replies
-
-Replies has persistent **All / Unread** buttons. Unread filtering happens on
-the server before pagination and search results are returned, so older unread
-replies are not hidden behind pages of read replies.

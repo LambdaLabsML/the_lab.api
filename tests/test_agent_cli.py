@@ -82,6 +82,12 @@ class AgentCliMcpTests(unittest.TestCase):
         )
         self.assertNotIn("-c", cmd)
 
+    def test_codex_respects_requested_approval_prompts(self):
+        cmd = _build_launch_command('codex','/usr/bin/codex','prompt.md',None,True)
+        self.assertNotIn('--yolo',cmd)
+        self.assertEqual(cmd[cmd.index('--ask-for-approval')+1],'on-request')
+        self.assertEqual(cmd[cmd.index('--sandbox')+1],'workspace-write')
+
 
 if __name__ == "__main__":
     unittest.main()

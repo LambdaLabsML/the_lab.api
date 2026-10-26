@@ -5,17 +5,18 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from contextvars import ContextVar
 
 from .sandbox import save_runtime_info
+from . import cli_output as ui
 
 # ---------------------------------------------------------------------------
 # Color helpers (ANSI, auto-disabled when stdout is not a TTY)
 # ---------------------------------------------------------------------------
 
 def _color(text: str, code: str) -> str:
-    if not sys.stdout.isatty():
-        return text
-    return f"\033[{code}m{text}\033[0m"
+    tone = {"32":"accent", "33":"warning", "34":"accent", "1":"bold", "2":"muted"}.get(code, "accent")
+    return ui.styled(text, tone)
 
 def _green(text: str) -> str: return _color(text, "32")
 def _yellow(text: str) -> str: return _color(text, "33")
@@ -26,17 +27,26 @@ def _dim(text: str) -> str: return _color(text, "2")
 # ---------------------------------------------------------------------------
 # Interactive helpers
 # ---------------------------------------------------------------------------
+_INIT_DEFAULTS = ContextVar("the_lab_init_defaults", default=False)
 
 def _ask_yn(question: str, default: bool = True) -> bool:
+    if _INIT_DEFAULTS.get():
+        return default
+    from . import cli_prompts
+    if not cli_prompts.interactive():
+        print("Setup needs input; use 'the-lab init --yes --no-input' for the standard setup.", file=sys.stderr)
+        raise SystemExit(2)
     suffix = "[Y/n]" if default else "[y/N]"
     try:
-        answer = input(f"{_blue('?')} {question} {_dim(suffix)} ").strip().lower()
+        while True:
+            answer = input(f"{_blue('?')} {question} {_dim(suffix)} ").strip().lower()
+            if not answer:
+                return default
+            if answer in {"y", "yes", "n", "no"}:
+                return answer in {"y", "yes"}
+            print("Please answer yes or no.", file=sys.stderr)
     except (EOFError, KeyboardInterrupt):
-        print()
-        return default
-    if not answer:
-        return default
-    return answer in ("y", "yes")
+        cli_prompts.cancel()
 
 
 def _ask_multiline(first_prompt: str, cont_prompt: str) -> str:
@@ -56,8 +66,8 @@ def _ask_multiline(first_prompt: str, cont_prompt: str) -> str:
             print()
             break
         except KeyboardInterrupt:
-            print()
-            return ""
+            from .cli_prompts import cancel
+            cancel()
         if not line.strip():
             # First blank line before any content = skip the question entirely.
             if not lines:
@@ -93,7 +103,7 @@ class _Spinner:
         import threading
         import time
 
-        if not sys.stdout.isatty():
+        if not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
             print(f"  {self.message}", flush=True)
             return self
 
@@ -180,11 +190,158 @@ def _ensure_dashboard() -> None:
 # init subcommand
 # ---------------------------------------------------------------------------
 
-def cmd_init(target: str | None = None):
+def _install_project_mcp(repo: Path):
+    # 5. MCP bridge ----------------------------------------------------------
+    _pkg_skills = Path(__file__).parent / "agent_skills"
+    mcp_script_src = _pkg_skills / "skills" / "lab_api_mcp.py"
+    mcp_json_src = _pkg_skills / "mcp.json"
+
+    if mcp_script_src.exists():
+        import json as _json
+        import shutil as _shutil
+
+        mcp_dst = repo / ".claude" / "skills" / "lab_api_mcp.py"
+        mcp_json_dst = repo / ".mcp.json"
+
+        # -- Bridge script (.claude/skills/lab_api_mcp.py) --
+        if mcp_dst.exists():
+            if _ask_yn("  .claude/skills/lab_api_mcp.py exists. Overwrite with latest?", default=False):
+                _shutil.copy2(mcp_script_src, mcp_dst)
+                print(f"  {_green(chr(10003))} Updated lab_api_mcp.py")
+            else:
+                print(f"  {_dim('-')} Kept existing lab_api_mcp.py")
+        elif _ask_yn("  Install MCP bridge? (lets agents use typed tool calls instead of curl)"):
+            mcp_dst.parent.mkdir(parents=True, exist_ok=True)
+            _shutil.copy2(mcp_script_src, mcp_dst)
+            print(f"  {_green(chr(10003))} Installed .claude/skills/lab_api_mcp.py")
+        else:
+            print(f"  {_dim('-')} Skipped MCP bridge")
+
+        # -- Claude settings (.claude/settings.json — permissions + MCP registration) --
+        settings_src = _pkg_skills / "settings.json"
+        settings_dst = repo / ".claude" / "settings.json"
+        if settings_src.exists():
+            if settings_dst.exists():
+                # Merge: add missing mcpServers and permissions
+                try:
+                    existing_settings = _json.loads(settings_dst.read_text())
+                except (ValueError, OSError):
+                    existing_settings = {}
+                new_settings = _json.loads(settings_src.read_text())
+                merged = False
+                # Merge mcpServers
+                for k, v in new_settings.get("mcpServers", {}).items():
+                    if k not in existing_settings.get("mcpServers", {}):
+                        existing_settings.setdefault("mcpServers", {})[k] = v
+                        merged = True
+                # Merge permissions.allow
+                existing_allow = set(existing_settings.get("permissions", {}).get("allow", []))
+                for perm in new_settings.get("permissions", {}).get("allow", []):
+                    if perm not in existing_allow:
+                        existing_settings.setdefault("permissions", {}).setdefault("allow", []).append(perm)
+                        merged = True
+                if merged:
+                    settings_dst.write_text(_json.dumps(existing_settings, indent=2) + "\n")
+                    print(f"  {_green(chr(10003))} Merged Lab permissions into .claude/settings.json")
+                else:
+                    print(f"  {_green(chr(10003))} .claude/settings.json already configured")
+            else:
+                settings_dst.parent.mkdir(parents=True, exist_ok=True)
+                _shutil.copy2(settings_src, settings_dst)
+                print(f"  {_green(chr(10003))} Created .claude/settings.json")
+
+        # -- MCP config (.mcp.json) --
+        if mcp_json_src.exists():
+            new_servers = _json.loads(mcp_json_src.read_text()).get("mcpServers", {})
+            if mcp_json_dst.exists():
+                try:
+                    existing_cfg = _json.loads(mcp_json_dst.read_text())
+                except (ValueError, OSError):
+                    existing_cfg = {}
+                existing_servers = existing_cfg.get("mcpServers", {})
+                # Check which of our servers are missing
+                missing = {k: v for k, v in new_servers.items() if k not in existing_servers}
+                if not missing:
+                    print(f"  {_green(chr(10003))} .mcp.json already has labapi server")
+                elif _ask_yn(f"  .mcp.json exists. Add {', '.join(missing.keys())} server(s) to it?"):
+                    existing_servers.update(missing)
+                    existing_cfg["mcpServers"] = existing_servers
+                    mcp_json_dst.write_text(_json.dumps(existing_cfg, indent=2) + "\n")
+                    print(f"  {_green(chr(10003))} Merged {', '.join(missing.keys())} into .mcp.json")
+                else:
+                    print(f"  {_dim('-')} Kept existing .mcp.json")
+            else:
+                _shutil.copy2(mcp_json_src, mcp_json_dst)
+                print(f"  {_green(chr(10003))} Created .mcp.json")
+    else:
+        print(f"  {_dim('-')} MCP bridge not found in package (agent_skills/ missing)")
+
+
+
+def _assist_project_prompt(repo: Path, prompt_path: Path):
+    from . import cli_prompts
+    providers = [name for name in ("claude", "codex") if shutil.which(name)]
+    if not providers:
+        print("  No supported agent CLI found; edit the project prompt directly.")
+        return
+    provider = cli_prompts.choose(
+        "Which agent should help with setup?",
+        [(name.title(), name) for name in providers] + [("Skip agent assistance", None)],
+        default=providers[0],
+    )
+    if provider is None:
+        return
+    print("Describe the research goal. Press Enter twice or Ctrl-D when finished.")
+    goal = _ask_multiline("  > ", "  | ")
+    if not goal:
+        return
+    prompt = ("Help set up a research project for The Lab. Read this repository and edit only "
+              f"{prompt_path} to describe this research goal: {goal}\n"
+              "Keep the Goal / Background / Setup structure. Be concrete and concise; "
+              "leave [TODO: ...] for unknowns. Do not run experiments or change other files.")
+    binary = shutil.which(provider)
+    command = ([binary, "--dangerously-skip-permissions", "--output-format", "stream-json",
+                "--verbose", "--include-partial-messages", "-p", prompt] if provider == "claude" else
+               [binary, "exec", "--json", "--color", "never",
+                "--dangerously-bypass-approvals-and-sandbox", "--cd", str(repo), prompt])
+    from .init_progress import run_agent
+    try:
+        code = run_agent(command, repo, f"{provider.title()} is preparing the project prompt")
+    except KeyboardInterrupt:
+        cli_prompts.cancel()
+    except OSError as error:
+        print(f"  Could not start {provider.title()}: {error}", file=sys.stderr)
+        return
+    print("  Project prompt prepared; review it before launching agents." if code == 0 else
+          f"  Agent exited with code {code}; review the output above and the project prompt.")
+
+
+def cmd_init(target: str | None = None, *, no_input=False, yes=False, advanced=False, assist=False):
+    """Set up a project without treating EOF or Ctrl-C as consent."""
+    from . import cli_prompts
+    if not cli_prompts.interactive(no_input) and not yes:
+        print("Setup needs a terminal. Use 'the-lab init --yes --no-input' to create the standard files without prompts.", file=sys.stderr)
+        raise SystemExit(2)
+    if assist and not cli_prompts.interactive(no_input):
+        print("--assist needs an interactive terminal.", file=sys.stderr)
+        raise SystemExit(2)
+    token = _INIT_DEFAULTS.set(yes)
+    try:
+        _init_project(target, advanced=advanced, assist=assist)
+        from .launch_config import initialized
+        return initialized(Path(target or "."))
+    finally:
+        _INIT_DEFAULTS.reset(token)
+
+
+def _init_project(target: str | None = None, *, advanced=False, assist=False):
     """Walk users through setting up a new project for The Lab."""
     repo = Path(target or ".").resolve()
+    repo.mkdir(parents=True, exist_ok=True)
 
-    print(f"\n{_bold('The Lab')} -- Project Setup\n")
+    ui.heading(f"Set up project · {repo.name}")
+    ui.detail("Project", str(repo))
+    print()
 
     # 1. Git check -----------------------------------------------------------
     if not (repo / ".git").exists():
@@ -273,90 +430,11 @@ def cmd_init(target: str | None = None):
     else:
         print(f"  {_dim('-')} Skipped pre-commit hook (.git/hooks/ not found)")
 
-    # 5. MCP bridge ----------------------------------------------------------
-    _pkg_skills = Path(__file__).parent / "agent_skills"
-    mcp_script_src = _pkg_skills / "skills" / "lab_api_mcp.py"
-    mcp_json_src = _pkg_skills / "mcp.json"
-
-    if mcp_script_src.exists():
-        import json as _json
-        import shutil as _shutil
-
-        mcp_dst = repo / ".claude" / "skills" / "lab_api_mcp.py"
-        mcp_json_dst = repo / ".mcp.json"
-
-        # -- Bridge script (.claude/skills/lab_api_mcp.py) --
-        if mcp_dst.exists():
-            if _ask_yn("  .claude/skills/lab_api_mcp.py exists. Overwrite with latest?", default=False):
-                _shutil.copy2(mcp_script_src, mcp_dst)
-                print(f"  {_green(chr(10003))} Updated lab_api_mcp.py")
-            else:
-                print(f"  {_dim('-')} Kept existing lab_api_mcp.py")
-        elif _ask_yn("  Install MCP bridge? (lets agents use typed tool calls instead of curl)"):
-            mcp_dst.parent.mkdir(parents=True, exist_ok=True)
-            _shutil.copy2(mcp_script_src, mcp_dst)
-            print(f"  {_green(chr(10003))} Installed .claude/skills/lab_api_mcp.py")
-        else:
-            print(f"  {_dim('-')} Skipped MCP bridge")
-
-        # -- Claude settings (.claude/settings.json — permissions + MCP registration) --
-        settings_src = _pkg_skills / "settings.json"
-        settings_dst = repo / ".claude" / "settings.json"
-        if settings_src.exists():
-            if settings_dst.exists():
-                # Merge: add missing mcpServers and permissions
-                try:
-                    existing_settings = _json.loads(settings_dst.read_text())
-                except (ValueError, OSError):
-                    existing_settings = {}
-                new_settings = _json.loads(settings_src.read_text())
-                merged = False
-                # Merge mcpServers
-                for k, v in new_settings.get("mcpServers", {}).items():
-                    if k not in existing_settings.get("mcpServers", {}):
-                        existing_settings.setdefault("mcpServers", {})[k] = v
-                        merged = True
-                # Merge permissions.allow
-                existing_allow = set(existing_settings.get("permissions", {}).get("allow", []))
-                for perm in new_settings.get("permissions", {}).get("allow", []):
-                    if perm not in existing_allow:
-                        existing_settings.setdefault("permissions", {}).setdefault("allow", []).append(perm)
-                        merged = True
-                if merged:
-                    settings_dst.write_text(_json.dumps(existing_settings, indent=2) + "\n")
-                    print(f"  {_green(chr(10003))} Merged Lab permissions into .claude/settings.json")
-                else:
-                    print(f"  {_green(chr(10003))} .claude/settings.json already configured")
-            else:
-                settings_dst.parent.mkdir(parents=True, exist_ok=True)
-                _shutil.copy2(settings_src, settings_dst)
-                print(f"  {_green(chr(10003))} Created .claude/settings.json")
-
-        # -- MCP config (.mcp.json) --
-        if mcp_json_src.exists():
-            new_servers = _json.loads(mcp_json_src.read_text()).get("mcpServers", {})
-            if mcp_json_dst.exists():
-                try:
-                    existing_cfg = _json.loads(mcp_json_dst.read_text())
-                except (ValueError, OSError):
-                    existing_cfg = {}
-                existing_servers = existing_cfg.get("mcpServers", {})
-                # Check which of our servers are missing
-                missing = {k: v for k, v in new_servers.items() if k not in existing_servers}
-                if not missing:
-                    print(f"  {_green(chr(10003))} .mcp.json already has labapi server")
-                elif _ask_yn(f"  .mcp.json exists. Add {', '.join(missing.keys())} server(s) to it?"):
-                    existing_servers.update(missing)
-                    existing_cfg["mcpServers"] = existing_servers
-                    mcp_json_dst.write_text(_json.dumps(existing_cfg, indent=2) + "\n")
-                    print(f"  {_green(chr(10003))} Merged {', '.join(missing.keys())} into .mcp.json")
-                else:
-                    print(f"  {_dim('-')} Kept existing .mcp.json")
-            else:
-                _shutil.copy2(mcp_json_src, mcp_json_dst)
-                print(f"  {_green(chr(10003))} Created .mcp.json")
+    # Project integration files are optional; launches use the packaged bridge.
+    if advanced:
+        _install_project_mcp(repo)
     else:
-        print(f"  {_dim('-')} MCP bridge not found in package (agent_skills/ missing)")
+        print(f"  {_green(chr(10003))} Agent MCP integration is configured automatically at launch")
 
     # 6. .gitignore ----------------------------------------------------------
     gitignore = repo / ".gitignore"
@@ -391,56 +469,25 @@ def cmd_init(target: str | None = None):
     # discover. Best-effort: setup must not fail because GitHub is unreachable.
     _ensure_dashboard()
 
-    # 8. Pre-fill PROMPT.md with Claude --------------------------------
-    # Pick the active prompt file: prefer .the_lab/PROMPT.md (canonical),
-    # fall back to legacy <repo>/PROMPT.md if the user declined migration.
-    active_prompt = canonical_prompt if canonical_prompt.exists() else legacy_prompt
-    import shutil as _shutil
-    claude_bin = _shutil.which("claude")
-    if claude_bin and active_prompt.exists():
-        print(f"\n  {_blue('?')} Describe your research goal so Claude can pre-fill PROMPT.md.")
-        print(f"    {_dim('Multi-line paste is fine. Press Enter twice (or Ctrl-D) when done.')}")
-        print(f"    {_dim('Leave blank to skip and edit the file yourself.')}")
-        user_goal = _ask_multiline(f"    {_dim('>')} ", f"    {_dim('|')} ")
-        if user_goal:
-            prefill_prompt = (
-                "You are helping set up a research project for The Lab, an experiment "
-                "management system. The user described their goal as:\n\n"
-                f"  \"{user_goal}\"\n\n"
-                "Analyze this repository — look at the README, code, scripts, data "
-                "directories, configs — and fill in PROMPT.md with a real "
-                "problem description based on what you find and the user's goal.\n\n"
-                "Keep the existing Goal / Background / Setup structure. Replace the "
-                "placeholder text with concrete details. Be specific and concise.\n\n"
-                "If you can't determine something, leave a [TODO: ...] marker.\n\n"
-                f"Edit the file: {active_prompt}"
-            )
-            print()
-            with _Spinner("Claude is analyzing the repo and writing PROMPT.md..."):
-                result = subprocess.run(
-                    [claude_bin, "--dangerously-skip-permissions", "-p", prefill_prompt],
-                    cwd=str(repo),
-                    capture_output=True,
-                    text=True,
-                )
-            if result.returncode == 0:
-                print(f"  {_green(chr(10003))} Claude pre-filled PROMPT.md — review and adjust as needed")
-            else:
-                print(f"  {_yellow('!')} Claude exited with code {result.returncode} — check PROMPT.md manually")
-                tail = (result.stderr or result.stdout or "").strip()
-                if tail:
-                    print(_dim("    " + tail[-500:].replace("\n", "\n    ")))
-        else:
-            print(f"  {_dim('-')} Skipped — edit PROMPT.md manually")
+    # Optional assistance is a deliberate choice and supports either provider.
+    from . import cli_prompts
+    if cli_prompts.interactive() and (assist or _ask_yn("  Have an agent help write the project prompt?", default=False)):
+        _assist_project_prompt(repo, canonical_prompt if canonical_prompt.exists() else legacy_prompt)
+
+    from .launch_config import save
+    defaults_path = save(repo, {})
+    print(f"  {_green(chr(10003))} Launch defaults: {defaults_path}")
 
     # 9. Next steps ----------------------------------------------------------
     print(f"\n{_bold('Next steps:')}\n")
-    print(f"  1. Review {_blue('PROMPT.md')}")
-    print(f"  2. Start the server:")
-    print(f"     {_dim('$')} {_green('the-lab .')}")
-    print(f"  3. Launch an agent:")
-    print(f"     {_dim('$')} {_green('the-lab-agent')}")
-    print(f"  4. Open the dashboard at {_blue('http://localhost:8000')}")
+    prompt_name = '.the_lab/PROMPT.md' if canonical_prompt.exists() else 'PROMPT.md'
+    ui.detail("Review", prompt_name)
+    ui.detail("Launcher", "the-lab")
+    ui.detail("Agent", "the-lab agent")
+    from .launch_config import api_base
+    from types import SimpleNamespace
+    dashboard_url = api_base(SimpleNamespace(), repo).removesuffix('/api/v1')
+    ui.detail("Dashboard", dashboard_url)
     print()
 
 
@@ -567,45 +614,43 @@ def _build_dashboard(dashboard_dir: Path) -> bool:
 
     node = _find_node()
     if not node:
-        print("\033[33m  Node.js >= 18 not found — skipping dashboard build\033[0m")
+        ui.notice("Node.js >= 18 not found; dashboard build skipped", tone="warning")
         return False
 
     vite_js = dashboard_dir / "node_modules" / "vite" / "bin" / "vite.js"
     if not vite_js.exists():
-        print("\033[33m  vite not in node_modules — skipping dashboard build\033[0m")
+        ui.notice("Vite not installed; dashboard build skipped", tone="warning")
         return False
 
-    print("\033[36m  building dashboard...\033[0m", end=" ", flush=True)
+    ui.notice("Building dashboard…")
     result = subprocess.run(
         [node, str(vite_js), "build"],
         cwd=str(dashboard_dir),
         capture_output=True, text=True, timeout=60,
     )
     if result.returncode == 0:
-        print("\033[32mdone\033[0m")
+        ui.notice("Dashboard built", tone="accent")
         return True
     else:
-        print(f"\033[31mfailed\033[0m\n{result.stderr[:500]}")
+        ui.notice(f"Dashboard build failed\n{result.stderr[:500]}", tone="error")
         return False
 
 
 def _start_vite(dashboard_dir: Path, api_port: int) -> subprocess.Popen | None:
     """Start the Vite dev server if node_modules exists."""
     if not (dashboard_dir / "node_modules").exists():
-        print(
-            f"\033[33m  dashboard/node_modules not found — run 'npm install' in {dashboard_dir}\033[0m"
-        )
+        ui.notice(f"Dashboard dependencies missing; run 'npm install' in {dashboard_dir}", tone="warning")
         print("  Falling back to API-only mode (no HMR)\n")
         return None
 
     vite_js = dashboard_dir / "node_modules" / "vite" / "bin" / "vite.js"
     if not vite_js.exists():
-        print("\033[33m  vite not found in node_modules — Vite HMR disabled\033[0m\n")
+        ui.notice("Vite not installed; dashboard hot reload disabled", tone="warning")
         return None
 
     node = _find_node()
     if not node:
-        print("\033[33m  Node.js >= 18 not found — Vite HMR disabled\033[0m")
+        ui.notice("Node.js >= 18 not found; dashboard hot reload disabled", tone="warning")
         print("  Install via nvm: nvm install 24\n")
         return None
 
@@ -717,11 +762,15 @@ def _client_api(args):
             base += "/api/v1"
         scheme = "https" if base.startswith("https://") else "http"
     else:
-        if getattr(args, "https", False) or insecure_env:
-            scheme = "https"
-        else:
-            scheme = _detect_api_scheme(Path.cwd())
-        base = f"{scheme}://localhost:{args.port}/api/v1"
+        from .launch_config import api_base, project_root
+        from types import SimpleNamespace
+        values = dict(vars(args))
+        if insecure_env and values.get("https") is None:
+            values["https"] = True
+        if values.get("https") is not None:
+            values['_launch_sources'] = {**values.get('_launch_sources', {}), 'https': 'flag'}
+        base = api_base(SimpleNamespace(**values), project_root(Path(args.repo) if getattr(args, 'repo', None) else Path.cwd()))
+        scheme = _uparse.urlparse(base).scheme
 
     host = _uparse.urlparse(base).hostname or "localhost"
     # THE_LAB_API_INSECURE is an agent-launcher convention for our local
@@ -873,7 +922,7 @@ def _api_get_json(url: str, headers: dict, ctx, timeout: float = 15):
         raise RuntimeError(f"{hint} (url={url}, content-type={ctype or '?'}, body[:160]={body!r})")
 
 
-def cmd_wait():
+def cmd_wait(argv=None):
     """the-lab wait <experiment_label> [--port N] [--timeout N] [--url URL]
 
     Long-poll until an experiment finishes, then print a compact JSON result
@@ -886,15 +935,15 @@ def cmd_wait():
     Claude Code is notified automatically when the command exits, then reads
     the printed JSON to get the final status and metrics.
     """
-    import argparse as _ap, json as _json, urllib.request as _urlreq, urllib.error as _urlerr
+    import json as _json, urllib.request as _urlreq, urllib.error as _urlerr
 
-    p = _ap.ArgumentParser(prog="the-lab wait")
+    p = ui.Parser(prog="the-lab wait", description="Wait for an experiment; print its result as JSON.",
+                  epilog="Exit codes: 0 completed · 1 failed/cancelled/error · 2 still running.")
     p.add_argument("label", help="Experiment label (e.g. '3.15') or ID")
-    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--repo", metavar="PATH", help="Project for local API discovery")
     p.add_argument("--timeout", type=float, default=3600, help="Max seconds to wait (default 3600)")
-    p.add_argument("--url", default=None, help="Override API base URL (e.g. http://host:9009/api/v1)")
-    p.add_argument("--https", action="store_true", help="Talk to the API over HTTPS (auto-detected when launched by the agent).")
-    args = p.parse_args(sys.argv[2:])
+    ui.connection_options(p)
+    args = p.parse_args(sys.argv[2:] if argv is None else argv)
 
     api_base, _ssl_ctx = _client_api(args)
 
@@ -1091,7 +1140,7 @@ def _ws_send_pong(sock, payload=b""):
     sock.sendall(frame)
 
 
-def cmd_messages():
+def cmd_messages(argv=None):
     """the-lab messages [--port N] [--timeout N] [--url URL] [--once] [--no-notifications]
 
     PERSISTENT BACKGROUND LISTENER. Connects to the server's agent-scoped
@@ -1141,7 +1190,7 @@ def cmd_messages():
     error), falls back to the legacy HTTP polling loop so it still works. Uses
     THE_LAB_AGENT_ID, THE_LAB_USER, THE_LAB_PASSWORD from the environment.
     """
-    import argparse as _ap, json as _json, time as _time
+    import json as _json, time as _time
     import urllib.parse as _uparse, base64 as _b64
     import socket as _socket_mod
     _socket_timeout = getattr(_socket_mod, "timeout", TimeoutError)
@@ -1155,14 +1204,14 @@ def cmd_messages():
     except (AttributeError, ValueError, OSError):
         pass
 
-    p = _ap.ArgumentParser(prog="the-lab messages")
-    p.add_argument("--port", type=int, default=8000)
+    p = ui.Parser(prog="the-lab messages", description="Watch messages and notifications; emit one JSON object per line.",
+                  epilog="Use --once for one batch, --peek to leave messages unread. Ctrl-C stops watching.")
+    p.add_argument("--repo", metavar="PATH", help="Project for local API discovery")
     p.add_argument("--timeout", type=float, default=300, help="Max seconds to stay connected (default 300)")
     p.add_argument("--poll", type=float, default=3, help="Polling interval for the HTTP fallback (default 3)")
-    p.add_argument("--url", default=None, help="Override API base URL")
     p.add_argument("--agent-id", default=None,
                    help="Identity to receive as (overrides THE_LAB_AGENT_ID and worktree marker).")
-    p.add_argument("--https", action="store_true", help="Talk to the API over HTTPS (auto-detected when launched by the agent).")
+    ui.connection_options(p)
     p.add_argument("--peek", action="store_true",
                    help="Show the messages but leave them unread (don't mark them read).")
     p.add_argument("--once", action="store_true",
@@ -1174,7 +1223,7 @@ def cmd_messages():
                         "Defaults to the last id remembered for this agent; pass 0 for a full scan.")
     p.add_argument("--jsonl", action="store_true",
                    help="No-op: output is already one JSON object per line, flushed immediately.")
-    args = p.parse_args(sys.argv[2:])
+    args = p.parse_args(sys.argv[2:] if argv is None else argv)
 
     api_base, _ssl_ctx = _client_api(args)
 
@@ -1643,7 +1692,7 @@ def cmd_fetch_dashboard(argv: list[str]) -> None:
     than requiring Node.js to fix that, pull the compiled bundle that CI
     attached to a release.
     """
-    parser = argparse.ArgumentParser(
+    parser = ui.Parser(
         prog="the-lab fetch-dashboard",
         description="Download the prebuilt dashboard from a GitHub release into "
                     "this installation (no Node.js required).",
@@ -1655,8 +1704,9 @@ def cmd_fetch_dashboard(argv: list[str]) -> None:
                         help="Release tag to fetch, e.g. v0.1.1, or 'main' for the "
                              "rolling build of the main branch (default: latest "
                              "tagged release, which excludes prereleases)")
-    parser.add_argument("--repo", default=_RELEASE_REPO,
-                        help=f"GitHub repo to fetch from (default: {_RELEASE_REPO})")
+    repo_option = parser.add_argument("--github-repo", "--repo", dest="repo", default=_RELEASE_REPO,
+                        help=f"GitHub source (default: {_RELEASE_REPO})")
+    repo_option.hidden_aliases = {"--repo"}
     args = parser.parse_args(argv)
 
     print(f"\n{_bold('The Lab')} -- fetch dashboard\n")
@@ -1683,17 +1733,16 @@ def cmd_fetch_dashboard(argv: list[str]) -> None:
     print(f"\n  {_dim('Restart the server to pick it up:')} {_green('the-lab .')}\n")
 
 
-def cmd_whoami():
+def cmd_whoami(argv=None):
     """Show the identity this CLI will attach to agent-scoped API calls."""
-    import argparse as _ap, base64 as _b64, json as _json
+    import base64 as _b64, json as _json
 
-    p = _ap.ArgumentParser(prog="the-lab whoami")
-    p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--url", default=None, help="Override API base URL")
-    p.add_argument("--https", action="store_true")
+    p = ui.Parser(prog="the-lab whoami", description="Inspect your API identity; print JSON (also works offline).")
+    p.add_argument("--repo", metavar="PATH", help="Project for local API discovery")
+    ui.connection_options(p)
     p.add_argument("--agent-id", default=None,
                    help="Identity to inspect (overrides environment and worktree marker).")
-    args = p.parse_args(sys.argv[2:])
+    args = p.parse_args(sys.argv[2:] if argv is None else argv)
     endpoint, ctx = _client_api(args)
     agent_id, source, marker = _effective_agent_id(args.agent_id)
     headers: dict[str, str] = {}
@@ -1725,101 +1774,156 @@ def cmd_whoami():
     }))
 
 
-def main():
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "help":
+        argv = argv[1:] + ["--help"]
+    from . import cli_prompts
+    from . import launch_config
     # Handle subcommands before argparse (server mode)
-    if len(sys.argv) >= 2 and sys.argv[1] == "fetch-dashboard":
-        cmd_fetch_dashboard(sys.argv[2:])
+    if argv and argv[0] in {"agent", "agents"}:
+        from .agent_cli import main as agent_main
+        agent_main((["list"] if argv[0] == "agents" else []) + argv[1:], prog="the-lab agent")
+        return
+    if argv and argv[0] in {"config", "settings"}:
+        from .launch_ui import config_command
+        try:
+            config_command(argv[1:], launch_config.project_root(Path.cwd()))
+        except launch_config.LaunchConfigError as error:
+            print(f"Invalid launch settings: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        return
+    if argv and argv[0] == "fetch-dashboard":
+        cmd_fetch_dashboard(argv[1:])
+        return
+    if argv and argv[0] == "init":
+        init_parser = ui.Parser(prog="the-lab init", usage="%(prog)s [OPTIONS] [PATH]", description="Set up a Lab project; preserve existing prompts.")
+        init_parser.add_argument("repo", nargs="?", metavar="PATH", help="Project directory (default: current directory)")
+        init_parser.add_argument("--repo", dest="repo_option", metavar="PATH", help="Project directory (same as positional PATH)")
+        init_parser.add_argument("--yes", action="store_true", help="Create standard files using recommended defaults")
+        init_parser.add_argument("--no-input", action="store_true", help="Never prompt; requires --yes")
+        init_parser.add_argument("--advanced", action="store_true", help="Also configure project-local MCP integration files")
+        init_parser.add_argument("--assist", action="store_true", help="Ask an installed agent to help write the project prompt")
+        setup = init_parser.parse_args(argv[1:])
+        cmd_init(ui.resolve_repo(init_parser, setup.repo, setup.repo_option), no_input=setup.no_input, yes=setup.yes, advanced=setup.advanced, assist=setup.assist)
         return
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "init":
-        target = sys.argv[2] if len(sys.argv) >= 3 else None
-        cmd_init(target)
+    if argv and argv[0] == "wait":
+        cmd_wait(argv[1:])
         return
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "wait":
-        cmd_wait()
+    if argv and argv[0] == "messages":
+        cmd_messages(argv[1:])
         return
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "messages":
-        cmd_messages()
+    if argv and argv[0] == "whoami":
+        cmd_whoami(argv[1:])
         return
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "whoami":
-        cmd_whoami()
-        return
+    direct_serve = bool(argv and argv[0] == "serve")
+    if direct_serve:
+        argv = argv[1:]
 
-    parser = argparse.ArgumentParser(description="The Lab — Experiment Management API")
+    commands = ("The Lab · experiments, agents and conversations\n\n"
+        "Project:\n  init              Set up a project\n  config            View or edit launch defaults\n\n"
+        "Run:\n  serve             Start the server\n  agent             Launch or resume an agent\n  agent list        Browse agent sessions\n  agent roles       List project prompt roles\n\n"
+        "Follow:\n  messages          Watch messages and notifications (JSONL)\n  wait LABEL        Wait for an experiment (JSON)\n  whoami            Inspect API identity (JSON)\n\n"
+        "Maintain:\n  fetch-dashboard   Install the dashboard from a release")
+    parser = ui.Parser(prog="the-lab serve" if direct_serve else "the-lab",
+        usage="%(prog)s [OPTIONS] [PATH]" if direct_serve else "%(prog)s [COMMAND] [OPTIONS]",
+        description="Start the Lab server using flags and saved defaults." if direct_serve else commands,
+        epilog=("Examples:\n  the-lab serve --port 9009 --https\n  the-lab serve --repo /path/to/project\n  the-lab serve --dry-run" if direct_serve else
+            "No command opens the project launcher.\nUse 'the-lab COMMAND --help' for options.\n\nExamples:\n  the-lab init\n  the-lab agent new --provider codex\n  the-lab agent resume calm_owl\n\nExisting 'the-lab PATH --port …' syntax still works; see 'the-lab serve --help'."))
+    server = parser.add_argument_group("Server")
+    def server_help(text):
+        return text if direct_serve else argparse.SUPPRESS
     parser.add_argument(
         "repo",
         nargs="?",
-        default=".",
-        help="Path to the git repository to manage experiments in (default: current directory)",
+        default=None,
+        metavar="PATH", help="Project directory (default: current directory)" if direct_serve else argparse.SUPPRESS,
     )
+    parser.add_argument("--repo", dest="repo_option", metavar="PATH", help="Lab project (default: current directory)")
     # Loopback by default: this server runs agent-submitted shell scripts, moves
     # git branches and (with a Slurm resource) SSHes to a cluster. Binding it to
     # every interface out of the box meant an unauthenticated box on a shared or
     # cloud-reachable network exposed all of that. Widening is now explicit.
-    parser.add_argument("--host", default="127.0.0.1",
-                        help="Host to bind to (default: 127.0.0.1). Binding a "
-                             "non-loopback address requires auth (THE_LAB_USER + "
-                             "THE_LAB_PASSWORD) or --insecure-public.")
-    parser.add_argument("--insecure-public", action="store_true",
-                        help="Allow binding a non-loopback address with no "
-                             "authentication configured. Every route becomes "
-                             "world-writable — only for a trusted private network.")
-    parser.add_argument("--port", type=int, default=8000, help="Port to bind to (default: 8000)")
-    parser.add_argument("--dev", action="store_true", help="Development mode: auto-reload on code changes, hold requests during restart")
-    parser.add_argument("--demo", action="store_true",
-                        help="Read-only demo mode: block all mutations, don't start the "
-                             "scheduler or reconcile experiments, and never write to "
-                             ".the_lab/ — safe for showing a lab DB to an audience.")
-    parser.add_argument("--https", action="store_true", help="Enable HTTPS with a self-signed certificate")
-    parser.add_argument(
+    server.add_argument("--host", metavar="HOST", help=server_help("Listen address (default: 127.0.0.1); public binds require auth"))
+    server.add_argument("--insecure-public", action="store_true", help=server_help("Allow a public bind without authentication (trusted networks only)"))
+    server.add_argument("--no-auth", action="store_true", help=server_help("Disable auth instead of restoring saved credentials"))
+    server.add_argument("--port", type=ui.port_number, metavar="PORT", help=server_help("Listen port (saved setting or 8000)"))
+    server.add_argument("--dev", action=argparse.BooleanOptionalAction, default=None, help=server_help("Reload backend and dashboard on changes"))
+    server.add_argument("--demo", action="store_true", help=server_help("Read-only demo; no scheduler or Lab data writes"))
+    server.add_argument("--https", action=argparse.BooleanOptionalAction, default=None, help=server_help("Enable HTTPS with a self-signed certificate"))
+    server.add_argument(
         "--serve-git",
-        action="store_true",
-        help="Expose this repository for authenticated, read-only clone/fetch "
-             "at /git/repository.git (requires THE_LAB_USER and THE_LAB_PASSWORD).",
+        action=argparse.BooleanOptionalAction, default=None,
+        help=server_help("Enable authenticated, read-only git clone/fetch"),
     )
-    parser.add_argument(
+    server.add_argument(
         "--http-redirect-port",
         type=int,
         default=None,
         metavar="PORT",
-        help="With --https, also listen on this plain-HTTP port and 308-redirect "
-             "to the HTTPS port (default: <port>+1; set 0 to disable).",
+        help=server_help("HTTP → HTTPS redirect port (default: port+1; 0 disables)"),
     )
-    parser.add_argument(
+    server.add_argument(
         "--perf",
         nargs="?",
         const="",
         default=None,
         metavar="PATH",
-        help="Log every API call's duration+source to a CSV "
-             "(default: <repo>/.the_lab/api_perf.csv)",
+        help=server_help("Record API timings as CSV (default: .the_lab/api_perf.csv)"),
     )
-    args = parser.parse_args()
+    ui.interaction_options(parser, dry_run="Print resolved settings as JSON; do not start the server")
+    parser.add_argument("--verbose", action="store_true", help="Show server connection details and HTTP access logs")
+    args = parser.parse_args(argv)
+    args.repo = ui.resolve_repo(parser, args.repo, args.repo_option)
+    if args.interactive and args.no_input:
+        parser.error("--interactive and --no-input cannot be combined")
 
-    repo_path = Path(args.repo).resolve()
+    repo_path = launch_config.project_root(Path(args.repo) if args.repo else Path.cwd())
+    from dotenv import load_dotenv
+    load_dotenv(repo_path / ".env")
+    load_dotenv(Path(__file__).parent.parent / ".env")
+    try:
+        launch_config.apply(args, "server", repo_path)
+        if args.dry_run:
+            import json
+            print(json.dumps({"repo":str(repo_path), "host":args.host, "port":args.port,
+                "https":args.https, "serve_git":args.serve_git, "dev":args.dev,
+                "initialized":launch_config.initialized(repo_path), "sources":args._launch_sources}, indent=2))
+            return
+        if cli_prompts.interactive(args.no_input) and ((not argv and not direct_serve) or args.interactive):
+            from .launch_ui import server_start
+            if not server_start(args, repo_path):
+                return
+        elif not argv and not direct_serve:
+            parser.error("The no-argument launcher needs a terminal. Use 'the-lab serve --no-input' with saved settings to start from a script.")
+    except launch_config.LaunchConfigError as error:
+        parser.error(str(error))
     if not (repo_path / ".git").exists():
         print(f"Error: {repo_path} is not a git repository", file=sys.stderr)
         sys.exit(1)
 
-    from dotenv import load_dotenv
-    load_dotenv(repo_path / ".env")
-    load_dotenv(Path(__file__).parent.parent / ".env")
-
     os.environ["THE_LAB_REPO"] = str(repo_path)
+    if args.no_auth:
+        os.environ.pop("THE_LAB_USER", None)
+        os.environ.pop("THE_LAB_PASSWORD", None)
+    else:
+        from .local_credentials import load_local_credentials
+        local_api = f"{'https' if args.https else 'http'}://localhost:{args.port}/api/v1"
+        load_local_credentials(repo_path, local_api, explicit_url=True)
     if args.demo:
         os.environ["THE_LAB_DEMO"] = "1"
-        print("[demo] read-only mode: mutations blocked, scheduler off, no disk writes", file=sys.stderr)
 
     if args.perf is not None:
         perf_path = Path(args.perf).resolve() if args.perf else (repo_path / ".the_lab" / "api_perf.csv")
         perf_path.parent.mkdir(parents=True, exist_ok=True)
         os.environ["THE_LAB_PERF_LOG"] = str(perf_path)
-        print(f"[perf] logging every API call to {perf_path}", file=sys.stderr)
 
     ssl_kwargs = {}
+    redirect_url = None
     if args.https:
         cert_file, key_file = _ensure_self_signed_cert(repo_path)
         ssl_kwargs = {"ssl_certfile": cert_file, "ssl_keyfile": key_file}
@@ -1828,32 +1932,14 @@ def main():
         redirect_port = args.http_redirect_port if args.http_redirect_port is not None else args.port + 1
         if redirect_port and redirect_port != args.port:
             if _start_http_redirect(args.host, redirect_port, args.port):
-                print(
-                    f"[https] HTTP→HTTPS redirect: http://{args.host}:{redirect_port} "
-                    f"→ https://…:{args.port}",
-                    file=sys.stderr,
-                )
+                redirect_url = f"http://{args.host}:{redirect_port}"
     else:
         scheme = "http"
-
-    if not args.demo:  # demo never writes into the inspected repo
-        save_runtime_info(
-            repo_path,
-            {
-                "api_scheme": scheme,
-                "api_host": args.host,
-                "api_port": args.port,
-            },
-        )
 
     # Announce auth status so operators know whether the UI is open.
     _auth_user = os.environ.get("THE_LAB_USER", "").strip()
     _auth_pass = os.environ.get("THE_LAB_PASSWORD", "").strip()
     _auth_on = bool(_auth_user and _auth_pass)
-    if _auth_on:
-        print(f"[auth] HTTP Basic Auth enabled (user: {_auth_user})", file=sys.stderr)
-    else:
-        print("[auth] No authentication — set THE_LAB_USER + THE_LAB_PASSWORD to enable", file=sys.stderr)
 
     if args.serve_git and not _auth_on:
         print(
@@ -1864,11 +1950,6 @@ def main():
         sys.exit(2)
     if args.serve_git:
         os.environ["THE_LAB_SERVE_GIT"] = "1"
-        print(
-            f"[git] authenticated read-only clone/fetch enabled at "
-            f"{scheme}://{args.host}:{args.port}/git/repository.git",
-            file=sys.stderr,
-        )
 
     # Fail closed: never expose an unauthenticated server beyond loopback unless
     # the operator says so in as many words. Refusing to start is deliberately
@@ -1888,8 +1969,36 @@ def main():
         )
         sys.exit(2)
     if not _is_loopback_host(args.host) and not _auth_on:
-        print(f"[auth] WARNING: {args.host} is exposed with NO authentication "
-              f"(--insecure-public)", file=sys.stderr)
+        ui.notice(f"{args.host} is exposed without authentication (--insecure-public)", tone="warning")
+
+    if not args.demo:  # demo never writes into the inspected repo
+        from .local_credentials import save_local_credentials
+        save_local_credentials(repo_path, scheme=scheme, port=args.port)
+        save_runtime_info(
+            repo_path,
+            {
+                "api_scheme": scheme,
+                "api_host": args.host,
+                "api_port": args.port,
+            },
+        )
+
+    display_host = 'localhost' if args.host in {'0.0.0.0', '::', '127.0.0.1'} else args.host
+    if ':' in display_host:
+        display_host = f'[{display_host}]'
+    dashboard_url = f"{scheme}://{display_host}:{args.port}"
+    rows = [("Dashboard", dashboard_url), ("Project", str(repo_path)),
+            ("Mode", 'read-only demo' if args.demo else 'development' if args.dev else 'normal'),
+            ("Auth", f'enabled · {_auth_user}' if _auth_on else 'off')]
+    if redirect_url:
+        rows.append(("Redirect", f"{redirect_url} → HTTPS"))
+    if args.serve_git:
+        rows.append(("Git", f"{dashboard_url}/git/repository.git"))
+    if args.perf is not None:
+        rows.append(("API timings", str(perf_path)))
+    if args.verbose:
+        rows.append(("Listen", f"{args.host}:{args.port}"))
+    ui.summary(f"Starting server · {repo_path.name}", rows)
 
     # Auto-build dashboard if sources changed
     dashboard_dir = _find_dashboard_dir()
@@ -1922,7 +2031,8 @@ def main():
                 proxy.asgi_app(),
                 host=args.host,
                 port=args.port,
-                log_level="warning",
+                log_level="info" if args.verbose else "warning",
+                access_log=args.verbose, use_colors=ui.color_enabled(sys.stderr),
                 **ssl_kwargs,
             )
             server = uvicorn.Server(config)
@@ -1936,7 +2046,9 @@ def main():
                 vite_proc.wait(timeout=5)
     else:
         import uvicorn
-        uvicorn.run("the_lab.app:app", host=args.host, port=args.port, **ssl_kwargs)
+        uvicorn.run("the_lab.app:app", host=args.host, port=args.port,
+                    log_level="info" if args.verbose else "warning",
+                    access_log=args.verbose, use_colors=ui.color_enabled(sys.stderr), **ssl_kwargs)
 
 
 if __name__ == "__main__":

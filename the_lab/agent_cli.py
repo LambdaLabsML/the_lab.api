@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .sandbox import build_sandbox_command, load_sandbox_config, sandbox_capabilities
+from . import cli_output as ui
 
 # PROMPT_api.md ships with the_lab package
 _PROMPT_API = Path(__file__).parent / "PROMPT_api.md"
@@ -37,21 +38,9 @@ def _resolve_api(args, repo_root: "Path | None"):
     import ssl as _ssl
     import urllib.parse as _uparse
 
-    url = getattr(args, "url", None)
-    if url:
-        base = url.rstrip("/")
-        scheme = "https" if base.startswith("https://") else "http"
-    else:
-        scheme = "http"
-        if getattr(args, "https", False):
-            scheme = "https"
-        elif repo_root is not None:
-            try:
-                from .sandbox import load_runtime_info
-                scheme = load_runtime_info(repo_root).get("api_scheme", "http")
-            except Exception:
-                scheme = "http"
-        base = f"{scheme}://localhost:{args.port}/api/v1"
+    from .launch_config import api_base
+    base = api_base(args, repo_root)
+    scheme = _uparse.urlparse(base).scheme
 
     host = _uparse.urlparse(base).hostname or "localhost"
     insecure = scheme == "https" and host in ("localhost", "127.0.0.1", "0.0.0.0")
@@ -138,7 +127,10 @@ def _build_launch_command(
         cmd.extend(_codex_mcp_config_overrides(mcp_config))
     if resume_session_id:
         cmd.append("resume")
-    cmd.append("--yolo")
+    if no_skip_permissions:
+        cmd.extend(["--ask-for-approval", "on-request", "--sandbox", "workspace-write"])
+    else:
+        cmd.append("--yolo")
     if model:
         cmd.extend(["--model", model])
     if resume_cwd:
@@ -234,7 +226,8 @@ def _codex_mcp_config_overrides(mcp_config: str) -> list[str]:
 # inside the session instead of decoded from the directory name.
 # Reuse the CLI's TTY-aware colour helpers rather than duplicating them
 # (cli.py has no server deps and does not import this module).
-from .cli import _bold, _dim
+def _bold(text): return ui.styled(text, "bold")
+def _dim(text): return ui.styled(text, "muted")
 
 _SESSION_ROOT = Path.home() / ".claude" / "projects"
 
@@ -571,59 +564,47 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
-def cmd_list_sessions(argv: list[str]) -> None:
+def cmd_list_sessions(argv: list[str], *, prog="the-lab-agent list") -> None:
     """List recent Claude Code and Codex sessions that can be resumed."""
     import json as _json
 
-    parser = argparse.ArgumentParser(
-        prog="the-lab-agent list",
+    parser = ui.Parser(
+        prog=prog,
         description="List recently used lab agents and their resumable sessions.",
     )
     parser.add_argument("--all", action="store_true",
                         help="Include sessions outside lab agent worktrees, and empty ones")
-    parser.add_argument("--limit", type=int, default=20, help="Max rows (default 20)")
-    parser.add_argument("--provider", choices=("all", "claude", "codex"), default="all",
+    parser.add_argument("--limit", type=ui.positive_int, default=20, help="Max rows (default 20)")
+    parser.add_argument("--provider", "--agent", choices=("all", "claude", "codex"), default="all",
                         help="Only show one agent CLI (default: all)")
     parser.add_argument("--json", action="store_true", dest="as_json",
                         help="Emit raw JSON instead of a table")
     parser.add_argument("--all-labs", action="store_true",
                         help="Include sessions of other labs (default inside a lab: only this one; "
                              "a session resumes only from its own lab)")
+    parser.add_argument("--repo", type=Path, metavar="PATH", help="Lab project (default: current project)")
+    parser.add_argument("--verbose", action="store_true", help="Show full session IDs, paths and resume commands")
     args = parser.parse_args(argv)
-    here = _lab_root(_find_repo_root(Path.cwd()))
+    from .launch_config import project_root
+    here = project_root(args.repo) if args.repo else _lab_root(_find_repo_root(Path.cwd()))
     if here is not None and not (here / ".the_lab").is_dir():
         here = None  # not inside a lab: nothing to scope to
 
     codex_root = _codex_session_root()
-    if not _SESSION_ROOT.exists() and not codex_root.exists():
-        print("No Claude Code or Codex session directories found.", file=sys.stderr)
-        sys.exit(1)
-
-    rows = []
-    if args.provider in ("all", "claude") and _SESSION_ROOT.exists():
-        rows.extend(_read_session(p) for p in _SESSION_ROOT.glob("*/*.jsonl"))
-    if args.provider in ("all", "codex") and codex_root.exists():
-        rows.extend(_read_codex_listing_session(p) for p in codex_root.glob("**/*.jsonl"))
-    if not args.all:
-        # Default view is what --resume is actually for: lab agent sessions that
-        # got far enough to have content.
-        rows = [
-            r for r in rows
-            if r["agent_id"]
-            and not r.get("is_subagent", False)
-            and (r["provider"] == "codex" or r["turns"] or r["output_tokens"])
-        ]
-    for r in rows:
-        lab = _lab_of_cwd(r.get("cwd"))
-        r["lab"] = str(lab) if lab else None
-    if here and not args.all_labs:
-        rows = [r for r in rows if not r["lab"] or Path(r["lab"]).resolve() == here.resolve()]
-    rows.sort(key=lambda r: r["modified"], reverse=True)
+    rows = _session_rows(repo=here, provider=args.provider, include_all=args.all, all_labs=args.all_labs)
     shown, total = rows[: args.limit], len(rows)
     for row in shown:
         row["resume_command"] = _resume_command(row)
 
     if args.as_json:
+        # Preserve the existing complete usage fields for machine consumers.
+        # The interactive picker/list never needs to scan an entire transcript.
+        for row in shown:
+            if row["provider"] == "claude":
+                usage = _read_session(Path(row["path"]))
+                for key in ("turns", "input_tokens", "output_tokens", "resumes"):
+                    row[key] = usage[key]
+                row["usage_scope"] = "complete transcript"
         print(_json.dumps({"sessions": shown, "total": total,
                            "session_roots": {
                                "claude": str(_SESSION_ROOT),
@@ -636,121 +617,141 @@ def cmd_list_sessions(argv: list[str]) -> None:
         print("  (use --all to include non-agent and empty sessions)")
         return
 
-    print(f"\n{_bold('Recent resumable agents')}\n")
-    print(f"  {'AGENT':8} {'CLI':7} {'LAST ACTIVITY':14}  RESUME ID")
+    ui.heading(f"Recent agents · {len(shown)} of {total}")
+    ui.table(["AGENT", "PROVIDER", "ROLE", "ACTIVITY", "STATE"], [
+        [r['agent_id'] or r['session_id'][:8], r['provider'], r.get('role') or 'default',
+         _fmt_age(r['modified']), 'running' if r.get('running') else 'saved' if r['worktree_exists'] else 'worktree missing']
+        for r in shown])
     for r in shown:
-        wt = "" if r["worktree_exists"] else _dim(" (worktree gone)")
-        print(f"  {(r['agent_id'] or '-'):8} {r['provider']:7} "
-              f"{_fmt_age(r['modified']):14}  {r['session_id']}{wt}")
         if args.all_labs and r.get("lab") and (not here or Path(r["lab"]).resolve() != here.resolve()):
             print(f"    {_dim('lab:   ')} {r['lab']}")
-        print(f"    {_dim('resume:')} {r['resume_command']}")
+        if args.verbose:
+            ui.detail(r['agent_id'] or 'session', r['session_id'])
+            ui.detail('directory', r.get('cwd') or 'unknown')
+            ui.detail('resume', r['resume_command'])
     if total > len(shown):
         print(f"\n  {_dim(f'... {total - len(shown)} more (use --limit)')}")
-    print(f"\n  {_dim('Worktrees are retained on exit so these sessions resume in place.')}\n")
+    print(f"\n  {_dim('Resume: the-lab-agent resume <name or ID> · Full IDs: list --verbose')}\n")
 
-def main():
-    # Subcommands are handled before argparse: the positional 'command'
-    # argument only understands 'loop', anything else is a prompt file.
-    if len(sys.argv) >= 2 and sys.argv[1] in ("list", "sessions"):
-        cmd_list_sessions(sys.argv[2:])
+
+def cmd_roles(argv, *, prog="the-lab-agent roles"):
+    from .launch_config import project_root
+    from .prompts import list_roles
+    import json
+    parser = ui.Parser(prog=prog, description="List this project's prompt roles.")
+    parser.add_argument("--repo", type=Path, metavar="PATH", help="Lab project (default: current project)")
+    parser.add_argument("--json", action="store_true", help="Print roles as JSON")
+    args = parser.parse_args(argv)
+    repo = project_root(args.repo or Path.cwd())
+    rows = list_roles(repo)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("No prompt roles configured. Run 'the-lab init' first.")
+        return
+    ui.heading(f"Prompt roles · {repo.name}")
+    ui.table(["ROLE", "UPDATED", "BYTES"], [[r['role'], r['updated_at'][:16].replace('T', ' '), r['size']] for r in rows])
+
+def _session_rows(*, repo=None, provider="all", include_all=False, all_labs=False, limit=None):
+    from .agent_sessions import discover
+    rows = discover(_SESSION_ROOT, _codex_session_root(), _read_codex_listing_session,
+                    repo=repo, provider=provider, include_all=include_all, all_labs=all_labs, limit=limit)
+    for row in rows:
+        row["age"] = _fmt_age(row["modified"])
+    return rows
+
+
+def main(argv=None, *, prog="the-lab-agent"):
+    from .launch_config import LaunchConfigError
+    try:
+        return _main(argv, prog=prog)
+    except LaunchConfigError as error:
+        print(f"Invalid launch settings: {error}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _main(argv=None, *, prog="the-lab-agent"):
+    # Dispatch standalone commands first; the launch parser also preserves
+    # legacy positional prompt files and native provider invocations.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "help":
+        argv = argv[1:] + ["--help"]
+    if argv and argv[0] in ("list", "sessions"):
+        cmd_list_sessions(argv[1:], prog=f"{prog} list")
+        return
+    if argv and argv[0] in ("config", "settings"):
+        from .launch_ui import config_command
+        from .launch_config import project_root
+        config_command(argv[1:], project_root(Path.cwd()), prog=f"{prog} config")
+        return
+    if argv and argv[0] == "roles":
+        cmd_roles(argv[1:], prog=f"{prog} roles")
         return
 
-    parser = argparse.ArgumentParser(
-        description="Launch Claude Code or Codex using a prompt file",
-    )
+    command = argv[0] if argv and argv[0] in {"new", "resume", "loop"} else None
+    command_prog = prog + (f" {command}" if command else "")
+    parser = ui.Parser(prog=command_prog, usage="%(prog)s " + ("[OPTIONS] [NAME_OR_ID]" if command == "resume" else "[OPTIONS] [PROMPT]" if command else "[COMMAND] [OPTIONS]") + " [-- PROVIDER_OPTIONS]",
+        description="Launch or resume an agent in this Lab. No arguments opens the launcher.",
+        epilog="Commands:\n  new          Start an agent\n  resume       Resume by name or session ID\n  list         Browse recent sessions\n  roles        List project prompt roles\n  config       View or edit launch defaults\n\nExamples:\n  the-lab-agent new --provider codex --role worker\n  the-lab-agent resume calm_owl\n  the-lab agent list\n\nUse '--' before native provider options. Legacy option names remain accepted.")
     parser.add_argument(
         "command",
         nargs="?",
         default=None,
-        help="Use 'loop' to run in loop mode, or 'list' to show resumable "
-             "sessions. Omit for a single run.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "prompt_file",
         nargs="?",
         default="PROMPT.md",
-        help="Path to the prompt file (default: PROMPT.md)",
+        help=argparse.SUPPRESS,
     )
-    parser.add_argument(
-        "-d",
-        "--duration",
-        default="15m",
-        help="Loop interval when using 'loop' (default: 15m). Supports: 30s, 5m, 2h, 1d",
-    )
-    parser.add_argument(
-        "--agent",
-        choices=["claude", "codex"],
-        default="claude",
-        help="Which interactive agent CLI to launch (default: claude)",
-    )
-    parser.add_argument(
-        "--model",
-        help="Model to use for the selected agent CLI",
-    )
-    parser.add_argument(
-        "--no-skip-permissions",
-        action="store_true",
-        help="Claude only: don't pass --dangerously-skip-permissions (it is on by default)",
-    )
-    parser.add_argument(
-        "--sandbox",
-        nargs="?",
-        const="on",
-        default="auto",
-        metavar="on|off|auto",
-        help="Launch the agent inside a network sandbox. "
-             "'auto' (default) reads the enabled flag from .the_lab/sandbox/config.json",
-    )
-    parser.add_argument(
-        "--repo",
-        help="Path to the git repository (must match the repo the server was started with). "
-             "Defaults to auto-detect from CWD.",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=8000,
-        help="Port of the Lab API server (default: 8000)",
-    )
-    parser.add_argument(
-        "--https",
-        action="store_true",
-        help="Talk to the Lab API over HTTPS. Usually unnecessary — the scheme "
-             "is auto-detected from the server's runtime.json (set when the "
-             "server runs with --https).",
-    )
-    parser.add_argument(
-        "--url",
-        default=None,
-        help="Override the Lab API base URL entirely "
-             "(e.g. https://host:9009/api/v1). Takes precedence over --port/--https.",
-    )
-    parser.add_argument(
-        "--role",
-        default=None,
-        help="Role-specific prompt to use (looks up .the_lab/PROMPT.<role>.md). "
-             "Falls back to the default prompt if the role has no file. "
-             "Run with --list-roles to see what's configured.",
-    )
-    parser.add_argument(
-        "--list-roles",
-        action="store_true",
-        help="List configured prompt roles (from .the_lab/PROMPT*.md) and exit.",
-    )
-    parser.add_argument(
-        "--no-isolated",
-        action="store_true",
-        help="Run in the main repo instead of registering a per-agent git "
-             "worktree (legacy behaviour). Default is isolated mode: a fresh "
-             "worktree is created and retained for later resume.",
-    )
-    parser.add_argument(
-        "--resume",
-        metavar="SESSION_ID",
-        help="Resume a prior agent session. Codex also accepts `resume SESSION_ID`.",
-    )
-    args, extra_agent_args = parser.parse_known_args()
+    launch = parser.add_argument_group("Agent")
+    launch.add_argument("--provider", "--agent", dest="agent", choices=["claude", "codex"], help="Agent CLI (saved default or interactive choice)")
+    launch.add_argument("--model", metavar="MODEL", help="Model for this provider")
+    launch.add_argument("--role", metavar="ROLE", help="Prompt role; see 'the-lab-agent roles'")
+    launch.add_argument("--mode", choices=["single", "loop"], help="One session or a continuous loop")
+    launch.add_argument("--interval", "--duration", "-d", dest="duration", metavar="TIME", help="Loop interval, e.g. 30s, 15m, 2h (default: 15m)")
+    launch.add_argument("--resume", nargs="?", const="__pick__", metavar="NAME_OR_ID", help=argparse.SUPPRESS)
+    project = parser.add_argument_group("Project and isolation")
+    project.add_argument("--repo", metavar="PATH", help="Lab project (auto-detected from current directory)")
+    project.add_argument("--sandbox", nargs="?", const="on", choices=["auto", "on", "off"], help="Network sandbox (default: project setting)")
+    project.add_argument("--worktree", "--isolated", dest="no_isolated", action="store_false", default=None, help="Use an isolated git worktree (default)")
+    project.add_argument("--no-worktree", "--no-isolated", dest="no_isolated", action="store_true", default=None, help="Work in the main repository")
+    project.add_argument("--permissions", dest="no_skip_permissions", type=ui.permissions, metavar="{automatic,ask}", default=None, help="Provider approval policy (default: automatic)")
+    project.add_argument("--no-skip-permissions", dest="no_skip_permissions", action="store_true", default=None, help=argparse.SUPPRESS)
+    project.add_argument("--skip-permissions", dest="no_skip_permissions", action="store_false", default=None, help=argparse.SUPPRESS)
+    project.add_argument("--list-roles", action="store_true", default=None, help=argparse.SUPPRESS)
+    ui.connection_options(parser)
+    ui.interaction_options(parser, dry_run="Print resolved settings as JSON; do not launch")
+    parser.add_argument("--verbose", action="store_true", help="Show prompt and MCP setup details")
+    parse_argv = argv
+    provider_args = []
+    if "--" in argv:
+        split = argv.index("--")
+        parse_argv, provider_args = argv[:split], argv[split + 1:]
+    args, extra_agent_args = parser.parse_known_args(parse_argv)
+    extra_agent_args.extend(provider_args)
+    from . import launch_config
+    from . import cli_prompts
+    from .launch_ui import prepare_agent
+    _launch_repo = launch_config.project_root(Path(args.repo) if args.repo else Path.cwd())
+    if not argv and not cli_prompts.interactive():
+        parser.error("Use 'the-lab-agent new --no-input' with saved settings, or provide --provider and other launch options. The no-argument menu needs a terminal.")
+    if args.interactive and args.no_input:
+        parser.error("--interactive and --no-input cannot be combined")
+    try:
+        launch_config.apply(args, "agent", _launch_repo)
+        if args.command == "loop":
+            if args._launch_sources.get("mode") == "flag" and args.mode == "single":
+                parser.error("'loop' and --mode single conflict")
+            args.mode = "loop"
+            args._launch_sources["mode"] = "flag"
+        if not args.list_roles and not prepare_agent(args, _launch_repo, parser, argv,
+                sessions=lambda **kw: _session_rows(repo=_launch_repo, **kw), resolve_session=_resolve_resume_session):
+            return
+    except launch_config.LaunchConfigError as error:
+        parser.error(str(error))
     codex_resume_id, extra_agent_args = _extract_codex_resume_request(
         args, extra_agent_args,
     )
@@ -762,18 +763,20 @@ def main():
         # positional argument).
         extra_agent_args.extend(["--resume", args.resume])
 
+    if args.dry_run:
+        from .launch_ui import sandbox_enabled
+        import json
+        print(json.dumps({"repo":str(_launch_repo), "agent":args.agent, "role":args.role or "default",
+            "model":args.model, "mode":"loop" if args.command == "loop" else args.mode,
+            "interval":args.duration, "api_url":launch_config.api_base(args, _launch_repo),
+            "sandbox":"on" if sandbox_enabled(args, _launch_repo) else "off",
+            "isolated":not args.no_isolated, "resume_session":codex_resume_id or args.resume,
+            "sources":args._launch_sources}, indent=2))
+        return
+
     # --list-roles: handle and exit before any agent setup.
     if args.list_roles:
-        repo_root = _find_repo_root(Path.cwd()) or Path.cwd()
-        from .prompts import list_roles as _list_roles
-        rows = _list_roles(repo_root)
-        if not rows:
-            print("No prompt roles configured yet.")
-            print(f"Run `the-lab init` in {repo_root} or add .the_lab/PROMPT.md directly.")
-        else:
-            print(f"Configured roles in {repo_root}/.the_lab/:")
-            for r in rows:
-                print(f"  {r['role']:<20}  {r['size']:>6} bytes   updated {r['updated_at'][:19]}")
+        cmd_roles(["--repo", str(_launch_repo)])
         sys.exit(0)
 
     # Handle 'loop' subcommand: "the-lab-agent loop [file]" vs "the-lab-agent [file|string]"
@@ -794,11 +797,13 @@ def main():
 
     import tempfile as _tempfile
 
-    project_dir = Path.cwd()
+    project_dir = _launch_repo
     # Resolve the API base + TLS context once (scheme auto-detected from the
     # server's runtime.json, so the agent works against an --https server too).
-    _api_repo = (Path(args.repo).resolve() if args.repo else _find_repo_root(Path.cwd())) or Path.cwd()
+    _api_repo = _launch_repo
     api_base, _api_ssl_ctx, _api_insecure = _resolve_api(args, _api_repo)
+    from .local_credentials import load_local_credentials
+    load_local_credentials(_api_repo, api_base, explicit_url=bool(args.url))
     api_content = _PROMPT_API.read_text().strip() if _PROMPT_API.exists() else ""
     _curl = _api_curl_command(api_base, _api_insecure)
     api_root = api_base.removesuffix("/api/v1").removesuffix("/api/v1/")
@@ -819,7 +824,7 @@ def main():
     # Resolve role → concrete prompt content.
     # Look under <repo>/.the_lab/PROMPT.<role>.md; fall back to the default
     # (<repo>/.the_lab/PROMPT.md, then repo-root PROMPT.md for legacy projects).
-    repo_root_for_prompts = _find_repo_root(Path.cwd()) or Path.cwd()
+    repo_root_for_prompts = _launch_repo
     from .prompts import DEFAULT_ROLE, read_prompt
     effective_role = DEFAULT_ROLE
     problem_content = ""
@@ -829,10 +834,7 @@ def main():
             effective_role = args.role
             problem_content = role_content.strip()
         else:
-            print(
-                f"[warn] role '{args.role}' not found; falling back to default",
-                file=sys.stderr,
-            )
+            ui.notice(f"Role '{args.role}' not found; using the default prompt", tone="warning")
             default_content = read_prompt(repo_root_for_prompts, DEFAULT_ROLE)
             if default_content is not None:
                 problem_content = default_content.strip()
@@ -855,13 +857,17 @@ def main():
         os.write(fd, generated.encode())
         os.close(fd)
         prompt_path = Path(tmp_path)
-        print(f"Inline prompt (API at {api_base})", file=sys.stderr)
+        if args.verbose:
+            ui.notice(f"Using inline prompt · {api_base}")
     else:
-        prompt_path = Path(args.prompt_file)
-        if prompt_path.is_file():
+        explicit_prompt = args.prompt_file != "PROMPT.md" or (
+            args.command not in (None, "loop") and Path(args.command).is_file())
+        prompt_path = Path(args.prompt_file) if explicit_prompt else _launch_repo / args.prompt_file
+        if explicit_prompt and prompt_path.is_file():
             project_dir = prompt_path.parent
-            problem_path = project_dir / "PROMPT.md"
-            problem_content = problem_path.read_text().strip() if problem_path.exists() else ""
+            problem_content = prompt_path.read_text().strip()
+        elif not problem_content and prompt_path.is_file():
+            problem_content = prompt_path.read_text().strip()
 
         if problem_content:
             generated = problem_content + "\n\n" + api_header + api_content + "\n"
@@ -869,7 +875,8 @@ def main():
             os.write(fd, generated.encode())
             os.close(fd)
             prompt_path = Path(tmp_path)
-            print(f"Generated prompt (API at {api_base})", file=sys.stderr)
+            if args.verbose:
+                ui.notice(f"Generated prompt · {prompt_path}")
         elif not prompt_path.exists():
             print(f"Error: neither PROMPT.md nor {prompt_path} found", file=sys.stderr)
             sys.exit(1)
@@ -912,10 +919,10 @@ def main():
             "args": [str(mcp_script.resolve())],
             "env": bridge_env,
         }}})
-        print(f"MCP bridge: labapi → {api_base}", file=sys.stderr)
+        if args.verbose:
+            ui.notice(f"MCP bridge · {mcp_script} → {api_base}")
 
     # Build the prompt argument for Claude
-    role_suffix = f" (role='{effective_role}')" if effective_role != "default" else ""
     role_arg = f"role='{effective_role}'" if effective_role != "default" else ""
     if use_loop:
         # Loop mode:
@@ -932,7 +939,6 @@ def main():
             f"Only call {tool_call} again if you have lost context and are unsure what to do — "
             f"otherwise trust your current context and keep working."
         )
-        print(f"Mode: loop (every {args.duration}){role_suffix}", file=sys.stderr)
     else:
         # Prepend a directive to call get_instructions first if MCP is available
         if mcp_config:
@@ -945,17 +951,13 @@ def main():
             os.close(fd2)
             prompt_path = Path(tmp2)
         agent_prompt = str(prompt_path.resolve())
-        print(f"Mode: single run{role_suffix}", file=sys.stderr)
 
     # Resolve sandbox mode and repo_root early so we can pass mcp_dir to
     # _build_launch_command (the sandbox replaces /tmp with a fresh tmpfs,
     # so the MCP config must live inside the repo's bound sandbox dir instead).
     sandbox_mode = args.sandbox
     if sandbox_mode == "auto":
-        _auto_root = (
-            Path(args.repo).resolve() if args.repo
-            else _find_repo_root(Path.cwd(), prompt_path.parent)
-        )
+        _auto_root = _launch_repo
         if _auto_root and (_auto_root / ".git").exists():
             sandbox_mode = "on" if load_sandbox_config(_auto_root).get("enabled", False) else None
         else:
@@ -964,6 +966,11 @@ def main():
         sandbox_mode = sandbox_mode == "on"
     elif sandbox_mode is not None:
         sandbox_mode = bool(sandbox_mode)
+
+    _sandbox_capabilities = sandbox_capabilities() if sandbox_mode else None
+    if _sandbox_capabilities is not None and not _sandbox_capabilities.get("available"):
+        print("Cannot start: the project sandbox is unavailable.\n" + (_sandbox_capabilities.get("details") or "Check sandbox settings."), file=sys.stderr)
+        raise SystemExit(2)
 
     # Determine repo_root now (needed for sandbox + mcp_dir).
     repo_root: Path | None = None
@@ -1051,9 +1058,7 @@ def main():
                     break
 
         def _resume_fail(msg: str) -> None:
-            _tty = sys.stderr.isatty()
-            print(f"\n{chr(27) + '[31m' if _tty else ''}Cannot resume: {msg}"
-                  f"{chr(27) + '[0m' if _tty else ''}\n", file=sys.stderr)
+            ui.notice(f"Cannot resume: {msg}", tone="error")
             sys.exit(1)
 
         _resumed_from_old = False
@@ -1136,9 +1141,8 @@ def main():
                 env["THE_LAB_AGENT_ID"] = agent_id
                 env["THE_LAB_AGENT_WORKTREE"] = str(agent_worktree)
                 _resumed_from_old = True
-                print(f"Agent: resuming id={agent_id} in {agent_worktree}"
-                      + (" (worktree recreated)" if _reactivated.get("worktree_recreated") else ""),
-                      file=sys.stderr)
+                if _reactivated.get("worktree_recreated"):
+                    ui.notice("Recreated the session's worktree")
                 # Claude finds a transcript only under the project directory of
                 # its cwd; move it there if it lives elsewhere.
                 if args.agent == "claude":
@@ -1167,12 +1171,8 @@ def main():
                     reg = _json.loads(resp.read().decode())
                 agent_id = reg["agent_id"]
                 agent_worktree = Path(reg["worktree"]).resolve()
-                print(
-                    f"Agent: registered id={agent_id} on branch {reg['branch']} "
-                    f"(parent: {reg['parent_branch']})\n"
-                    f"  worktree: {agent_worktree}",
-                    file=sys.stderr,
-                )
+                if args.verbose:
+                    ui.notice(f"Registered {agent_id} · {reg['branch']} from {reg['parent_branch']}")
                 env["THE_LAB_AGENT_ID"] = agent_id
                 env["THE_LAB_AGENT_WORKTREE"] = str(agent_worktree)
                 # Move session JSONL to new project dir (not copy — a copy would
@@ -1201,29 +1201,14 @@ def main():
                         except Exception:
                             pass
             except Exception as e:
-                _YELLOW = "\033[33m"
-                _BOLD   = "\033[1m"
-                _RESET  = "\033[0m"
-                _RED    = "\033[31m"
-                _GREEN  = "\033[32m"
-                _DIM    = "\033[2m"
+                if args.no_input or not cli_prompts.interactive():
+                    print(f"Agent registration failed: {e}\nCheck that the Lab API is running at {api_base}. Use --no-worktree only to deliberately run in the main repository.", file=sys.stderr)
+                    raise SystemExit(2)
                 while True:
-                    print(
-                        f"\n{_BOLD}{_YELLOW}⚠  Agent registration failed{_RESET}\n"
-                        f"   {_DIM}{e}{_RESET}\n"
-                        f"   Is the Lab API server running?  (port {args.port})\n",
-                        file=sys.stderr,
-                    )
-                    print(
-                        f"  {_BOLD}[r]{_RESET} Retry registration\n"
-                        f"  {_BOLD}[c]{_RESET} Continue without isolation (legacy / main-repo mode)\n"
-                        f"  {_BOLD}[q]{_RESET} Quit\n",
-                        file=sys.stderr,
-                    )
-                    try:
-                        choice = input("  Choice [r/c/q]: ").strip().lower()
-                    except (EOFError, KeyboardInterrupt):
-                        choice = "q"
+                    ui.notice(f"Agent registration failed: {e}", tone="warning")
+                    ui.notice(f"Check the Lab API at {api_base}")
+                    choice = cli_prompts.choose("Registration", [
+                        ("Retry", "r"), ("Continue in main repository", "c"), ("Quit", "q")], default="r")
                     if choice == "r":
                         try:
                             payload2 = _json.dumps({
@@ -1240,12 +1225,6 @@ def main():
                                 reg = _json.loads(resp2.read().decode())
                             agent_id = reg["agent_id"]
                             agent_worktree = Path(reg["worktree"]).resolve()
-                            print(
-                                f"\n{_GREEN}✓ Registered{_RESET} id={agent_id} on branch {reg['branch']}"
-                                f" (parent: {reg['parent_branch']})\n"
-                                f"  worktree: {agent_worktree}",
-                                file=sys.stderr,
-                            )
                             env["THE_LAB_AGENT_ID"] = agent_id
                             env["THE_LAB_AGENT_WORKTREE"] = str(agent_worktree)
                             break
@@ -1253,14 +1232,10 @@ def main():
                             e = e2
                             continue  # show the prompt again with the new error
                     elif choice == "c":
-                        print(
-                            f"  {_DIM}Continuing without isolation. "
-                            f"Pass --no-isolated to skip this prompt next time.{_RESET}\n",
-                            file=sys.stderr,
-                        )
+                        ui.notice("Continuing in the main repository; use --no-worktree next time")
                         break
                     else:
-                        print(f"\n{_RED}Aborted.{_RESET}", file=sys.stderr)
+                        ui.notice("Aborted.")
                         sys.exit(1)
 
     # Registration may have selected (or recreated) the session's worktree.
@@ -1282,41 +1257,39 @@ def main():
 
     if sandbox_mode:
         # Capabilities check deferred to here so it only runs when needed.
-        capabilities = sandbox_capabilities()
+        capabilities = _sandbox_capabilities
         if not capabilities.get("available"):
             # details is a multi-line explanation (what each missing program does,
             # how to install it) — print it as its own block, not squashed onto
             # one "Error:" line.
             details = capabilities.get("details") or "sandbox runtime unavailable"
-            _tty = sys.stderr.isatty()
-            _red = "\033[31m" if _tty else ""
-            _dim = "\033[2m" if _tty else ""
-            _off = "\033[0m" if _tty else ""
-            print(f"\n{_red}Cannot start: the sandbox is unavailable.{_off}\n",
-                  file=sys.stderr)
+            ui.notice("Cannot start: the sandbox is unavailable.", tone="error")
             print(details, file=sys.stderr)
-            print(f"\n{_dim}Or launch this agent without isolation: "
-                  f"the-lab-agent --sandbox off …{_off}", file=sys.stderr)
+            ui.notice("To disable the network sandbox, use 'the-lab-agent --sandbox off …'")
             sys.exit(1)
         # Driver loaded but no device nodes in this namespace: CUDA will fail and
         # it is not fixable from inside. Warn at launch instead of letting the
         # agent discover it as an opaque "Failed to infer device type" later.
         _gpu_warning = (capabilities.get("gpu") or {}).get("warning")
         if _gpu_warning:
-            _tty = sys.stderr.isatty()
-            _yellow = "\033[33m" if _tty else ""
-            _off = "\033[0m" if _tty else ""
-            print(f"\n{_yellow}⚠  No GPU available to this container.{_off}\n"
-                  f"{_gpu_warning}\n", file=sys.stderr)
+            ui.notice(f"No GPU available to this container.\n{_gpu_warning}", tone="warning")
         cmd = build_sandbox_command(
             repo_root, args.agent, prompt_path.name, cmd,
-            cwd=str(agent_worktree) if agent_worktree else os.getcwd(),
+            cwd=str(agent_worktree) if agent_worktree else str(_launch_repo) if args.repo else os.getcwd(),
             extra_bwrap_args=extra_bwrap or None,
         )
 
     # Pick the cwd for the agent process: its worktree if isolated, else
     # whatever cwd we were launched from.
     run_cwd = str(agent_worktree) if agent_worktree else None
+
+    ui.summary(f"{'Resume' if args.resume or codex_resume_id else 'Start'} {agent_id or 'agent'}", [
+        ("Agent", f"{args.agent.title()} · {args.model or 'provider default'} · {effective_role}"),
+        ("Lab", api_base),
+        ("Session", f"loop · every {args.duration}" if use_loop else "single"),
+        ("Workspace", str(agent_worktree or _launch_repo)),
+        ("Isolation", f"sandbox {'on' if sandbox_mode else 'off'} · approvals {'ask' if args.no_skip_permissions else 'automatic'}"),
+    ])
 
     # In isolated mode we need to outlive the agent process so we can retire
     # its live registry entry while retaining the worktree for resume. Use
@@ -1712,7 +1685,10 @@ def main():
                           file=sys.stderr)
         sys.exit(rc)
 
-    # Legacy / --no-isolated path: replace this process with the agent.
+    # Honor an explicit project selection in main-repository mode too.
+    if args.repo:
+        os.chdir(_launch_repo)
+    # Legacy / --no-worktree path: replace this process with the agent.
     os.execvpe(cmd[0], cmd, env)
 
 

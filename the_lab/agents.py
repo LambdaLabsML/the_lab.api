@@ -12,7 +12,7 @@ Layout::
         registry.json                 -- {agent_id: {role, branch, pid, ...}}
         archive/<agent_id>/           -- durable data kept after worktree removal
         <agent_id>/                   -- the worktree (git worktree add ...)
-            .the_lab.agentid          -- 5-char id, locally untracked
+            .the_lab.agentid          -- readable agent id, locally untracked
             .the_lab.link -> ../../../.the_lab   -- read main-checkout logs
             .claude -> ../../../.claude
             .mcp.json -> ../../../.mcp.json
@@ -32,7 +32,8 @@ from pathlib import Path
 from . import git_ops
 from . import jsonio
 
-_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+_ADJECTIVES = "agile amber bold bright calm clever coral curious daring eager fair gentle golden happy jade jolly keen kind lively lucid merry misty noble nimble patient playful quiet rapid rosy sharp silver steady sunny swift tidy vivid warm witty wise young zesty brave crisp lucky mellow proud ready serene spry sturdy trusty wild cosmic tiny grand".split()
+_ANIMALS = "alpaca badger bat bear beaver bison bobcat camel capybara cat cheetah cobra condor coyote crane deer dolphin dove duck eagle falcon ferret finch fox gecko goat goose hare hawk heron ibis jaguar jay koala lemur leopard lion lizard lynx mink mole moose mouse newt otter owl panda parrot penguin puma quail rabbit raven robin seal shrew sloth sparrow swan tiger turtle vole walrus weasel whale wolf wombat wren yak zebra".split()
 AGENTID_FILE = ".the_lab.agentid"
 
 # An agent is "listening" if it polled its own inbox (the-lab messages) within
@@ -60,6 +61,7 @@ def _registry_path(repo_dir: Path) -> Path:
 # reads per response. Disk stays the durable form (written atomically via
 # jsonio); memory is authoritative between writes.
 _registry_lock = threading.Lock()
+_registration_lock = threading.Lock()
 _registry_cache: dict | None = None
 _registry_cache_path: Path | None = None
 
@@ -87,12 +89,18 @@ def _write_registry(repo_dir: Path, data: dict) -> None:
 
 
 def _generate_agent_id(existing: set[str]) -> str:
-    """5-char lowercase-alphanumeric id, retry-on-collision."""
+    """Human-readable adjective_animal id; retain compatibility with old ids."""
     for _ in range(64):
-        candidate = "".join(secrets.choice(_ID_ALPHABET) for _ in range(5))
+        candidate = f"{secrets.choice(_ADJECTIVES)}_{secrets.choice(_ANIMALS)}"
         if candidate not in existing:
             return candidate
-    raise RuntimeError("could not allocate a unique 5-char agent id")
+    # Deterministic fallback handles unlucky collisions without adding digits.
+    for adjective in _ADJECTIVES:
+        for animal in _ANIMALS:
+            candidate = f"{adjective}_{animal}"
+            if candidate not in existing:
+                return candidate
+    raise RuntimeError("all readable agent names are in use")
 
 
 def _recent_active_idea_branch(store, default: str = "main") -> str:
@@ -177,7 +185,7 @@ def _make_worktree_local_untracked(worktree: Path) -> None:
             pass
 
 
-def register_agent(
+def _register_agent(
     repo_dir: Path,
     store,
     role: str | None = None,
@@ -191,7 +199,17 @@ def register_agent(
     """
     repo_dir = Path(repo_dir).resolve()
     registry = _read_registry(repo_dir)
-    agent_id = _generate_agent_id(set(registry.keys()))
+    used = set(registry) | {entry["agent_id"] for entry in list_past_agents(repo_dir)}
+    agents_dir = _agents_dir(repo_dir)
+    used.update(path.name for path in agents_dir.iterdir() if path.is_dir())
+    archive = agents_dir / "archive"
+    if archive.is_dir():
+        used.update(path.name for path in archive.iterdir())
+    while True:
+        agent_id = _generate_agent_id(used)
+        if not git_ops.branch_exists(f"agent_init_{agent_id}", cwd=repo_dir):
+            break
+        used.add(agent_id)
 
     parent_branch = _recent_active_idea_branch(
         store, default=git_ops.get_default_branch(cwd=repo_dir),
@@ -219,6 +237,15 @@ def register_agent(
     registry[agent_id] = entry
     _write_registry(repo_dir, registry)
     return entry
+
+
+def register_agent(repo_dir: Path, store, role: str | None = None,
+                   pid: int | None = None, host: str | None = None) -> dict:
+    """Allocate a unique readable id and create its worktree atomically."""
+    # Worktree creation precedes registry publication. Serialize registrations
+    # so simultaneous launches cannot select the same readable name.
+    with _registration_lock:
+        return _register_agent(repo_dir, store, role=role, pid=pid, host=host)
 
 
 def _prepare_worktree(worktree: Path, agent_id: str) -> None:

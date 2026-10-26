@@ -37,19 +37,43 @@ cd the_lab.api
 pip install -e .
 ./build-dashboard.sh
 
-# Initialize your project (interactive — sets up prompts, MCP, gitignore)
+# Open your project (first launch guides you through setup)
 cd /path/to/your/repo
-the-lab init
+the-lab
 
-# Start the API + dashboard
-the-lab .
+# Or start the server directly using flags or saved settings
+the-lab serve --no-input
 
-# Launch one agent turn, or keep it looping
+# Choose a recent agent to resume, or launch a new one
 the-lab-agent
+the-lab-agent resume
+
+# Existing explicit commands continue to work
 the-lab-agent loop -d 15m
 ```
 
 That's it. Open `http://localhost:8000` and watch the agent work.
+
+The no-argument launchers use terminal menus. An existing server offers the
+dashboard and agent launcher; a new project enters setup. Agent menus discover
+installed providers, project roles, the API connection and sandbox setting.
+Resume accepts an agent name or session ID and infers its provider:
+
+```bash
+the-lab-agent resume calm_owl
+the-lab-agent new --provider codex --role worker
+the-lab config                  # edit project launch defaults
+the-lab config --global         # edit your personal defaults
+the-lab-agent --dry-run         # inspect resolved settings without launching
+```
+
+Use `--no-input` for scripts and Slurm jobs; existing explicit server and agent
+invocations remain available. `the-lab agent …` and `the-lab-agent …` are
+equivalent. Start with `the-lab --help`; `the-lab serve --help` and
+`the-lab agent new --help` show focused options. Use `--verbose` for setup
+details or server access logs, and `NO_COLOR=1` for plain terminal output.
+See [commands, guided launches and configuration](docs/cli-launch.md)
+for precedence, configuration examples, non-interactive setup and native flags.
 
 <br/>
 
@@ -76,16 +100,17 @@ See [LambdaLabsML/the_lab.api.demo](https://github.com/LambdaLabsML/the_lab.api.
 <br/>
 
 ```bash
-the-lab . --port 9009           # bind a different port
-the-lab . --host 127.0.0.1      # bind a different host
-the-lab . --https               # self-signed HTTPS
-the-lab . --serve-git           # authenticated, read-only Git clone/fetch
-the-lab . --perf                # write .the_lab/api_perf.csv
+the-lab serve --port 9009       # bind a different port
+the-lab serve --host 127.0.0.1  # bind a different host
+the-lab serve --https           # self-signed HTTPS
+the-lab serve --serve-git       # authenticated, read-only Git clone/fetch
+the-lab serve --perf            # write .the_lab/api_perf.csv
 the-lab-agent --role instructor # use .the_lab/PROMPT.instructor.md
 the-lab-agent --sandbox on      # enable network + file sandbox
-the-lab-agent --agent codex     # Codex instead of Claude
-the-lab-agent list              # recent agent IDs, resume IDs, and commands
-the-lab-agent --agent codex resume <session-id>  # continue a saved Codex conversation
+the-lab-agent new --provider codex  # Codex instead of Claude
+the-lab-agent list              # recent agents, roles, activity and state
+the-lab-agent list --verbose    # full session IDs and resume commands
+the-lab-agent resume <session-id>  # continue a saved conversation
 ```
 
 `the-lab-agent list` combines Claude and Codex sessions in newest-first order.
@@ -129,7 +154,7 @@ does not serve untracked working-tree files.
 
 ## How It Works
 
-1. `the-lab init` scaffolds `.the_lab/PROMPT.md` and optionally has Claude analyze your repo and fill it in — describe your research goal, background, and setup there
+1. `the-lab` guides first-time setup; `the-lab init` also works directly. Setup scaffolds `.the_lab/PROMPT.md` and can optionally use Claude or Codex to help fill it in.
 2. `the-lab-agent` registers an isolated per-agent worktree, then launches Claude or Codex with the MCP bridge attached
 3. The agent calls `get_instructions()` to fetch the current prompt + API reference, creates ideas as git branches, runs experiments, and iterates
 4. The dashboard shows progress in real time: metrics, graphs, tables, experiment logs, rendered output, agent state, prompts, sandbox config, and suggestions
