@@ -808,6 +808,13 @@ def main():
         f"The OpenAPI spec and Swagger docs are server-root routes: `{api_root}/openapi.json` and `{api_root}/docs` "
         f"(not under `/api/v1`).\n\n"
     )
+    if args.agent == "codex":
+        api_header += ('For thread/message bodies and summaries, send `text` and `tldr` as JSON arrays '
+                       'with one entry per prose word or number, such as '
+                       '`["Checked", "exp/12.3", "and", "answered", "thread", "42"]`. '
+                       'The Lab inserts spaces between words. Use `"\\n"` or `"\\n\\n"` entries for '
+                       'line/paragraph breaks; keep fenced code as a single verbatim entry with its '
+                       'newlines and indentation. Keep identifiers, paths and URLs intact.\n\n')
 
     # Resolve role → concrete prompt content.
     # Look under <repo>/.the_lab/PROMPT.<role>.md; fall back to the default
@@ -890,6 +897,9 @@ def main():
         # Thread auth credentials through to the bridge so it can attach
         # Authorization headers when the API has Basic Auth enabled.
         bridge_env = {"PYTHONUNBUFFERED": "1", "THE_LAB_API_URL": api_base}
+        if args.agent == "codex":
+            bridge_env["THE_LAB_SUMMARY_WORDS"] = "1"
+            bridge_env["THE_LAB_TEXT_WORDS"] = "1"
         # Self-signed localhost https → tell the bridge to skip cert verification.
         if _api_insecure:
             bridge_env["THE_LAB_API_INSECURE"] = "1"

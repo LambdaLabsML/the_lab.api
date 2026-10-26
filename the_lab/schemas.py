@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ResourceItem(BaseModel):
@@ -227,7 +227,36 @@ class UpdateTagsRequest(BaseModel):
     remove: list[str] = []
 
 
-class MessageRequest(BaseModel):
+class _SummaryRequest(BaseModel):
+    @field_validator("text", mode="before", check_fields=False, json_schema_input_type=str | list[str])
+    @classmethod
+    def join_body_words(cls, value):
+        if isinstance(value, list):
+            if not all(isinstance(word, str) for word in value):
+                raise ValueError("text words must be strings")
+            parts = []
+            previous = ""
+            for word in value:
+                if not word:
+                    continue
+                if previous and not previous.endswith(("\n", "\r")) and not word.startswith(("\n", "\r")):
+                    parts.append(" ")
+                parts.append(word)
+                previous = word
+            return "".join(parts)
+        return value
+
+    @field_validator("tldr", mode="before", check_fields=False, json_schema_input_type=str | list[str] | None)
+    @classmethod
+    def join_summary_words(cls, value):
+        if isinstance(value, list):
+            if not all(isinstance(word, str) for word in value):
+                raise ValueError("tldr words must be strings")
+            return " ".join(word.strip() for word in value if word.strip())
+        return value
+
+
+class MessageRequest(_SummaryRequest):
     to: str | None = Field(
         default=None,
         description=(
@@ -243,14 +272,17 @@ class MessageRequest(BaseModel):
     text: str = Field(
         default="",
         description=(
-            "Message body. May be omitted/blank if tldr is given — the tldr "
+            "Message body: a string or words joined with spaces. Array entries "
+            "containing newlines preserve line breaks and code indentation. "
+            "May be omitted/blank if tldr is given — the tldr "
             "then stands in as the body too."
         ),
     )
     tldr: str | None = Field(
         default=None,
         description=(
-            "Optional concise, one-line summary used for inbox and event "
+            "Optional concise, one-line summary: a string or an array of words "
+            "joined with spaces (recommended for reliable word spacing). Used for inbox and event "
             "previews. Kept short (500 chars): a longer one is stored "
             "truncated at a word boundary, with a warning in the response."
         ),
@@ -299,12 +331,13 @@ class MessageClaimRequest(BaseModel):
         description="On completion, the message containing the answer, in the same thread.")
 
 
-class ThreadCreateRequest(BaseModel):
+class ThreadCreateRequest(_SummaryRequest):
     title: str = Field(description="Short thread title (max 200 chars).")
-    text: str = Field(description="The opening message's body.")
+    text: str = Field(description="The opening message's body: a string or words joined with spaces. Newline entries preserve Markdown and code indentation.")
     tldr: str | None = Field(
         default=None,
-        description="Optional one-line summary for the opening message (same "
+        description="Optional one-line summary: string or array of words joined with spaces "
+                    "(recommended for reliable spacing). For the opening message (same "
                     "500-char soft limit as MessageRequest.tldr).",
     )
     visibility: str = Field(

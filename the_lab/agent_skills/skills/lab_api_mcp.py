@@ -30,6 +30,54 @@ import urllib.parse
 API_BASE = os.environ.get("THE_LAB_API_URL", "http://localhost:8000/api/v1")
 _BRIDGE_CLIENT_ID = "mcp-" + os.urandom(8).hex()
 
+# The initialize handshake identifies new clients portably. On Linux, the
+# parent also identifies already-running Codex bridges after a self-reload:
+# their old launch environment predates the explicit word-array switches.
+def _parent_is_codex():
+    try:
+        executable = os.readlink(f"/proc/{os.getppid()}/exe")
+        return os.path.basename(executable).removesuffix(" (deleted)") == "codex"
+    except OSError:
+        return False
+
+
+_CLIENT_NAME = os.environ.get("LAB_MCP_CLIENT_NAME", "")
+_CODEX_PARENT = _parent_is_codex()
+
+
+def _message_words_enabled(field):
+    switch = "THE_LAB_SUMMARY_WORDS" if field == "tldr" else "THE_LAB_TEXT_WORDS"
+    if switch in os.environ:
+        return os.environ[switch] == "1"
+    return "codex" in _CLIENT_NAME.lower() if _CLIENT_NAME else _CODEX_PARENT
+
+
+def _remember_client(params):
+    global _CLIENT_NAME
+    name = (params.get("clientInfo") or {}).get("name")
+    if isinstance(name, str) and name:
+        _CLIENT_NAME = name[:128]
+        os.environ["LAB_MCP_CLIENT_NAME"] = _CLIENT_NAME
+
+
+def _join_message_words(words, *, summary=False):
+    """Convert explicit word boundaries; never guess boundaries in strings.
+
+    Keep the bridge standalone and compatible with servers predating body
+    arrays. Newline entries and verbatim code chunks retain their whitespace.
+    """
+    if summary:
+        return " ".join(word.strip() for word in words if word.strip())
+    parts, previous = [], ""
+    for word in words:
+        if not word:
+            continue
+        if previous and not previous.endswith(("\n", "\r")) and not word.startswith(("\n", "\r")):
+            parts.append(" ")
+        parts.append(word)
+        previous = word
+    return "".join(parts)
+
 # Self-signed localhost https can't be verified. The agent launcher sets
 # THE_LAB_API_INSECURE=1 when it points us at such an endpoint; in that case we
 # disable TLS verification (HTTP and remote valid-cert https are unaffected:
@@ -242,6 +290,10 @@ def flatten_optional(schema, spec):
     Preserve them onto the flattened branch.
     """
     if "anyOf" in schema:
+        branches = [resolve_ref(branch["$ref"], spec) if "$ref" in branch else branch
+                    for branch in schema["anyOf"] if branch.get("type") != "null"]
+        if len(branches) > 1:
+            return {**schema, "anyOf": branches}
         for branch in schema["anyOf"]:
             if branch.get("type") == "null":
                 continue
@@ -281,7 +333,7 @@ def build_tools(spec):
                 schema = flatten_optional(schema, spec)
 
                 prop = {}
-                for k in ("type", "items", "default", "enum"):
+                for k in ("type", "items", "default", "enum", "anyOf"):
                     if k in schema:
                         prop[k] = schema[k]
                 desc = param.get("description", "")
@@ -309,9 +361,20 @@ def build_tools(spec):
                 for prop_name, prop_schema in json_schema.get("properties", {}).items():
                     prop_schema = flatten_optional(prop_schema, spec)
                     prop = {}
-                    for k in ("type", "items", "default", "enum", "description", "additionalProperties"):
+                    for k in ("type", "items", "default", "enum", "description", "additionalProperties", "anyOf"):
                         if k in prop_schema:
                             prop[k] = prop_schema[k]
+                    if (prop_name in {"tldr", "text"} and tool_name in {"send_message", "create_thread"}
+                            and _message_words_enabled(prop_name)):
+                        description = ("Words in order, one entry per prose word or number; the bridge inserts spaces. "
+                                       "Example: ['Checked', 'thread', '42', 'and', 'exp/12.3']. "
+                                       "Keep an identifier, path, URL or punctuation attached to its word.")
+                        if prop_name == "text":
+                            description += (" Use '\\n' or '\\n\\n' entries for line/paragraph breaks. "
+                                            "Keep fenced code as one verbatim entry including its newlines and indentation.")
+                        else:
+                            description += " One-line summary, 500-character soft limit."
+                        prop = {"type": "array", "items": {"type": "string"}, "description": description}
                     properties[prop_name] = prop
                     body_params.add(prop_name)
                 for req_name in json_schema.get("required", []):
@@ -599,6 +662,9 @@ def proxy_call(tool_name, arguments, tool_meta):
                     v = json.loads(v)
                 except json.JSONDecodeError:
                     pass
+            if (tool_name in {"send_message", "create_thread"} and p in {"text", "tldr"}
+                    and isinstance(v, list) and all(isinstance(word, str) for word in v)):
+                v = _join_message_words(v, summary=p == "tldr")
             body_obj[p] = v
         body_data = json.dumps(body_obj).encode()
 
@@ -1274,6 +1340,12 @@ def main():
                               file=sys.stderr)
 
                 if method == "initialize":
+                    _remember_client(msg.get("params") or {})
+                    # Client-specific word schemas must be ready for the first
+                    # tools/list, even when the launch had no word-array flags.
+                    if _schema_cache.get("spec"):
+                        client_tools, client_meta = build_tools(_schema_cache["spec"])
+                        _publish_tools(client_tools, client_meta, _hash_spec(_schema_cache["spec"]))
                     _initialized_event.set()
                     send({
                         "jsonrpc": "2.0",
