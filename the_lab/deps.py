@@ -125,7 +125,7 @@ LAB_WRITTEN_META_KEYS = frozenset({
     "slurm_job_id", "slurm_native_requeue", "slurm_state",
     "slurm_restart_count", "slurm_run_token", "slurm_last_restart_at",
     "slurm_started_at", "slurm_first_started_at", "slurm_finished_at",
-    "slurm_attempts", "assigned_resource", "assigned_units",
+    "slurm_attempts", "assigned_resource", "assigned_units", "slurm_allocation",
     # ARC-AGI-3 solver result merged into meta at completion (postamble.sh)
     "card_id", "competition_mode", "scorecard",
     # ARC postamble diagnostics are results too.  Copying a completed run's
@@ -170,6 +170,12 @@ def reject_runtime_meta_keys(meta: dict | None, *, where: str = "meta") -> None:
     """
     if not meta:
         return
+    if "slurm_options" in meta:
+        from .executors.allocation import validate_slurm_options
+        try:
+            validate_slurm_options(meta["slurm_options"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     bad = sorted(set(meta) & LAB_WRITTEN_META_KEYS)
     if bad:
         raise HTTPException(

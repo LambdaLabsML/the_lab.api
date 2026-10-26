@@ -271,6 +271,13 @@ def match_resource(
     ]
     if not candidates:
         return None
+    # A generic request must not switch to a CPU pool merely because CPU
+    # capacity is counted in hundreds of cores while GPU capacity is small.
+    # Explicit kind/tags continue to select the requested hardware normally.
+    if want_kind is None and not want_tags:
+        defaults = [r for r in candidates if "capability-default" in r.tags]
+        if defaults:
+            candidates = defaults
     # Prefer the resource whose default sizing fits the request best, then
     # the one with most absolute capacity. The allocator does the actual
     # free-unit check at reservation time.

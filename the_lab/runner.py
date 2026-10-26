@@ -425,8 +425,10 @@ class ExperimentRunner:
                 resource_name = meta.get("assigned_resource")
                 resource = next((r for r in resources if r.name == resource_name), None)
                 if resource and resource.kind == "slurm":
-                    ssh_host = resource.executor_config.get("ssh_host", "slurm")
-                    executor = SlurmExecutor(ssh_host, resource.executor_config, instance_id=self._store.instance_id)
+                    from .executors.allocation import slurm_executor_config
+                    config = slurm_executor_config(resource, exp.get("meta") or {})
+                    ssh_host = config.get("ssh_host", "slurm")
+                    executor = SlurmExecutor(ssh_host, config, instance_id=self._store.instance_id)
                     label = exp.get("label") or str(exp["id"])
                     script_path = self._store.repo_dir / exp["script"]
                     local_exp_dir = script_path.parent
@@ -512,6 +514,8 @@ class ExperimentRunner:
             # before assignment" in the dispatch except handler.
             label = exp.get("label") or str(exp.get("id") or "?")
             qm = _qmeta(exp)
+            if qm.get("queue_hold"):
+                continue
             # Dependency check.
             deps = list(qm.get("depends_on") or [])
             on_success = bool(qm.get("depends_on_success", True))
@@ -1137,8 +1141,17 @@ class ExperimentRunner:
         """Submit an experiment to Slurm via SSH and start monitoring."""
         from .executors.slurm import SlurmExecutor
 
-        ssh_host = resource.executor_config.get("ssh_host", "slurm")
-        executor = SlurmExecutor(ssh_host, resource.executor_config, instance_id=self._store.instance_id)
+        from .executors.allocation import slurm_executor_config, allocation_receipt
+        try:
+            executor_config = slurm_executor_config(resource, exp.get("meta") or {}, assigned)
+        except ValueError as exc:
+            self._store.update_experiment(
+                label, status="failed", error=str(exc), status_msg=f"error: {exc}",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+            )
+            return {"status": "error", "reason": str(exc)}
+        ssh_host = executor_config.get("ssh_host", "slurm")
+        executor = SlurmExecutor(ssh_host, executor_config, instance_id=self._store.instance_id)
 
         # Build env dict that the wrapper script will expose to the experiment
         # The admin Basic credential is deliberately NOT computed or embedded
@@ -1282,6 +1295,7 @@ class ExperimentRunner:
             **(exp.get("meta") or {}),
             "slurm_job_id": job_id,
             "slurm_native_requeue": True,
+            "slurm_allocation": allocation_receipt(executor_config),
             "slurm_state": "PENDING",
             "slurm_restart_count": 0,
             "slurm_started_at": None,
@@ -1842,8 +1856,10 @@ class ExperimentRunner:
                 resource_name = (exp.get("meta") or {}).get("assigned_resource")
                 resource = next((r for r in resources if r.name == resource_name), None)
                 if resource and resource.kind == "slurm":
-                    ssh_host = resource.executor_config.get("ssh_host", "slurm")
-                    executor = SlurmExecutor(ssh_host, resource.executor_config, instance_id=self._store.instance_id)
+                    from .executors.allocation import slurm_executor_config
+                    config = slurm_executor_config(resource, exp.get("meta") or {})
+                    ssh_host = config.get("ssh_host", "slurm")
+                    executor = SlurmExecutor(ssh_host, config, instance_id=self._store.instance_id)
                     executor.cancel(slurm_job_id)
             except Exception as e:
                 print(f"[the-lab] scancel for {label} failed: {e}")
@@ -1939,10 +1955,11 @@ class ExperimentRunner:
         )
         if not resource or resource.kind != "slurm":
             return False
-        ssh_host = resource.executor_config.get("ssh_host", "slurm")
+        from .executors.allocation import slurm_executor_config
+        config = slurm_executor_config(resource, meta)
+        ssh_host = config.get("ssh_host", "slurm")
         executor = SlurmExecutor(
-            ssh_host, resource.executor_config,
-            instance_id=self._store.instance_id,
+            ssh_host, config, instance_id=self._store.instance_id,
         )
         script_path = self._store.repo_dir / exp["script"]
         local_exp_dir = script_path.parent
