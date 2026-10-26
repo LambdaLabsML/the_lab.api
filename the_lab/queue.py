@@ -173,6 +173,8 @@ class Allocator:
         not enough free units exist. Honors the resource's max_parallel_jobs
         (refuses if the resource already has that many holders).
         """
+        if type(count) is not int or count < 1:
+            raise ValueError("reservation count must be a positive integer")
         with self._lock:
             held_on_resource = [
                 a for a in self._allocations.values() if a["resource"] == resource.name
@@ -242,6 +244,31 @@ class Allocator:
 # ---------------------------------------------------------------------------
 # Matching
 # ---------------------------------------------------------------------------
+
+def validate_requirements(requirements: object) -> dict:
+    """Validate API or persisted per-experiment scheduling requirements.
+
+    Zero is the documented legacy spelling of the pool default. Allocation
+    itself always receives a resolved, strictly positive integer count.
+    """
+    if requirements is None:
+        return {}
+    if not isinstance(requirements, dict):
+        raise ValueError("requirements must be an object")
+    unknown = set(requirements) - {"units", "kind", "tags"}
+    if unknown:
+        raise ValueError(f"unsupported requirements keys: {sorted(unknown)}; use units for a GPU count")
+    units = requirements.get("units")
+    if units is not None and (type(units) is not int or units < 0):
+        raise ValueError("requirements.units must be a nonnegative integer; omit it or use 0 for the pool default")
+    kind = requirements.get("kind")
+    if kind is not None and kind not in ("gpu", "cpu", "none", "any"):
+        raise ValueError("requirements.kind must be gpu, cpu, none, or any")
+    tags = requirements.get("tags")
+    if tags is not None and (not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)):
+        raise ValueError("requirements.tags must be a list of strings")
+    return dict(requirements)
+
 
 def match_resource(
     resources: list[Resource],

@@ -170,6 +170,12 @@ def reject_runtime_meta_keys(meta: dict | None, *, where: str = "meta") -> None:
     """
     if not meta:
         return
+    if "requirements" in meta:
+        from .queue import validate_requirements
+        try:
+            validate_requirements(meta["requirements"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     if "slurm_options" in meta:
         from .executors.allocation import validate_slurm_options
         try:

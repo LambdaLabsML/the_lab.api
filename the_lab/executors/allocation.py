@@ -62,6 +62,9 @@ def slurm_executor_config(resource, meta: dict, assigned: list[int] | None = Non
         config["ntasks"] = 1
     _validate_executor_config(config)
     if assigned is not None:
+        if (not assigned or any(type(unit) is not int or not 0 <= unit < resource.capacity for unit in assigned)
+                or len(set(assigned)) != len(assigned)):
+            raise ValueError("Slurm allocation needs distinct reserved units within the resource capacity")
         if resource.unit_kind == "gpu":
             config["gpus"] = len(assigned)
         elif resource.unit_kind == "cpu":

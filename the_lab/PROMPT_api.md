@@ -84,6 +84,15 @@ When documenting findings, always note what each tag represents (e.g., "table-he
 
 ### Script contract
 
+**GPU counts are per experiment.** On a shared GPU pool, pass
+`requirements={"kind":"gpu","units":1,"tags":["shared-gpu"]}` when creating
+an experiment; change `units` to `8` for all eight GPUs. The same object is
+accepted as `meta.requirements` for batch entries and clone overrides. Omit
+`units` (or legacy `0`) to use the pool default. Counts must be integers; use
+`units`, not `gpus`. The allocator waits for the full reservation, and Slurm
+receives `--gres=gpu:<reserved count>`; do not set `CUDA_VISIBLE_DEVICES`
+yourself for Slurm jobs. Existing pool tags and unit kinds must match.
+
 Scripts must print `{"metrics": {...}}` as their **last stdout line** (or omit for setup tasks). Optional extras:
 - `$THE_LAB_PROGRESS` — write progress JSON for live monitoring
 - `$THE_LAB_METRICS` — append JSONL for per-step training curves

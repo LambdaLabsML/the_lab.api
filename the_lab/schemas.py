@@ -47,12 +47,14 @@ class AdoptRequest(BaseModel):
 
 
 class ResourceRequirements(BaseModel):
-    units: int | None = None      # None → use the matched resource's default
+    model_config = ConfigDict(extra="forbid")
+    units: int | None = Field(default=None, ge=0, strict=True,
+        description="Units reserved for this experiment, e.g. 1 or 8 GPUs when kind='gpu'. Omit (or legacy 0) to use the pool's default. Must be an integer, not a boolean.")
     # kind: "gpu" | "cpu" | "none" | "any" (or None) — None/any matches any
     # resource. Most experiments don't need to pin to a specific kind; vLLM
     # client experiments in particular share a host-side server and just
     # consume queue width.
-    kind: str | None = None
+    kind: Literal["gpu", "cpu", "none", "any"] | None = None
     tags: list[str] = []
 
 

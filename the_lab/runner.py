@@ -23,7 +23,7 @@ from .git_ops import (
     resolve_branch_commit,
 )
 from . import jsonio
-from .queue import Allocator, load_config, match_resource
+from .queue import Allocator, load_config, match_resource, validate_requirements
 from .sandbox import (
     build_sandbox_command,
     gpu_host_state,
@@ -554,7 +554,14 @@ class ExperimentRunner:
                 continue
 
             # Pick a resource matching requirements.
-            req = dict(qm.get("requirements") or {})
+            try:
+                req = validate_requirements(qm.get("requirements"))
+            except ValueError as exc:
+                self._store.update_experiment(
+                    label, status="failed", error=str(exc), status_msg=f"error: {exc}",
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                )
+                continue
             resource = match_resource(resources, req)
             if resource is None:
                 continue

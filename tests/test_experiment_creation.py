@@ -70,6 +70,23 @@ class ExperimentCreationValidationTests(unittest.TestCase):
         label = resp.json()["label"]
         self.assertEqual(self.store.get_experiment(label)["meta"], {"lr": 0.01})
 
+    def test_create_preserves_different_gpu_counts_in_one_pool(self):
+        for count in (1, 8):
+            response = self.client.post(f"/api/v1/ideas/{self.idea_id}/experiments", json={
+                "description": f"Use {count} GPUs", "requirements": {
+                    "kind": "gpu", "units": count, "tags": ["shared-gpu"]},
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            saved = self.store.get_experiment(response.json()["label"])
+            self.assertEqual(saved["meta"]["requirements"]["units"], count)
+
+    def test_create_rejects_invalid_gpu_counts_in_requirements_and_raw_meta(self):
+        for requirements in ({"units": -1}, {"units": True}, {"units": 1.5}, {"units": "8"}, {"gpus": 8}):
+            for body in ({"requirements": requirements}, {"meta": {"requirements": requirements}}):
+                with self.subTest(body=body):
+                    response = self.client.post(f"/api/v1/ideas/{self.idea_id}/experiments", json={"description": "Invalid", **body})
+                    self.assertEqual(response.status_code, 422, response.text)
+
     def test_batch_rejects_lab_written_runtime_key_in_entry_meta(self):
         resp = self.client.post(f"/api/v1/ideas/{self.idea_id}/experiments/batch", json={
             "metas": [{"meta": {"lr": 0.01}}, {"meta": {"slurm_job_id": "123"}}],
