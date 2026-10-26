@@ -12,10 +12,11 @@
 //   - mentions one of the names set in this browser (messagesMyNames), since
 //     agents address the human by name inside thread posts ("→ David 5843").
 // Agent chatter, broadcasts, and other humans' messages never count. The
-// newest 200 messages are inspected; websocket events reconcile that window.
+// server resolves personal notifications over the archive; only compact recent
+// previews cross the network. Websocket events reconcile this bounded feed.
 
 import { effect, signal } from "@preact/signals";
-import { listMessagesPage } from "./api";
+import { getDashboardMessageNotifications } from "./api";
 import { messagesMyNames, messagesReadByMe, myName } from "./settings";
 import { humanIdForName } from "../lib/identity";
 import { subscribeWsEvents } from "./ws";
@@ -25,12 +26,6 @@ import type { MessageEntry } from "../lib/types";
 // so ids collected under the old rule are dropped.
 const PENDING_KEY = "the-lab:messagesUnreadPending.v2";
 const MINE_KEY = "the-lab:messagesSentHere";
-const HIGH_WATER_KEY = "the-lab:messagesUnreadHighWater";
-const BACKFILL_KEY = "the-lab:messagesUnreadBackfill";
-const PAGE_LIMIT = 200;
-const MAX_RECONCILE_PAGES = 4;
-
-interface Backfill { targetId: number; offset: number; newestId: number }
 
 function load<T>(key: string, fallback: T): T {
   try {
@@ -45,14 +40,14 @@ function save(key: string, value: unknown): void {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* unavailable storage */ }
 }
 
-let highWaterId = load<number>(HIGH_WATER_KEY, 0);
-let backfill = load<Backfill | null>(BACKFILL_KEY, null);
 // Messages sent from THIS browser (ids from the POST responses).
 const sentHere = new Set<number>(load<number[]>(MINE_KEY, []));
-// Keep qualifying ids after they leave the newest-200 API window.  The read
+// Keep the server-resolved personal ids across archive boundaries. The read
 // map remains the source of truth, so toggling a message back to unread works.
 const pendingUnreadIds = new Set<number>(load<number[]>(PENDING_KEY, []));
 let messages: MessageEntry[] = [];
+let resolvedIdentity = "";
+const identityKey = () => `${myName.value}\n${messagesMyNames.value}`;
 /** Recent message bodies shared with the personal sidebar feed. */
 export const notificationMessages = signal<MessageEntry[]>([]);
 
@@ -116,6 +111,7 @@ function myNamesRe(): RegExp | null {
  *  count — see isMine. */
 export function isAddressedToMe(m: MessageEntry, { names = true }: { names?: boolean } = {}): boolean {
   if (isMine(m)) return false;
+  if (resolvedIdentity === identityKey() && m.addressed_to_me != null) return m.addressed_to_me;
   if (isDirectToDashboardUser(m)) return true;
   if (isReplyToMine(m)) return true;
   if (!names) return false;
@@ -180,35 +176,6 @@ function recompute(): void {
   messagesUnreadAnyCount.value = messages.filter((m) => countsAsNew(m) && !read[String(m.id)]).length;
 }
 
-// ``names``: name mentions qualify only in the newest window, not in the
-// first-visit history backfill (a long-running lab mentions you by name
-// hundreds of times; direct messages and replies to you always count).
-function qualify(batch: MessageEntry[], names = true): void {
-  let pendingChanged = false;
-  for (const m of batch) {
-    if (isAddressedToMe(m, { names }) && !pendingUnreadIds.has(m.id)) {
-      pendingUnreadIds.add(m.id);
-      pendingChanged = true;
-    }
-  }
-  if (pendingChanged) save(PENDING_KEY, [...pendingUnreadIds]);
-}
-
-/** ``newest``: this batch is the newest page (the window "Read all", thread
- *  reads and name changes work on); backfill pages only qualify. */
-function ingest(next: MessageEntry[], newestPage = true): void {
-  if (newestPage) { messages = next; notificationMessages.value = next; }
-  const newest = next.reduce((max, m) => Math.max(max, m.id), 0);
-  if (newest > latestMessageId.value) latestMessageId.value = newest;
-  // First visit: everything already there is history, not "new".
-  if (anyBaselineId == null && newestPage) {
-    anyBaselineId = newest;
-    save(ANY_BASELINE_KEY, anyBaselineId);
-  }
-  qualify(next, newestPage);
-  recompute();
-}
-
 // Changing your name or aliases re-evaluates the loaded window: drop what no
 // longer matches, add the new matches.
 let lastNames: string | null = null;
@@ -217,10 +184,11 @@ effect(() => {
   if (lastNames === null) { lastNames = names; return; }
   if (names === lastNames) return;
   lastNames = names;
-  for (const m of messages) if (!isAddressedToMe(m)) pendingUnreadIds.delete(m.id);
+  pendingUnreadIds.clear();
+  for (const m of messages) if (isAddressedToMe(m)) pendingUnreadIds.add(m.id);
   save(PENDING_KEY, [...pendingUnreadIds]);
-  qualify(messages);
   recompute();
+  void refreshMessageNotifications();
 });
 
 // Reading the existing signal makes view actions update the rail immediately.
@@ -229,81 +197,39 @@ effect(recompute);
 let stop: (() => void) | null = null;
 let refreshTimer: number | null = null;
 let reconcileTimer: number | null = null;
-let backfillTimer: number | null = null;
 let refreshing = false;
+let refreshPending = false;
 
 export async function refreshMessageNotifications(): Promise<void> {
   if (document.visibilityState === "hidden") {
     return;
   }
-  if (refreshing) return;
+  if (refreshing) { refreshPending = true; return; }
   refreshing = true;
+  const identity = identityKey();
   try {
-    const first = await listMessagesPage(PAGE_LIMIT);
-    const firstSnapshot = highWaterId === 0;
-    ingest(first.messages);
-
-    // A burst larger than the newest page can push messages out before this
-    // refresh sees them.  Walk back only to the last known newest id, four
-    // pages per turn; if necessary, continue in a later task so one socket
-    // event never turns into an unbounded archive fetch.
-    const previousHighWater = highWaterId;
-    const newestId = first.messages.reduce((max, m) => Math.max(max, m.id), 0);
-    if (!backfill && firstSnapshot && first.total > first.messages.length) {
-      // Messages addressed to this user from before the newest page are still
-      // meaningful on a first visit ("Read all" clears them).
-      backfill = { targetId: 0, offset: PAGE_LIMIT, newestId };
-      save(BACKFILL_KEY, backfill);
-    } else if (!backfill && previousHighWater > 0 && first.messages.length && first.messages[first.messages.length - 1].id > previousHighWater) {
-      backfill = { targetId: previousHighWater, offset: PAGE_LIMIT, newestId };
-      // Persist the recovery cursor before making further requests: a reload
-      // must never advance the high-water mark past an unseen gap.
-      save(BACKFILL_KEY, backfill);
+    const result = await getDashboardMessageNotifications(
+      messagesMyNames.value.split(/[,;]/).map(name => name.trim()).filter(Boolean),
+      dashboardSentMessageIds(),
+    );
+    if (identity !== identityKey()) { refreshPending = true; return; }
+    resolvedIdentity = identity;
+    messages = result.messages;
+    notificationMessages.value = result.messages;
+    pendingUnreadIds.clear();
+    for (const id of result.personal_ids) pendingUnreadIds.add(id);
+    save(PENDING_KEY, [...pendingUnreadIds]);
+    latestMessageId.value = result.latest_id;
+    if (anyBaselineId == null) {
+      anyBaselineId = result.latest_id;
+      save(ANY_BASELINE_KEY, anyBaselineId);
     }
-    if (backfill) {
-      // Offset pagination shifts under a new burst.  Restart this bounded
-      // recovery from page two against the new snapshot rather than trusting
-      // an arbitrary overlap, which could otherwise skip a large gap.
-      if (backfill.newestId !== newestId) {
-        backfill.offset = PAGE_LIMIT;
-        backfill.newestId = newestId;
-        save(BACKFILL_KEY, backfill);
-      }
-      let pages = 0;
-      let reached = false;
-      while (pages < MAX_RECONCILE_PAGES && !reached) {
-        const page = await listMessagesPage(PAGE_LIMIT, backfill.offset);
-        if (!page.messages.length) { reached = true; break; }
-        ingest(page.messages, false);
-        reached = page.messages.some((m) => m.id <= backfill!.targetId);
-        backfill.offset += page.messages.length;
-        pages += 1;
-        if (page.messages.length < PAGE_LIMIT) reached = true;
-      }
-      if (reached) {
-        backfill = null;
-        save(BACKFILL_KEY, null);
-        if (newestId > highWaterId) {
-          highWaterId = newestId;
-          save(HIGH_WATER_KEY, highWaterId);
-        }
-      } else {
-        save(BACKFILL_KEY, backfill);
-        if (backfillTimer == null) {
-          backfillTimer = window.setTimeout(() => {
-            backfillTimer = null;
-            void refreshMessageNotifications();
-          }, 500);
-        }
-      }
-    } else if (newestId > highWaterId) {
-      highWaterId = newestId;
-      save(HIGH_WATER_KEY, highWaterId);
-    }
+    recompute();
   } catch {
-    // A badge must not turn into a false zero during a transient API outage.
+    // Keep the last successful badge/feed during a transient API outage.
   } finally {
     refreshing = false;
+    if (refreshPending) { refreshPending = false; void refreshMessageNotifications(); }
   }
 }
 
@@ -338,10 +264,8 @@ export function startMessageNotifications(): () => void {
     document.removeEventListener("visibilitychange", onVisibility);
     if (refreshTimer != null) window.clearTimeout(refreshTimer);
     if (reconcileTimer != null) window.clearInterval(reconcileTimer);
-    if (backfillTimer != null) window.clearTimeout(backfillTimer);
     refreshTimer = null;
     reconcileTimer = null;
-    backfillTimer = null;
     stop = null;
   };
   return stop;

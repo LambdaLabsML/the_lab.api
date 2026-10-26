@@ -20,3 +20,4 @@ export function toggleSavedConversation(id: number, messageId?: number) {
 export const inboxQuery = signal("");
 export const inboxStatus = signal<"all" | "open" | "closed">("all");
 export const inboxSender = signal("");
+export const repliesUnreadOnly = useSetting("repliesUnreadOnly", true);

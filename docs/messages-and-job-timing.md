@@ -1,5 +1,29 @@
 # Notifications, message claims, and job timing
 
+## Dashboard message loading
+
+The dashboard uses `POST /api/v1/dashboard/message-notifications` for its global
+badges and personal sidebar feed. This dashboard/admin-only, read-only endpoint
+accepts `as_user`, `aliases`, and `sent_ids`, like the inbox. It returns personal
+message IDs resolved across the archive, the latest message ID, and compact
+previews of the newest 200 messages plus six recent personal messages. It never
+marks agent messages delivered or read. Browser read flags still determine which
+personal IDs are unread. Name mentions use the full server-side message body,
+even when the mention falls outside the preview.
+
+Browsers no longer download successive full-message archive pages to compute
+badges. The thread list enriches only the requested page with previews, idea
+references, and participants. Conversation pages request 30 messages at a time;
+live arrivals fetch only messages newer than the loaded window. Older messages
+and filtered context remain available through the existing paging controls.
+
+Recently visited conversation windows are cached in memory (at most eight views
+and approximately 2 MB), separated by identity and audience, and revalidated when
+opened. Obsolete conversation/search requests are cancelled; background inbox
+refreshes are serialized. Message Markdown is memoized, and full bodies beneath
+summaries are rendered when expanded. Deploy the backend and rebuilt dashboard
+together: the compact notification endpoint is required by the new client.
+
 ## Bounded notifications
 
 Unidentified/dashboard requests do not receive historical agent notifications.

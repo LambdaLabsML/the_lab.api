@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { getDashboardInbox } from "../state/api";
-import { inboxView, inboxUnreadCount, savedConversations, savedConversationFocus, inboxQuery, inboxStatus, inboxSender } from "../state/inbox";
+import { inboxView, inboxUnreadCount, savedConversations, savedConversationFocus, inboxQuery, inboxStatus, inboxSender, repliesUnreadOnly } from "../state/inbox";
 import { dashboardSentMessageIds, messagesUnreadCount, markMessagesReadByMe } from "../state/messages";
 import { focusMessageId } from "../state/agent-activity";
 import { messagesReadByMe, messagesMyNames, myName } from "../state/settings";
@@ -32,7 +32,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata }
 }) {
   const [rows, setRows] = useState<InboxThread[]>([]);
   const [replies, setReplies] = useState<InboxReply[]>([]);
-  const [unreadOnly, setUnreadOnly] = useState(true);
+  const unreadOnly = repliesUnreadOnly.value;
   // Replies marked read this session stay listed so they can be re-marked.
   const touched = useRef(new Set<number>());
   const [counts, setCounts] = useState<DashboardInboxPage["counts"]>({for_you: 0, mine: 0, all: 0, saved: 0, replies: 0});
@@ -51,11 +51,12 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata }
   const request = useRef(0);
   const alive = useRef(true);
   const busy = useRef(false);
+  const controller = useRef<AbortController | null>(null);
+  const refreshPending = useRef(false);
   const nextRef = useRef<number | null>(null);
   const snapshot = useRef<Parameters<typeof getDashboardInbox>[0] | null>(null);
-  const rowCount = useRef(0);
+  const pagesLoaded = useRef(0);
   const initialReadEffect = useRef(true);
-  rowCount.current = rows.length;
   const view = inboxView.value;
   const read = messagesReadByMe.value;
   const aliases = messagesMyNames.value;
@@ -64,17 +65,19 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata }
   const savedFocus = savedConversationFocus.value;
   const badgeCount = inboxUnreadCount.value ?? messagesUnreadCount.value;
   snapshot.current = {
-    view, q: query, status, sender, aliases: aliases.split(/[,;]/).map(s => s.trim()).filter(Boolean),
+    view, unread_only: view === "replies" && unreadOnly, q: query, status, sender, aliases: aliases.split(/[,;]/).map(s => s.trim()).filter(Boolean),
     sent_ids: dashboardSentMessageIds(), read_ids: Object.keys(read).filter(id => read[id]).map(Number),
     saved_threads: saved, saved_focus: savedFocus,
   };
   const load = useCallback(async (append = false, replace = false) => {
-    if (!snapshot.current || (append && (busy.current || nextRef.current == null))) return;
+    if (!snapshot.current || (append && nextRef.current == null)) return;
+    if (busy.current) { if (!append) refreshPending.current = true; return; }
     const token = ++request.current;
+    const abort = new AbortController(); controller.current = abort;
     busy.current = true; setLoading(true); setError(null);
     const body = { ...snapshot.current, sent_ids: dashboardSentMessageIds(), ...(append ? { before_id: nextRef.current! } : {}) };
     try {
-      const page = await getDashboardInbox(body);
+      const page = await getDashboardInbox(body, abort.signal);
       if (!alive.current || token !== request.current) return;
       // A refreshed first page updates loaded rows without deleting older
       // pages. Their query/identity is unchanged; filtering resets separately.
@@ -101,26 +104,31 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata }
       onMetadata(page.threads);
       setCounts(page.counts); inboxUnreadCount.value = page.counts.for_you;
       setTotal(page.total);
-      if (append || replace || rowCount.current <= 30) {
+      if (append || replace || pagesLoaded.current <= 1) {
         setNext(page.next_before_id); nextRef.current = page.next_before_id;
       }
+      pagesLoaded.current = append ? pagesLoaded.current + 1 : Math.max(1, pagesLoaded.current);
     } catch (e) {
-      if (alive.current && token === request.current) setError(e instanceof Error ? e.message : String(e));
+      if (!abort.signal.aborted && alive.current && token === request.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (alive.current && token === request.current) { busy.current = false; setLoading(false); }
+      if (alive.current && token === request.current) {
+        busy.current = false; setLoading(false); controller.current = null;
+        if (refreshPending.current) { refreshPending.current = false; void load(); }
+      }
     }
   }, []);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; request.current++; }; }, []);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; request.current++; controller.current?.abort(); }; }, []);
   // Query and identity changes reset the cursor. Read-state updates refresh
   // counts without scrolling the list back to the top.
   useEffect(() => {
-    request.current++; busy.current = false; nextRef.current = null;
+    controller.current?.abort(); refreshPending.current = false;
+    request.current++; busy.current = false; nextRef.current = null; pagesLoaded.current = 0;
     setRows([]); setReplies([]); setNext(null);
     if (list.current) list.current.scrollTop = 0;
     const timer = setTimeout(() => { void load(false, true); }, query ? 250 : 0);
     return () => clearTimeout(timer);
-  }, [view, query, status, sender, name, aliases]);
-  useEffect(() => { if (initialReadEffect.current) { initialReadEffect.current = false; return; } const timer = setTimeout(() => { void load(); }, 150); return () => clearTimeout(timer); }, [read, saved, savedFocus]);
+  }, [view, query, status, sender, name, aliases, unreadOnly]);
+  useEffect(() => { if (initialReadEffect.current) { initialReadEffect.current = false; return; } const timer = setTimeout(() => { void load(); }, 600); return () => clearTimeout(timer); }, [read, saved, savedFocus]);
   useEffect(() => {
     const refresh = () => { void load(); };
     const showPersonal = () => {
@@ -132,7 +140,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata }
     window.addEventListener("the-lab:show-inbox", showPersonal);
     return () => { window.removeEventListener("the-lab:refresh-inbox", refresh); window.removeEventListener("the-lab:show-inbox", showPersonal); };
   }, []);
-  useLiveRefresh(["message_received", "thread_changed"], () => load(), 30_000);
+  useLiveRefresh(["message_received", "thread_changed"], () => load(), 60_000);
   useEffect(() => {
     const node = sentinel.current;
     if (!node || loading || error || next == null) return;
@@ -163,7 +171,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata }
     </div>
     {editingName && <form class="inbox-name-form" onSubmit={e => { e.preventDefault(); myName.value = nameDraft.trim(); setEditingName(false); }}><label>Your name<input autoFocus value={nameDraft} onInput={e => setNameDraft(e.currentTarget.value)} /></label><button class="ui-btn">Save</button></form>}
     {!name && <p class="inbox-identity-note">Set your name to include conversations from your other browsers.</p>}
-    <div class="inbox-description">{view === "replies" ? <span class="inbox-replies-head">{badgeCount} unread {badgeCount === 1 ? "reply" : "replies"} for you<label class="inbox-unread-only"><input type="checkbox" checked={unreadOnly} onChange={e => { setUnreadOnly(e.currentTarget.checked); touched.current.clear(); }} /> unread only</label></span> : view === "for_you" ? `${badgeCount} unread ${badgeCount === 1 ? "reply or message" : "replies and messages"} for you` : `${labels[view]} · ${total}`}</div>
+    <div class="inbox-description">{view === "replies" ? <span class="inbox-replies-head">{badgeCount} unread {badgeCount === 1 ? "reply" : "replies"} for you<span class="inbox-reply-filter" role="group" aria-label="Replies shown">{([false, true] as const).map(only => <button type="button" class={`ui-btn${unreadOnly === only ? " is-active" : ""}`} aria-pressed={unreadOnly === only} onClick={() => { touched.current.clear(); repliesUnreadOnly.value = only; }}>{only ? "Unread" : "All"}</button>)}</span></span> : view === "for_you" ? `${badgeCount} unread ${badgeCount === 1 ? "reply or message" : "replies and messages"} for you` : `${labels[view]} · ${total}`}</div>
     <div ref={list} class="inbox-list" role="tabpanel" aria-label={labels[view]}>
       {error && <div class="inbox-error" role="alert">{error}<button class="ui-btn" onClick={() => load()}>Retry</button></div>}
       {view === "replies" && shownReplies.map(r => {

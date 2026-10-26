@@ -78,6 +78,22 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.query(view="replies", before_id=3)["replies"]], [2])
         self.assertEqual([r["id"] for r in self.query(view="replies", q="seed")["replies"]], [3])
 
+    def test_unread_replies_filter_runs_before_pagination_and_search(self):
+        self.seed([self.msg(1, "user:david", text="Question")] +
+                  [self.msg(i, thread=1, reply=1, text=f"Answer {i}") for i in range(2, 32)])
+        read = set(range(5, 32))
+        unread = self.query(view="replies", unread_only=True, read_ids=read, limit=2)
+        self.assertEqual([r["id"] for r in unread["replies"]], [4, 3])
+        self.assertEqual(unread["total"], 3)
+        self.assertEqual(unread["next_before_id"], 3)
+        older = self.query(view="replies", unread_only=True, read_ids=read, limit=2, before_id=3)
+        self.assertEqual([r["id"] for r in older["replies"]], [2])
+        self.assertIsNone(older["next_before_id"])
+        all_replies = self.query(view="replies", unread_only=False, read_ids=read, limit=2)
+        self.assertEqual([r["id"] for r in all_replies["replies"]], [31, 30])
+        self.assertEqual(all_replies["total"], 30)
+        self.assertEqual(self.query(view="replies", unread_only=True, read_ids=read, q="Answer 3")["total"], 1)
+
     def test_inbox_aggregates_ideas_and_participants_across_old_replies(self):
         root = self.msg(1, "user:david", text="Compare idea/123 and #124; thread #999 is unrelated")
         old = self.msg(2, "agent:a", to="agent:b", thread=1, text="exp/125.2 and 126.1; loss 0.25; message #888")
@@ -86,6 +102,38 @@ class DashboardInboxTests(unittest.TestCase):
         row = self.query(view="all")["threads"][0]
         self.assertEqual(row["idea_ids"], [126, 125, 128, 127, 124, 123])
         self.assertEqual(row["participants"], ["user:david", "a", "b"])
+
+    def test_small_pages_only_scan_idea_references_in_returned_threads(self):
+        self.seed([self.msg(i, text=f"Compare idea/{i + 1000}") for i in range(1, 101)])
+        with patch.object(messages.re, "finditer", wraps=messages.re.finditer) as scan:
+            result = self.query(view="all", limit=2)
+        self.assertEqual(result["total"], 100)
+        self.assertEqual([row["id"] for row in result["threads"]], [100, 99])
+        self.assertEqual([row["idea_ids"] for row in result["threads"]], [[1100], [1099]])
+        self.assertEqual(scan.call_count, 2, "off-page message bodies must not be scanned for idea chips")
+        older = self.query(view="all", limit=2, before_id=result["next_before_id"])
+        self.assertEqual([row["id"] for row in older["threads"]], [98, 97])
+
+    def test_notification_feed_resolves_old_replies_without_transferring_archive_bodies(self):
+        rows = [self.msg(1, "user:david", text="An old question"),
+                self.msg(2, thread=1, reply=1, text="x" * 10_000),
+                self.msg(3, text="x" * 10_000 + " @David please review")]
+        rows += [self.msg(i, text="Worker status " + "z" * 10_000) for i in range(4, 1004)]
+        self.seed(rows)
+        result = messages.dashboard_notifications(self.repo, viewer="user:david", aliases=["David"], sent_ids=set())
+        self.assertEqual(result["personal_ids"], [2, 3])
+        self.assertEqual(result["latest_id"], 1003)
+        self.assertLessEqual(len(result["messages"]), 206)
+        entries = {m["id"]: m for m in result["messages"]}
+        self.assertIn(1, entries)
+        self.assertTrue(entries[3]["addressed_to_me"], "mentions beyond the preview still notify")
+        self.assertFalse(entries[1]["addressed_to_me"])
+        self.assertTrue(all(len(m["text"]) <= 241 for m in result["messages"]))
+        self.assertLess(len(json.dumps(result)), 150_000)
+        self.assertEqual(messages.get_message(self.repo, 2)["read_by"], [])
+        self.assertEqual(messages.get_message(self.repo, 2)["delivered_to"], [])
+        other = messages.dashboard_notifications(self.repo, viewer="user:alex", aliases=[], sent_ids=set())
+        self.assertEqual(other["personal_ids"], [])
 
     def test_read_and_saved_are_independent_and_do_not_change_agent_acknowledgements(self):
         self.seed([self.msg(1, "user:david", text="Question"), self.msg(2, to="thread:1", thread=1, reply=1)])
@@ -212,6 +260,13 @@ class DashboardInboxTests(unittest.TestCase):
         app.include_router(routes.router)
         with patch.object(routes, "REPO_DIR", self.repo), TestClient(app) as client:
             source = {"X-The-Lab-Source": "dashboard"}
+            endpoint = "/api/v1/dashboard/message-notifications"
+            self.assertEqual(client.post(endpoint, json={}).status_code, 403)
+            self.assertEqual(client.post(endpoint, headers={**source, "X-Test-Tier": "experiment"}, json={}).status_code, 403)
+            self.assertEqual(client.post(endpoint, headers={**source, "X-Agent-Id": "worker"}, json={}).status_code, 403)
+            feed = client.post(endpoint, headers=source, json={"as_user": "david"})
+            self.assertEqual(feed.status_code, 200)
+            self.assertEqual(feed.json()["personal_ids"], [2])
             self.assertEqual(client.post("/api/v1/dashboard/inbox", json={}).status_code, 403)
             self.assertEqual(client.post("/api/v1/dashboard/inbox", headers={**source, "X-Test-Tier": "experiment"}, json={}).status_code, 403)
             with patch.object(routes.agents_mod, "lookup_agent", return_value={}):

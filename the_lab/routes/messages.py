@@ -757,6 +757,19 @@ def create_thread(req: ThreadCreateRequest, request: Request, view: Literal["ful
     return {"thread": {key: meta[key] for key in ("id", "title", "status") if key in meta}, "message": _message_ack(out["message"]), **{key: out[key] for key in ("warnings", "hints") if key in out}} if view == "ack" else out
 
 
+@router.post("/api/v1/dashboard/message-notifications")
+def dashboard_message_notifications(req: DashboardInboxQuery, request: Request):
+    """Compact global badges/feed, resolved over the full archive on the server."""
+    agent_id, _ = _resolve_sender(request)
+    if not _is_dashboard_user_sender(request, agent_id) or not _is_operator(request):
+        raise HTTPException(403, "personal notifications are dashboard/operator-only")
+    try:
+        viewer = _as_user(request, agent_id, req.as_user)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return messages_mod.dashboard_notifications(
+        REPO_DIR, viewer=viewer, aliases=req.aliases, sent_ids=set(req.sent_ids),
+    )
 
 
 @router.post("/api/v1/dashboard/inbox")
@@ -777,7 +790,7 @@ def dashboard_inbox(req: DashboardInboxQuery, request: Request):
         REPO_DIR, viewer=viewer, aliases=req.aliases, sent_ids=set(req.sent_ids),
         read_ids=set(req.read_ids), saved_threads=set(req.saved_threads), view=req.view,
         q=req.q, status=req.status, sender=req.sender, before_id=req.before_id, limit=req.limit,
-        saved_focus=req.saved_focus,
+        saved_focus=req.saved_focus, unread_only=req.unread_only,
     )
 
 

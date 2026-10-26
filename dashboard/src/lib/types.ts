@@ -225,6 +225,8 @@ export interface PromptMeta {
 }
 
 export interface MessageEntry {
+  /** Server-resolved personal addressing on compact notification previews. */
+  addressed_to_me?: boolean;
   claim?: { message_id: number; owner: string; status: "active" | "completed"; claimed_at: string; expires_at: string | null; result_message_id?: number | null };
   id: number;
   from_agent: string | null;

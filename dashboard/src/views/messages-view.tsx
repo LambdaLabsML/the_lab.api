@@ -1,3 +1,5 @@
+import { memo } from "preact/compat";
+import { MessageWindowCache } from "../lib/message-window-cache";
 import { threadLocation } from "../state/navigation";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
@@ -7,7 +9,6 @@ import {
   getThreadContext,
   type ThreadGap,
   listAgents,
-  listMessagesPage,
   sendMessage,
   updateThread,
 } from "../state/api";
@@ -96,11 +97,29 @@ function MessageReferences({ message }: { message: MessageEntry }) {
   );
 }
 
+// Read flags and composer keystrokes should not reparse every message's Markdown.
+// Full bodies behind a summary are parsed only when the reader expands them.
+const MessageBody = memo(function MessageBody({ message }: { message: MessageEntry }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div class="thread-message-body">
+      {message.tldr ? (
+        <>
+          <div class="thread-message-tldr"><RichText text={stripRouting(message.tldr)} /></div>
+          <details class="thread-message-full" onToggle={event => setExpanded(event.currentTarget.open)}>
+            <summary>Full message</summary>
+            {expanded && <RichText text={stripRouting(message.text)} />}
+          </details>
+        </>
+      ) : <RichText text={stripRouting(message.text)} />}
+      <MessageReferences message={message} />
+    </div>
+  );
+});
+
 export function MessagesView() {
-  const [agents, setAgents] = useState<AgentEntry[]>([]),
-    [messages, setMessages] = useState<MessageEntry[]>([]);
-  const [loaded, setLoaded] = useState(false),
-    [error, setError] = useState<string | null>(null);
+  const [agents, setAgents] = useState<AgentEntry[]>([]);
+  const [error, setError] = useState<string | null>(null);
   const [pendingFocus, setPendingFocus] = useState<number | null>(null);
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   // Phones: the reply form stays a one-line "Reply…" until focused.
@@ -170,7 +189,7 @@ export function MessagesView() {
   const setReadByMe = (ids: number[], read: boolean) =>
     markMessagesReadByMe(ids, read);
   // Distinct colours for every agent in view (registry in lib/colors).
-  registerAgents([...agents.map((a) => a.agent_id), ...messages.map((m) => m.from_agent)]);
+  registerAgents([...agents.map((a) => a.agent_id), ...threadMessages.map((m) => m.from_agent)]);
   const roles = useMemo(
     () => [...new Set(agents.map((a) => a.role).filter(Boolean))].sort(),
     [agents],
@@ -199,48 +218,51 @@ export function MessagesView() {
   const addressedToMe = (m: MessageEntry) => personalUnreadIds.has(m.id) || isAddressedToMe(m);
   const isRead = (m: MessageEntry) => isSentHere(m) || readByMe(m.id) || !(addressedToMe(m) || countsAsNew(m));
 
-  async function refresh() {
+  const threadRequest = useRef<AbortController | null>(null);
+  const currentMessages = useRef(threadMessages);
+  currentMessages.current = threadMessages;
+  type Window = { messages: MessageEntry[]; gaps: ThreadGap[]; total: number; before: number | null; after: number | null };
+  const windows = useRef(new MessageWindowCache<Window>());
+  const windowKey = (id: number) => JSON.stringify([id, conversationAudience.value, myName.value, dashboardSentMessageIds()]);
+
+  async function refreshAgents() {
     try {
-      const [a, m] = await Promise.all([
-        listAgents().catch(() => []),
-        listMessagesPage(200),
-      ]);
-      if (!cancelled.current) {
-        setAgents(a);
-        setMessages((old) => [...new Map([...old, ...m.messages].map((item) => [item.id, item])).values()]);
-        setError(null);
-        setLoaded(true);
-        const selected = selectedThreadRef.current;
-        if (selected != null && afterRef.current == null) void loadThread(selected);
-      }
-    } catch (e) {
-      if (!cancelled.current) {
-        setError(e instanceof Error ? e.message : String(e));
-        setLoaded(true);
-      }
-    }
+      const agents = await listAgents();
+      if (!cancelled.current) setAgents(agents);
+    } catch { /* Conversation loading is independent of the agent picker. */ }
+  }
+  async function refresh() {
+    const selected = selectedThreadRef.current;
+    // Never compete with navigation or paging on a slow connection.
+    if (selected != null && afterRef.current == null && !threadRequest.current)
+      await loadThread(selected, 0, true, "newer");
   }
   async function loadThread(id: number, _offset = 0, append = false, direction: "older" | "newer" = "older") {
     const request = ++requestNumber.current;
+    threadRequest.current?.abort();
+    const controller = new AbortController();
+    threadRequest.current = controller;
     setThreadLoading(true);
     setThreadError(null);
     try {
-      const cursor = append ? direction === "older" ? { before_id: beforeRef.current ?? undefined } : { after_id: afterRef.current ?? undefined }
+      const cursor = append ? direction === "older" ? { before_id: beforeRef.current ?? undefined } : { after_id: afterRef.current ?? currentMessages.current[currentMessages.current.length - 1]?.id }
         : anchorRef.current != null ? { around_id: anchorRef.current } : {};
-      const page = await getThreadConversation(id, cursor, conversationAudience.value, dashboardSentMessageIds());
+      const page = await getThreadConversation(id, cursor, conversationAudience.value, dashboardSentMessageIds(), controller.signal);
       if (
         !cancelled.current &&
         request === requestNumber.current &&
         selectedThreadRef.current === id
       ) {
         const pageIds = new Set(page.messages.map(message => message.id));
-        setContextGaps(previous => [...previous.filter(gap => !pageIds.has(gap.after_id ?? -1) && !pageIds.has(gap.before_id ?? -1)), ...(page.gaps ?? [])]);
+        setContextGaps(previous => [...new Map([...previous.filter(gap => !pageIds.has(gap.after_id ?? -1) && !pageIds.has(gap.before_id ?? -1)), ...(page.gaps ?? [])].map(gap => [gapKey(gap), gap])).values()]);
         setThreadTotal(page.total);
         setThreadMeta(old => new Map(old).set(id, page));
-        if (!append || direction === "older") { beforeRef.current = page.next_before_id ?? null; setHasBefore(beforeRef.current != null); }
-        if (!append || direction === "newer") { afterRef.current = page.next_after_id ?? null; setHasAfter(afterRef.current != null); }
+        const keepsOlder = !append && currentMessages.current[0]?.id < page.messages[0]?.id
+          && threadKey(currentMessages.current[0]) === id;
+        if ((!append && !keepsOlder) || (append && direction === "older" && page.messages.length)) { beforeRef.current = page.next_before_id ?? null; setHasBefore(beforeRef.current != null); }
+        if (!append || (direction === "newer" && page.messages.length)) { afterRef.current = page.next_after_id ?? null; setHasAfter(afterRef.current != null); }
         anchorRef.current = null;
-        setThreadMessages((old) =>
+        if (page.messages.length) setThreadMessages((old) =>
           [
             ...new Map(
               [...old.filter((m) => threadKey(m) === id), ...page.messages].map((m) => [
@@ -265,9 +287,10 @@ export function MessagesView() {
         }
       }
     } catch (e) {
-      if (!cancelled.current && request === requestNumber.current && selectedThreadRef.current === id)
+      if (!controller.signal.aborted && !cancelled.current && request === requestNumber.current && selectedThreadRef.current === id)
         setThreadError(e instanceof Error ? e.message : String(e));
     } finally {
+      if (threadRequest.current === controller) threadRequest.current = null;
       if (!cancelled.current && request === requestNumber.current)
         setThreadLoading(false);
     }
@@ -309,25 +332,60 @@ export function MessagesView() {
       {contextErrors[key] && <span class="thread-context-error" role="alert">{contextErrors[key]}</span>}
     </li>;
   }
-  useLiveRefresh(["message_received", "agent_changed", "thread_changed", "message_claim_changed"], refresh, 30_000);
+  const forSelectedThread = (event: { type: string; [key: string]: unknown }) => event.thread_id == null || event.thread_id === selectedThreadRef.current;
+  useLiveRefresh(["message_received"], refresh, 60_000, forSelectedThread);
+  useLiveRefresh(["agent_changed"], refreshAgents, 120_000);
+  // Changes to older claims or thread metadata require a fresh window, but
+  // ordinary message arrivals only fetch messages after the newest loaded id.
+  useLiveRefresh(["thread_changed", "message_claim_changed"], () => {
+    const id = selectedThreadRef.current;
+    if (id != null && !threadRequest.current) void loadThread(id);
+  }, 120_000, forSelectedThread);
   useEffect(() => {
     cancelled.current = false;
-    refresh();
+    void refreshAgents();
     return () => {
       cancelled.current = true;
+      threadRequest.current?.abort();
     };
   }, []);
+  const identity = myName.value;
   useEffect(() => {
     contextGeneration.current++; setContextGaps([]); setContextBusy({}); setContextErrors({}); contextScrollTop.current = null;
+    threadRequest.current?.abort();
+    requestNumber.current++;
+    threadRequest.current = null;
+    beforeRef.current = afterRef.current = null;
+    setHasBefore(false); setHasAfter(false); setThreadError(null); setThreadLoading(false);
     if (selectedThread != null) {
       setReplyText(replyDrafts.current.get(selectedThread) || "");
       setReplyTldr(replyTldrDrafts.current.get(selectedThread) || "");
       replyTargetThreadRef.current = null;
-      setThreadMessages([]);
-      setThreadTotal(0);
-      loadThread(selectedThread);
-    } else setThreadMessages([]);
-  }, [selectedThread, inPerspective, conversationAudience.value]);
+      const cached = windows.current.get(windowKey(selectedThread));
+      anchorRef.current ??= threadLocation.value.message;
+      const anchor = anchorRef.current;
+      if (cached && (anchor == null || cached.messages.some(message => message.id === anchor))) {
+        setThreadMessages(cached.messages);
+        currentMessages.current = cached.messages;
+        setContextGaps(cached.gaps); setThreadTotal(cached.total);
+        beforeRef.current = cached.before; afterRef.current = cached.after;
+        setHasBefore(cached.before != null); setHasAfter(cached.after != null);
+      } else {
+        setThreadMessages([]); currentMessages.current = [];
+        setThreadTotal(0);
+      }
+      // Cached content is immediately readable while the selected window is
+      // revalidated. Never cache errors or replace the page with a spinner.
+      void loadThread(selectedThread);
+    } else { setThreadMessages([]); currentMessages.current = []; }
+  }, [selectedThread, inPerspective, conversationAudience.value, identity]);
+  useEffect(() => {
+    if (selectedThread == null || !threadMessages.length || threadMessages.some(message => threadKey(message) !== selectedThread)) return;
+    windows.current.set(windowKey(selectedThread), {
+      messages: threadMessages, gaps: contextGaps, total: threadTotal,
+      before: beforeRef.current, after: afterRef.current,
+    });
+  }, [threadMessages, contextGaps, threadTotal]);
 
   const focusId = focusMessageId.value;
   useLayoutEffect(() => {
@@ -354,7 +412,14 @@ export function MessagesView() {
     scrollSnapshot.current = { thread: selectedThread, first, last, height: list.scrollHeight, top: list.scrollTop };
   }, [selectedThread, threadMessages, pendingFocus, focusId]);
   useEffect(() => {
-    if (focusId == null || !loaded) return;
+    if (focusId == null) return;
+    if (selectedThread != null && threadLocation.value.message === focusId) {
+      // The URL already names the thread: its anchored request is sufficient.
+      focusMessageId.value = null;
+      lastFocusedMessage.current = focusId;
+      setPendingFocus(focusId);
+      return;
+    }
     const focus = (message: MessageEntry) => {
       if (cancelled.current || focusMessageId.value !== focusId) return;
       focusMessageId.value = null;
@@ -366,16 +431,16 @@ export function MessagesView() {
       const keepInUrl = () => setUrlMessage(message.id);
       window.setTimeout(keepInUrl, 0);  // after the thread switch resets it
       if (selectedThreadRef.current === threadKey(message)) {
-        setThreadMessages([]); void loadThread(threadKey(message));
+        if (!currentMessages.current.some(item => item.id === message.id)) void loadThread(threadKey(message));
       } else setSelectedThread(threadKey(message));
     };
-    const found = messages.find((m) => m.id === focusId);
+    const found = threadMessages.find((m) => m.id === focusId);
     if (found) focus(found);
     else
       getMessage(focusId)
         .then(focus)
         .catch((e) => { if (!cancelled.current) setError(String(e)); });
-  }, [focusId, loaded, messages]);
+  }, [focusId]);
   useEffect(() => {
     if (pendingFocus == null || threadLoading || threadError || !threadMessages.length || threadKey(threadMessages[0]) !== selectedThread) return;
     const element = document.getElementById(`thread-message-${pendingFocus}`);
@@ -554,7 +619,9 @@ export function MessagesView() {
     anchorRef.current = thread.focus.id;
     lastFocusedMessage.current = thread.focus.id;
     setPendingFocus(thread.focus.id);
-    if (selectedThreadRef.current === thread.id) { setThreadMessages([]); void loadThread(thread.id); }
+    if (selectedThreadRef.current === thread.id) {
+      if (!currentMessages.current.some(message => message.id === thread.focus.id)) void loadThread(thread.id);
+    }
     else setSelectedThread(thread.id);
     setUrlMessage(thread.focus.id);
   }
@@ -828,18 +895,7 @@ export function MessagesView() {
                         />
                       )}
                     </div>
-                    <div class="thread-message-body">
-                      {m.tldr ? (
-                        <>
-                          <div class="thread-message-tldr"><RichText text={stripRouting(m.tldr)} /></div>
-                          <details class="thread-message-full">
-                            <summary>Full message</summary>
-                            <RichText text={stripRouting(m.text)} />
-                          </details>
-                        </>
-                      ) : <RichText text={stripRouting(m.text)} />}
-                      <MessageReferences message={m} />
-                    </div>
+                    <MessageBody message={m} />
                   </li>,
                 ])}
                 {contextGaps.filter(gap => gap.before_id == null).map(renderGap)}

@@ -1176,23 +1176,7 @@ def list_threads(
     return out[offset: offset + limit], len(out)
 
 
-def dashboard_inbox(
-    repo_dir: Path, *, viewer: str | None, aliases: list[str], sent_ids: set[int],
-    read_ids: set[int], saved_threads: set[int], view: str = "for_you", q: str = "",
-    status: str = "all", sender: str = "", before_id: int | None = None, limit: int = 30,
-    saved_focus: dict[str, int] | None = None,
-) -> dict:
-    """Distinct dashboard threads, indexed over the entire archive in one pass.
-
-    This is an operator view; callers must enforce dashboard/admin access.
-    Anonymous human messages belong to this browser only when in sent_ids.
-    Reading here never changes agent delivery or read state.
-    """
-    with _lock:
-        data = _read(repo_dir)
-        messages = list(data["messages"])
-        metadata = dict(data["threads"])
-    by_id = {m["id"]: m for m in messages}
+def _dashboard_addressing(messages: list[dict], viewer: str | None, aliases: list[str], sent_ids: set[int]):
     mine = {m["id"] for m in messages if m["id"] in sent_ids
             or (viewer and m.get("from_agent") == viewer)}
     names = [name.strip() for name in aliases if len(name.strip()) >= 2]
@@ -1207,6 +1191,52 @@ def dashboard_inbox(
         if m.get("in_reply_to") in mine:
             return True
         return bool(mention and mention.search(f"{m.get('tldr') or ''} {m.get('text') or ''}"))
+
+    return mine, addressed
+
+
+def dashboard_notifications(repo_dir: Path, *, viewer: str | None, aliases: list[str], sent_ids: set[int]) -> dict:
+    """Resolve personal notifications on the server, without shipping the archive.
+
+    Compact recent entries preserve the global activity badge. Six personal
+    entries keep questions/replies visible even behind a busy agent discussion.
+    No agent delivery/read acknowledgements are changed.
+    """
+    with _lock:
+        messages = list(_read(repo_dir)["messages"])
+    mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids)
+    personal_ids = {m["id"] for m in messages if addressed(m)}
+    ordered = sorted(messages, key=lambda m: m["id"], reverse=True)
+    personal = [m for m in ordered if m["id"] in mine or m["id"] in personal_ids][:6]
+    recent = {m["id"]: m for m in [*ordered[:200], *personal]}
+    def compact(m):
+        preview = _preview(m, 240)
+        return {**_compact_entry(m), "text": preview, "tldr": None,
+                "thread_id": thread_key(m), "in_reply_to": m.get("in_reply_to"),
+                "read_by": [], "addressed_to_me": m["id"] in personal_ids}
+    return {"messages": [compact(m) for m in recent.values()],
+            "personal_ids": sorted(personal_ids),
+            "latest_id": ordered[0]["id"] if ordered else 0}
+
+
+def dashboard_inbox(
+    repo_dir: Path, *, viewer: str | None, aliases: list[str], sent_ids: set[int],
+    read_ids: set[int], saved_threads: set[int], view: str = "for_you", q: str = "",
+    status: str = "all", sender: str = "", before_id: int | None = None, limit: int = 30,
+    saved_focus: dict[str, int] | None = None, unread_only: bool = False,
+) -> dict:
+    """Distinct dashboard threads, indexed over the entire archive in one pass.
+
+    This is an operator view; callers must enforce dashboard/admin access.
+    Anonymous human messages belong to this browser only when in sent_ids.
+    Reading here never changes agent delivery or read state.
+    """
+    with _lock:
+        data = _read(repo_dir)
+        messages = list(data["messages"])
+        metadata = dict(data["threads"])
+    by_id = {m["id"]: m for m in messages}
+    mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids)
 
     def preview(m: dict | None) -> dict | None:
         if m is None:
@@ -1267,6 +1297,56 @@ def dashboard_inbox(
         question = parent if parent and parent["id"] in mine else next(
             (m for m in reversed(own) if m["id"] < focus["id"]), None)
         last = group[-1]
+        rows.append({"id": tid, "cursor_id": last["id"], "_meta": meta,
+                     "_own": own, "_unread": unread, "_focus": focus,
+                     "_question": question, "_saved": is_saved})
+    if view == "replies":
+        # Slack-style "replies": each message addressed to the viewer (a reply
+        # to one of their messages, sent to them, or naming them), newest
+        # first, read ones included and flagged so they can be re-marked.
+        personal = [m for m in messages if addressed(m)]
+        if unread_only:
+            personal = [m for m in personal if m["id"] not in read_ids]
+        if terms:
+            personal = [m for m in personal if all(term in
+                f"{titles.get(thread_key(m), '')} {m.get('tldr') or ''} {m.get('text') or ''}".lower()
+                for term in terms)]
+        personal.sort(key=lambda m: m["id"], reverse=True)
+        total = len(personal)
+        counts["replies"] = counts["for_you"]
+        if before_id is not None:
+            personal = [m for m in personal if m["id"] < before_id]
+        page = personal[:limit]
+        items = []
+        for m in page:
+            parent = by_id.get(m.get("in_reply_to"))
+            items.append({**preview(m), "read": m["id"] in read_ids,
+                          "thread_title": titles.get(thread_key(m), ""),
+                          "question": preview(parent) if parent and parent["id"] in mine else None})
+        return {"threads": [], "replies": items, "total": total, "counts": counts,
+                "next_before_id": page[-1]["id"] if len(personal) > limit and page else None}
+    rows.sort(key=lambda row: row["cursor_id"], reverse=True)
+    total = len(rows)
+    if before_id is not None:
+        rows = [row for row in rows if row["cursor_id"] < before_id]
+    page = rows[:limit]
+    # Only enrich the requested page: scanning references and message bodies
+    # for every matching thread made a small inbox page cost an archive scan.
+    for item in page:
+        group = sorted(groups[item["id"]], key=lambda m: m["id"])
+        meta = item.pop("_meta")
+        own, unread = item.pop("_own"), item.pop("_unread")
+        focus, question, is_saved = item.pop("_focus"), item.pop("_question"), item.pop("_saved")
+        last = group[-1]
+        item.update(_public_meta(meta, agent_id=viewer))
+        item.update({
+            "message_count": len(group), "my_message_count": len(own), "last_activity": last.get("created_at"),
+            "cursor_id": last["id"], "latest": preview(last), "focus": preview(focus),
+            "question": preview(question), "latest_mine": preview(own[-1] if own else None),
+            "unread_for_me": len(unread), "unread_ids": [m["id"] for m in unread], "saved": is_saved,
+            "you_posted_last": last["id"] in mine,
+        })
+
         idea_ids = {}
         def add_idea(ident):
             idea_ids.pop(ident, None)
@@ -1295,45 +1375,8 @@ def dashboard_inbox(
             recipient = message.get("to") or ""
             if is_human(recipient) or recipient.startswith("agent:"):
                 add_participant(recipient)
-        item = _public_meta(meta, agent_id=viewer)
-        item.update({
-            "idea_ids": list(reversed(idea_ids)),
-            "participants": sorted(participants, key=lambda identity: (not is_human(identity), identity)),
-            "message_count": len(group), "my_message_count": len(own), "last_activity": last.get("created_at"),
-            "cursor_id": last["id"], "latest": preview(last), "focus": preview(focus),
-            "question": preview(question), "latest_mine": preview(own[-1] if own else None),
-            "unread_for_me": len(unread), "unread_ids": [m["id"] for m in unread], "saved": is_saved,
-            "you_posted_last": last["id"] in mine,
-        })
-        rows.append(item)
-    if view == "replies":
-        # Slack-style "replies": each message addressed to the viewer (a reply
-        # to one of their messages, sent to them, or naming them), newest
-        # first, read ones included and flagged so they can be re-marked.
-        personal = [m for m in messages if addressed(m)]
-        if terms:
-            personal = [m for m in personal if all(term in
-                f"{titles.get(thread_key(m), '')} {m.get('tldr') or ''} {m.get('text') or ''}".lower()
-                for term in terms)]
-        personal.sort(key=lambda m: m["id"], reverse=True)
-        total = len(personal)
-        counts["replies"] = counts["for_you"]
-        if before_id is not None:
-            personal = [m for m in personal if m["id"] < before_id]
-        page = personal[:limit]
-        items = []
-        for m in page:
-            parent = by_id.get(m.get("in_reply_to"))
-            items.append({**preview(m), "read": m["id"] in read_ids,
-                          "thread_title": titles.get(thread_key(m), ""),
-                          "question": preview(parent) if parent and parent["id"] in mine else None})
-        return {"threads": [], "replies": items, "total": total, "counts": counts,
-                "next_before_id": page[-1]["id"] if len(personal) > limit and page else None}
-    rows.sort(key=lambda row: row["cursor_id"], reverse=True)
-    total = len(rows)
-    if before_id is not None:
-        rows = [row for row in rows if row["cursor_id"] < before_id]
-    page = rows[:limit]
+        item["idea_ids"] = list(reversed(idea_ids))
+        item["participants"] = sorted(participants, key=lambda identity: (not is_human(identity), identity))
     return {"threads": page, "total": total, "counts": counts,
             "next_before_id": page[-1]["cursor_id"] if len(rows) > limit and page else None}
 

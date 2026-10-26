@@ -1,4 +1,5 @@
 /* Personal inbox: visible destinations, readable previews, one scroll surface. */
+.inbox-reply-filter { display: inline-flex; gap: 4px; margin-left: auto; flex-shrink: 0; }
 .nav-rail-item { position: relative; display: flex; min-width: 0; }
 .nav-rail-item > .nav-rail-btn { width: 100%; }
 .nav-rail-item > .nav-rail-unread { border: 0; cursor: pointer; z-index: 1; font: inherit; font-size: var(--text-xs); }

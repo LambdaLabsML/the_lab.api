@@ -44,3 +44,9 @@ Markdown, text/JSON/logs, images, sandboxed HTML, PDFs and media. Text previews
 read at most 512 kB; Download retrieves the complete file. The file browser has
 a reloadable `/ideas/<id>/experiments/<label>/files` URL. It is read-only and
 rejects path traversal and symlinks outside the experiment's published files.
+
+## Replies
+
+Replies has persistent **All / Unread** buttons. Unread filtering happens on
+the server before pagination and search results are returned, so older unread
+replies are not hidden behind pages of read replies.

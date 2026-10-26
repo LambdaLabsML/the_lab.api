@@ -412,6 +412,7 @@ class DashboardInboxQuery(BaseModel):
     saved_threads: list[int] = Field(default_factory=list)
     saved_focus: dict[str, int] = Field(default_factory=dict)
     view: Literal["for_you", "mine", "all", "saved", "replies"] = "for_you"
+    unread_only: bool = False
     q: str = ""
     status: Literal["all", "open", "closed"] = "all"
     sender: str = ""
