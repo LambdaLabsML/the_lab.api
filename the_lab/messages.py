@@ -181,6 +181,7 @@ def _read(repo_dir: Path) -> dict:
     path = _path(repo_dir)
     if _cache is not None and _cache_path == path:
         return _cache
+    _flush_before_handoff_locked(path)
     if not path.exists():
         data = {"next_id": 1, "messages": []}
     else:
@@ -225,7 +226,7 @@ def _snapshot_locked() -> tuple[Path, str, int] | None:
     return _cache_path, text, _dirty_gen
 
 
-def _persist(snapshot: tuple[Path, str, int] | None) -> None:
+def _persist(snapshot: tuple[Path, str, int] | None, *, check_parent: bool = True) -> None:
     global _flushed_gen
     if snapshot is None:
         return
@@ -233,15 +234,49 @@ def _persist(snapshot: tuple[Path, str, int] | None) -> None:
     with _flush_io_lock:
         if gen <= _flushed_gen:
             return  # a newer snapshot already reached disk
+        if check_parent:
+            try:
+                path.parent.stat()
+            except FileNotFoundError:
+                # _path created this parent before the snapshot. A removed
+                # workspace has been abandoned; delayed flushes must not
+                # recreate it. Other I/O errors keep the generation dirty.
+                _flushed_gen = gen
+                return
         jsonio.write_text_atomic(path, text)
         _flushed_gen = gen
+
+
+def _flush_before_handoff_locked(path: Path) -> None:
+    """Persist the outgoing slot before eviction. Call while holding _lock.
+
+    Only a workspace switch incurs I/O here. Keeping _lock until persistence
+    succeeds protects the old authoritative dict if the write fails. All
+    callers acquire locks in _lock -> _flush_io_lock order; _persist never
+    acquires _lock, including when an older timer snapshot is still in flight.
+    """
+    if _cache_path != path and _dirty_gen != _flushed_gen:
+        _persist(_snapshot_locked())
+
+
+def _timer_flush(timer: threading.Timer) -> None:
+    """A canceled or already-replaced timer cannot consume a newer timer."""
+    global _flush_timer
+    with _lock:
+        if _flush_timer is not timer:
+            return
+        _flush_timer = None
+        snap = _snapshot_locked() if _dirty_gen != _flushed_gen else None
+    _persist(snap)
 
 
 def flush() -> None:
     """Write pending message state to disk now (timer, shutdown, tests)."""
     global _flush_timer
     with _lock:
-        _flush_timer = None
+        if _flush_timer is not None:
+            _flush_timer.cancel()
+            _flush_timer = None
         snap = _snapshot_locked() if _dirty_gen != _flushed_gen else None
     _persist(snap)
 
@@ -252,16 +287,19 @@ atexit.register(flush)
 def _write(repo_dir: Path, data: dict) -> None:
     """Adopt *data* as the cache and schedule persistence. Call while holding _lock."""
     global _cache, _cache_path, _dirty_gen, _flush_timer
-    _cache, _cache_path = data, _path(repo_dir)
+    path = _path(repo_dir)
+    _flush_before_handoff_locked(path)
+    _cache, _cache_path = data, path
     _dirty_gen += 1
     if _WRITE_DELAY <= 0:
-        _persist(_snapshot_locked())
+        _persist(_snapshot_locked(), check_parent=False)
         return
     if _flush_timer is None:
-        _flush_timer = threading.Timer(_WRITE_DELAY, flush)
-        _flush_timer.daemon = True
-        _flush_timer.name = "messages-flush"
-        _flush_timer.start()
+        timer = threading.Timer(_WRITE_DELAY, lambda: _timer_flush(timer))
+        timer.daemon = True
+        timer.name = "messages-flush"
+        _flush_timer = timer
+        timer.start()
 
 
 def _validate_to(to: str) -> None:
