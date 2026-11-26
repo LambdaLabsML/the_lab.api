@@ -52,6 +52,13 @@ router = APIRouter(route_class=ClientViewRoute, prefix="/api/v1")
 
 # --- Ideas ---
 
+def _parent_idea(idea_id: int) -> dict:
+    idea = bindings.store.get_idea(idea_id)
+    if idea is None:
+        raise HTTPException(404, f"parent idea {idea_id} not found")
+    return idea
+
+
 def _new_idea_response(idea: dict, similar: list, checked_out: bool) -> dict:
     """Slim creation response — just what the agent needs to proceed."""
     idea_id = idea["id"]
@@ -109,9 +116,7 @@ def create_idea(req: NewIdeaRequest, request: Request):
             except (ValueError, IndexError):
                 pass
 
-    for pid in parent_ids:
-        if not bindings.store.get_idea(pid):
-            raise HTTPException(404, f"parent idea {pid} not found")
+    parents = [_parent_idea(pid) for pid in parent_ids]
 
     if req.commit and len(parent_ids) > 1:
         raise HTTPException(400, "commit cannot be combined with multiple parent_ids (a merge requires a worktree)")
@@ -142,10 +147,9 @@ def create_idea(req: NewIdeaRequest, request: Request):
             base = get_default_branch(cwd=cwd)
             create_branch_from(branch_name, base, cwd=cwd)
         elif len(parent_ids) == 1:
-            parent = bindings.store.get_idea(parent_ids[0])
-            create_branch_from(branch_name, parent["branch"], cwd=cwd)
+            create_branch_from(branch_name, parents[0]["branch"], cwd=cwd)
         else:
-            parent_branches = [bindings.store.get_idea(pid)["branch"] for pid in parent_ids]
+            parent_branches = [parent["branch"] for parent in parents]
             # carry=True: stash current changes, create merge branch, pop+commit there
             conflicts = create_branch_from_merge(branch_name, parent_branches, cwd=cwd, carry=True)
             if conflicts is not None:
@@ -423,7 +427,7 @@ def _resolve_suggestion_thread(idea_id: int, request: Request, conclusion: str) 
     tid = idea.get("thread_id")
     if tid is None:
         meta = messages_mod.find_thread_for_idea(bindings.repo_dir, idea_id)
-        tid = meta and meta["id"]
+        tid = meta.get("id") if meta else None
     if tid is None:
         return
     sender, role = _caller_identity(request)
@@ -456,8 +460,7 @@ def suggest_idea(req: SuggestIdeaRequest, request: Request):
         -> {"id": 5, "status": "suggested", "source": "human", "priority": "high", ...}
     """
     for pid in req.parent_ids:
-        if not bindings.store.get_idea(pid):
-            raise HTTPException(404, f"parent idea {pid} not found")
+        _parent_idea(pid)
     resources = [r.model_dump() for r in req.resources] if req.resources else []
     idea = bindings.store.create_idea(
         req.description,
@@ -484,8 +487,8 @@ def _has_output_md(script_relpath: str | None) -> bool:
     )
 
 
-@cached_response(lambda idea_id, notes=None: (idea_id, notes))
-def _get_idea_cacheable(idea_id: int, notes: str | None):
+@cached_response(lambda idea_id, notes: (idea_id, notes))
+def _get_idea_cacheable(idea_id: int, notes: str | None) -> dict | None:
     """Build the cacheable portion of /ideas/{id}: idea metadata + experiments
     + notes. Excludes ``has_output``, which depends on filesystem state that
     isn't tracked by Store._version. Returns None on miss.
@@ -969,8 +972,7 @@ def reparent_idea(idea_id: int, req: ReparentRequest):
     for pid in new_parents:
         if pid == idea_id:
             raise HTTPException(400, "an idea cannot be its own parent")
-        if not bindings.store.get_idea(pid):
-            raise HTTPException(404, f"parent idea {pid} not found")
+        _parent_idea(pid)
     cycle = set(new_parents) & _descendant_ids(idea_id)
     if cycle:
         raise HTTPException(400, f"idea(s) {sorted(cycle)} descend from idea {idea_id}; that would make a cycle")
@@ -994,7 +996,7 @@ def reparent_idea(idea_id: int, req: ReparentRequest):
             )
         default = get_default_branch(cwd=bindings.repo_dir)
         def _branch_of(ids: list[int]) -> str:
-            return bindings.store.get_idea(ids[0])["branch"] if ids else default
+            return _parent_idea(ids[0])["branch"] if ids else default
         onto = _branch_of(new_parents)
         if not branch_exists(onto, cwd=bindings.repo_dir):
             raise HTTPException(400, f"new parent's branch {onto} does not exist")
@@ -1094,10 +1096,10 @@ def adopt_idea(idea_id: int, request: Request, req: AdoptRequest | None = None):
                 base = get_default_branch(cwd=cwd)
                 create_branch_from(branch_name, base, cwd=cwd)
             elif len(parent_ids) == 1:
-                parent = bindings.store.get_idea(parent_ids[0])
+                parent = _parent_idea(parent_ids[0])
                 create_branch_from(branch_name, parent["branch"], cwd=cwd)
             else:
-                parent_branches = [bindings.store.get_idea(pid)["branch"] for pid in parent_ids]
+                parent_branches = [_parent_idea(pid)["branch"] for pid in parent_ids]
                 # carry=True: uncommitted changes land on new branch, not the old one
                 conflicts = create_branch_from_merge(branch_name, parent_branches, cwd=cwd, carry=True)
                 if conflicts is not None:
@@ -1118,9 +1120,9 @@ def adopt_idea(idea_id: int, request: Request, req: AdoptRequest | None = None):
         # Auto-commits or stashes any uncommitted changes on the previous
         # branch, same as POST /ideas/<id>/checkout does.
         checkout_result = checkout_idea(idea_id, cwd=cwd)
-        result = bindings.store.get_idea(idea_id)
-        result["checked_out"] = True
-        result["checkout"] = checkout_result
-        return result
+        adopted = bindings.store.get_idea(idea_id)
+        if adopted is None:
+            raise HTTPException(404, "idea not found")
+        return {**adopted, "checked_out": True, "checkout": checkout_result}
     except GitError as e:
         raise HTTPException(500, sanitize_error(e))

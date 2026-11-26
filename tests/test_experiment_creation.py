@@ -265,6 +265,23 @@ class CloneExperimentTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 404)
 
 
+def test_adoption_keeps_checkout_metadata_out_of_stored_idea(tmp_path):
+    _init_git_repo(tmp_path)
+    store = Store(tmp_path)
+    suggestion = store.create_idea("A suggestion", [], "", status="suggested")
+    store.save_idea(suggestion)
+    app = FastAPI()
+    app.include_router(ideas.router)
+    with bindings.override(store=store, repo_dir=tmp_path), TestClient(app) as client:
+        response = client.post(f"/api/v1/ideas/{suggestion['id']}/adopt")
+    assert response.status_code == 200, response.text
+    assert response.json()["checked_out"]
+    adopted = store.get_idea(suggestion["id"])
+    assert adopted["status"] == "active"
+    assert "checkout" not in adopted
+    assert "checked_out" not in adopted
+
+
 class CreateIdeaCommitPinningTests(unittest.TestCase):
     """create_idea(commit=...) points the branch without any checkout."""
 
