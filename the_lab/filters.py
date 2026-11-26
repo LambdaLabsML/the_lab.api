@@ -82,10 +82,10 @@ def _tokenize(text: str) -> list[_Tok]:
     i = 0
     while i < len(text):
         m = _TOKEN_RE.match(text, i)
-        if not m:
+        if m is None or m.lastgroup is None:
             raise FilterError(f"unexpected character {text[i]!r}", i)
         kind = m.lastgroup
-        val = m.group(kind)
+        val = m.group()
         if kind == "str":
             val = re.sub(r"\\(.)", r"\1", val[1:-1])
         elif kind == "word" and val.lower() in _KEYWORDS:
@@ -197,15 +197,15 @@ class _Parser:
             return ("cmp", field, nxt.value, self.value())
         raise FilterError(f"expected an operator after {t.value!r}, got {nxt.value or 'end of expression'!r}", nxt.pos)
 
-    def value(self):
+    def value(self) -> str | bool | None:
         t = self.take()
         if t.kind in ("str", "word"):
             return _literal(t)
         raise FilterError(f"expected a value, got {t.value or 'end of expression'!r}", t.pos)
 
-    def value_list(self) -> list:
+    def value_list(self) -> list[str | bool | None]:
         self.expect("op", "[")
-        values = []
+        values: list[str | bool | None] = []
         if self.peek().kind == "op" and self.peek().value == "]":
             self.take()
             return values
@@ -231,7 +231,7 @@ def _field(t: _Tok) -> tuple:
         f"description, attempt, runtime, created_at, started_at, finished_at)", t.pos)
 
 
-def _literal(t: _Tok):
+def _literal(t: _Tok) -> str | bool | None:
     if t.kind == "str":
         return t.value
     v = t.value
