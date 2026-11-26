@@ -10,9 +10,14 @@ import time
 from urllib.parse import urlsplit
 from ipaddress import ip_address
 
+from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.websockets import WebSocket
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import RedirectResponse, Response
+from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 
 DEFAULT_CSP = (
@@ -28,11 +33,11 @@ FILE_CSP = (
 )
 
 
-def documentation_response(response):
+def documentation_response(response: HTMLResponse) -> HTMLResponse:
     """Nonce FastAPI's trusted documentation templates, including CDN tags."""
     from starlette.responses import HTMLResponse
     nonce = secrets.token_urlsafe(24)
-    html = response.body.decode('utf-8').replace('<script', f'<script nonce="{nonce}"')
+    html = bytes(response.body).decode('utf-8').replace('<script', f'<script nonce="{nonce}"')
     csp = DEFAULT_CSP.replace("script-src 'self'", f"script-src 'nonce-{nonce}'")
     csp = csp.replace("style-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net")
     return HTMLResponse(html, headers={
@@ -81,12 +86,16 @@ def canonical_origin(value: str) -> str | None:
 
 def configured_origins() -> list[str]:
     values = [v.strip() for v in os.environ.get('THE_LAB_CORS_ORIGINS', '').split(',') if v.strip()]
-    if any(canonical_origin(value) is None for value in values):
-        raise ValueError('THE_LAB_CORS_ORIGINS must contain explicit http(s) origins without paths or wildcards')
-    return [canonical_origin(value) for value in values]
+    origins: list[str] = []
+    for value in values:
+        origin = canonical_origin(value)
+        if origin is None:
+            raise ValueError('THE_LAB_CORS_ORIGINS must contain explicit http(s) origins without paths or wildcards')
+        origins.append(origin)
+    return origins
 
 
-def same_origin(scope) -> bool:
+def same_origin(scope: Scope) -> bool:
     headers = Headers(scope=scope)
     origins = headers.getlist('origin')
     if len(origins) != 1:
@@ -105,7 +114,7 @@ class BrowserSessions:
     cookie = 'the_lab_ws_session'
     lifetime = 3600
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
 
     def issue(self) -> str:
@@ -124,12 +133,12 @@ class BrowserSessions:
         except (ValueError, TypeError):
             return False
 
-    def set_cookie(self, response, request):
+    def set_cookie(self, response: Response, request: Request) -> None:
         response.set_cookie(self.cookie, self.issue(), max_age=self.lifetime,
                             httponly=True, secure=request.url.scheme == 'https',
                             samesite='strict', path='/api/v1')
 
-    def websocket_allowed(self, websocket, *, auth_enabled: bool, expected: str) -> bool:
+    def websocket_allowed(self, websocket: WebSocket, *, auth_enabled: bool, expected: str) -> bool:
         headers = websocket.headers
         # Reject browser handshakes from every foreign origin, including those
         # carrying cached Basic credentials. Native CLI clients omit Origin.
@@ -147,19 +156,19 @@ class BrowserSessions:
 
 class BrowserSecurityMiddleware:
     """Apply security headers even to denials, snapshots and streaming files."""
-    def __init__(self, app, *, https_only: bool | None = None, hsts: bool | None = None):
+    def __init__(self, app: ASGIApp, *, https_only: bool | None = None, hsts: bool | None = None) -> None:
         self.app = app
         self.https_only = os.environ.get('THE_LAB_HTTPS_ONLY') == '1' if https_only is None else https_only
         self.hsts = os.environ.get('THE_LAB_HSTS') == '1' if hsts is None else hsts
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope['type'] == 'websocket' and self.https_only and scope.get('scheme') != 'wss':
             await send({'type': 'websocket.close', 'code': 1008})
             return
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
 
-        async def secured_send(message):
+        async def secured_send(message: Message) -> None:
             if message['type'] == 'http.response.start':
                 headers = MutableHeaders(scope=message)
                 csp = DEFAULT_CSP
@@ -199,7 +208,7 @@ class BrowserSecurityMiddleware:
         await self.app(scope, receive, secured_send)
 
 
-def wrap_browser_security(app):
+def wrap_browser_security(app: ASGIApp) -> ASGIApp:
     """Wrap a raw ASGI application; cross-origin access is opt-in, read-only."""
     app = CORSMiddleware(app, allow_origins=configured_origins(), allow_credentials=False,
                          allow_methods=['GET', 'HEAD', 'OPTIONS'],
@@ -207,7 +216,7 @@ def wrap_browser_security(app):
     return BrowserSecurityMiddleware(app)
 
 
-def install_browser_security(app):
+def install_browser_security(app: FastAPI) -> None:
     app.add_middleware(CORSMiddleware, allow_origins=configured_origins(),
                        allow_credentials=False, allow_methods=['GET', 'HEAD', 'OPTIONS'],
                        allow_headers=['Authorization', 'Content-Type'])

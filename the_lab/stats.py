@@ -15,6 +15,59 @@ import copy
 from . import jsonio
 from collections import defaultdict, deque
 from pathlib import Path
+from typing import Any, TypedDict
+
+
+class _HistoryEntry(TypedDict, total=False):
+    t: str
+    method: str
+    path: str
+    query: str
+    body: str
+    status: int
+    mcp: bool
+    source: str
+
+
+class _TelemetryCell(TypedDict):
+    n: int
+    bytes: int
+    wire: int
+    ms: float
+    header_ms: float
+    max_ms: float
+    max_bytes: int
+    latency: list[int]
+    statuses: dict[str, int]
+
+
+class _TrafficAggregate(_TelemetryCell):
+    endpoint: str
+    source: str
+
+
+class _TrafficEndpoint(TypedDict):
+    endpoint: str
+    source: str
+    calls: int
+    response_bytes: int
+    wire_bytes: int
+    max_response_bytes: int
+    avg_ms: float
+    avg_header_ms: float
+    max_ms: float
+    p50_ms_upper: int | None
+    p95_ms_upper: int | None
+    statuses: dict[str, int]
+
+
+class _ResponseSizeRow(TypedDict):
+    endpoint: str
+    calls: int
+    all_calls: int
+    total_kb: float
+    avg_kb: float
+    max_kb: float
 
 MAX_NGRAM = 5
 
@@ -76,13 +129,13 @@ class ApiStats:
         # Sliding window of recent calls per client for n-gram extraction
         self._history: dict[str, deque[str]] = {}
         # Recent call log (ring buffer)
-        self._recent: deque[dict] = deque(maxlen=MAX_HISTORY)
+        self._recent: deque[_HistoryEntry] = deque(maxlen=MAX_HISTORY)
         # Hourly per-endpoint buckets ("2026-07-02T14" -> {key: count}) so the
         # dashboard can filter statistics to a time period. Pruned to ~14 days.
         self._hourly: dict[str, dict[str, int]] = {}
         # Same idea for response sizes: bucket -> {key: [total_b, count, max_b]}.
-        self._resp_hourly: dict[str, dict[str, list]] = {}
-        self._telemetry: dict[str, dict] = {}
+        self._resp_hourly: dict[str, dict[str, list[int]]] = {}
+        self._telemetry: dict[str, dict[str, _TelemetryCell]] = {}
         self._telemetry_since: str | None = None
         self._last_flush = time.monotonic()
         self._dirty = False
@@ -177,7 +230,7 @@ class ApiStats:
         """Record an API call and update n-gram pattern tracking."""
         key = f"{method} {normalize_path(path)}"
         import datetime as _dt
-        entry = {
+        entry: _HistoryEntry = {
             "t": _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "method": method,
             "path": path,
@@ -244,10 +297,10 @@ class ApiStats:
             self._last_flush = time.monotonic()
             threading.Thread(target=self._flush_quiet, daemon=True, name="api-stats-flush").start()
 
-    def _traffic_stats(self, since_hours, source):
+    def _traffic_stats(self, since_hours: float | None, source: str | None) -> dict[str, Any]:
         import datetime as dt
         cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=since_hours)).isoformat()[:13] if since_hours else ""
-        merged = {}
+        merged: dict[str, _TrafficAggregate] = {}
         with self._lock:
             since = self._telemetry_since
             for hour, cells in self._telemetry.items():
@@ -258,28 +311,34 @@ class ApiStats:
                     if source and kind != source:
                         continue
                     out = merged.setdefault(key, {"endpoint": endpoint, "source": kind, "n": 0, "bytes": 0, "wire": 0, "ms": 0., "header_ms": 0., "max_ms": 0., "max_bytes": 0, "latency": [0] * len(_LATENCY_BOUNDS), "statuses": {}})
-                    for field in ("n", "bytes", "wire", "ms", "header_ms"):
-                        out[field] += cell[field]
-                    for field in ("max_ms", "max_bytes"):
-                        out[field] = max(out[field], cell[field])
+                    out["n"] += cell["n"]
+                    out["bytes"] += cell["bytes"]
+                    out["wire"] += cell["wire"]
+                    out["ms"] += cell["ms"]
+                    out["header_ms"] += cell["header_ms"]
+                    out["max_ms"] = max(out["max_ms"], cell["max_ms"])
+                    out["max_bytes"] = max(out["max_bytes"], cell["max_bytes"])
                     out["latency"] = [a + b for a, b in zip(out["latency"], cell["latency"])]
                     for code, count in cell["statuses"].items():
                         out["statuses"][code] = out["statuses"].get(code, 0) + count
-        sources, statuses, rows = defaultdict(int), defaultdict(int), []
-        for cell in merged.values():
-            n = cell["n"]; sources[cell["source"]] += n
-            def percentile(frac):
+        sources: defaultdict[str, int] = defaultdict(int)
+        statuses: defaultdict[str, int] = defaultdict(int)
+        rows: list[_TrafficEndpoint] = []
+        for aggregate in merged.values():
+            n = aggregate["n"]; sources[aggregate["source"]] += n
+            def percentile(frac: float) -> int | None:
                 count = 0
-                for bound, size in zip(_LATENCY_BOUNDS, cell["latency"]):
+                for bound, size in zip(_LATENCY_BOUNDS, aggregate["latency"]):
                     count += size
                     if count >= n * frac:
                         return bound
-            for code, count in cell["statuses"].items():
+                return None
+            for code, count in aggregate["statuses"].items():
                 statuses[code] += count
-            rows.append({"endpoint": cell["endpoint"], "source": cell["source"], "calls": n,
-                "response_bytes": cell["bytes"], "wire_bytes": cell["wire"], "max_response_bytes": cell["max_bytes"],
-                "avg_ms": round(cell["ms"] / n, 2), "avg_header_ms": round(cell["header_ms"] / n, 2),
-                "max_ms": round(cell["max_ms"], 2), "p50_ms_upper": percentile(.5), "p95_ms_upper": percentile(.95), "statuses": cell["statuses"]})
+            rows.append({"endpoint": aggregate["endpoint"], "source": aggregate["source"], "calls": n,
+                "response_bytes": aggregate["bytes"], "wire_bytes": aggregate["wire"], "max_response_bytes": aggregate["max_bytes"],
+                "avg_ms": round(aggregate["ms"] / n, 2), "avg_header_ms": round(aggregate["header_ms"] / n, 2),
+                "max_ms": round(aggregate["max_ms"], 2), "p50_ms_upper": percentile(.5), "p95_ms_upper": percentile(.95), "statuses": aggregate["statuses"]})
         return {"measured_since": since, "source_counts": dict(sources), "status_counts": dict(statuses),
                 "latency_note": "Percentiles are histogram upper bounds; null means above 120000ms. Durations include long-poll waiting.",
                 "endpoints": sorted(rows, key=lambda row: -row["response_bytes"])}
@@ -307,9 +366,9 @@ class ApiStats:
                 rb_total: dict[str, int] = {}
                 rb_count: dict[str, int] = {}
                 rb_max: dict[str, int] = {}
-                for bucket, per_key in self._resp_hourly.items():
+                for bucket, response_cells in self._resp_hourly.items():
                     if bucket >= cutoff:
-                        for k, cell in per_key.items():
+                        for k, cell in response_cells.items():
                             rb_total[k] = rb_total.get(k, 0) + cell[0]
                             rb_count[k] = rb_count.get(k, 0) + cell[1]
                             if cell[2] > rb_max.get(k, 0):
@@ -332,7 +391,7 @@ class ApiStats:
         # so "calls" here is the *measured* count — otherwise avg x calls would
         # not reconcile with total. all_calls carries the full traffic count
         # (MCP + other non-dashboard requests) for context.
-        size_rows = []
+        size_rows: list[_ResponseSizeRow] = []
         for key in rb_total:
             total_b = rb_total.get(key, 0)
             count   = rb_count.get(key, 0)
@@ -363,7 +422,7 @@ class ApiStats:
         }
         return result
 
-    def get_history(self, limit: int = 50) -> list[dict]:
+    def get_history(self, limit: int = 50) -> list[_HistoryEntry]:
         """Return the most recent API calls (newest first)."""
         return list(reversed(self._recent))[:limit]
 

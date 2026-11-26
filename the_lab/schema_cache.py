@@ -4,24 +4,34 @@ import hashlib
 import json
 import threading
 
-from fastapi import Request, Response
+from fastapi import FastAPI, Request, Response
+from typing import Any, TypedDict
 
 
-def install_schema_cache(app) -> None:
+class _CachedSchema(TypedDict):
+    document: dict[str, Any]
+    raw: bytes
+    gzip: bytes
+    etag: str
+
+
+def install_schema_cache(app: FastAPI) -> None:
     path = app.openapi_url
     if not path:
         return
     app.router.routes[:] = [route for route in app.router.routes if getattr(route, "path", None) != path]
     lock = threading.Lock()
-    cached = {}
+    cached: _CachedSchema | None = None
 
-    def schema(request: Request):
+    def schema(request: Request) -> Response:
+        nonlocal cached
         with lock:
             document = app.openapi()
-            if cached.get("document") is not document:
+            if cached is None or cached["document"] is not document:
                 raw = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
-                cached.update(document=document, raw=raw, gzip=gzip.compress(raw, compresslevel=6, mtime=0),
-                              etag='W/"schema-' + hashlib.blake2b(raw, digest_size=16).hexdigest() + '"')
+                cached = {"document": document, "raw": raw,
+                          "gzip": gzip.compress(raw, compresslevel=6, mtime=0),
+                          "etag": 'W/"schema-' + hashlib.blake2b(raw, digest_size=16).hexdigest() + '"'}
             etag, raw, compressed = cached["etag"], cached["raw"], cached["gzip"]
         headers = {"ETag": etag, "Cache-Control": "private, no-cache", "Vary": "Accept-Encoding, Authorization"}
         if any(tag.strip().removeprefix("W/") in {etag.removeprefix("W/"), "*"}

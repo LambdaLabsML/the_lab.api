@@ -3,6 +3,7 @@ from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers
+from starlette.types import Scope
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -17,7 +18,7 @@ def is_loopback_host(host: str | None) -> bool:
         return False
 
 
-def is_local_operator(scope: dict) -> bool:
+def is_local_operator(scope: Scope) -> bool:
     client = scope.get("client")
     if not client or not is_loopback_host(client[0]):
         return False

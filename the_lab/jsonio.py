@@ -19,16 +19,17 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
 
 
-def read_json(path: Path, default=None):
+def read_json(path: Path, default: Any = None) -> Any:
     """Load JSON from *path*; return *default* if the file is missing."""
     if path.exists():
         return json.loads(path.read_text())
     return {} if default is None else default
 
 
-def write_json(path: Path, data, *, indent: int | None = 2, sort_keys: bool = False,
+def write_json(path: Path, data: object, *, indent: int | None = 2, sort_keys: bool = False,
                fsync: bool = False, mode: int = 0o644) -> None:
     """Atomically write *data* as JSON to *path* (temp file + os.replace).
 

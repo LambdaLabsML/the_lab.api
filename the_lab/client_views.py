@@ -5,6 +5,11 @@ import inspect
 import json
 import re
 from functools import lru_cache, wraps
+from pathlib import Path
+from typing import Any, Callable, Coroutine
+
+from starlette.requests import Request
+from starlette.websockets import WebSocket
 
 from fastapi.routing import APIRoute
 from starlette.responses import Response
@@ -27,7 +32,7 @@ def is_credential_key(key: str) -> bool:
 
 # Keep usage counts such as input_tokens, token_count and token budgets. They
 # describe computation rather than authentication.
-def _secret_assignment(match: re.Match) -> str:
+def _secret_assignment(match: re.Match[str]) -> str:
     key = match.group("key")
     if not is_credential_key(key):
         return match.group(0)
@@ -58,7 +63,7 @@ def redact_text(value: str) -> str:
     return _URL_LOGIN.sub(r"\1[REDACTED]@", value)
 
 
-def client_data(value):
+def client_data(value: Any) -> Any:
     """Copy client data, dropping credential fields recursively.
 
     Never mutate Store records: runners still need their private credentials.
@@ -72,12 +77,12 @@ def client_data(value):
     return value
 
 
-async def send_client_json(websocket, payload) -> None:
+async def send_client_json(websocket: WebSocket, payload: Any) -> None:
     """Publish a private-client frame without changing internal event records."""
     await websocket.send_json(client_data(payload))
 
 
-def _client_result(result):
+def _client_result(result: Any) -> Any:
     if not isinstance(result, Response):
         return client_data(result)
     # Only buffered responses: leave streaming/file/range responses intact.
@@ -104,18 +109,20 @@ class ClientViewRoute(APIRoute):
     Streaming responses retain their streaming behavior. Explicit buffered
     JSON responses share the same boundary as ordinary dict return values.
     """
-    def get_route_handler(self):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         call = self.dependant.call
         if call is not None and not getattr(call, "_client_view", False):
             if inspect.iscoroutinefunction(call):
                 @wraps(call)
-                async def wrapped(*args, **kwargs):
+                async def async_wrapped(*args: Any, **kwargs: Any) -> Any:
                     return _client_result(await call(*args, **kwargs))
+                wrapped: Callable[..., Any] = async_wrapped
             else:
                 @wraps(call)
-                def wrapped(*args, **kwargs):
+                def sync_wrapped(*args: Any, **kwargs: Any) -> Any:
                     return _client_result(call(*args, **kwargs))
-            wrapped._client_view = True
+                wrapped = sync_wrapped
+            setattr(wrapped, "_client_view", True)
             self.dependant.call = wrapped
         return super().get_route_handler()
 
@@ -181,6 +188,6 @@ def _json_file_contains_credentials(path: str, mtime_ns: int, ctime_ns: int, siz
     return in_string
 
 
-def json_file_contains_credentials(path) -> bool:
+def json_file_contains_credentials(path: Path) -> bool:
     stat = path.stat()
     return _json_file_contains_credentials(str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)

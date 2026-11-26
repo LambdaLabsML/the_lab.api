@@ -17,8 +17,26 @@ import stat
 import threading
 import time
 from pathlib import Path
+from typing import Any, Iterable, Iterator, TypedDict
 
 from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+
+class PublicMetric(TypedDict):
+    number: int
+    count: int
+    points: list[float]
+    min: float | None
+    max: float | None
+
+
+class PublicSummary(TypedDict):
+    ideas: int
+    experiments: int
+    statuses: dict[str, int]
+    metrics: list[PublicMetric]
+    truncated: bool
 
 _STATUSES = ("pending", "queued", "running", "completed", "failed", "cancelled")
 _MAX_RECORD_BYTES = 1_048_576
@@ -33,7 +51,7 @@ def _identifier(name: str) -> bool:
     return bool(re.fullmatch(r"[1-9][0-9]{0,9}", name)) and int(name) <= _MAX_ID
 
 
-def _read_record(path: Path, budget: list[int]) -> dict | None:
+def _read_record(path: Path, budget: list[int]) -> dict[str, Any] | None:
     """Read only a bounded regular file; never follow a file symlink."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -54,7 +72,7 @@ def _read_record(path: Path, budget: list[int]) -> dict | None:
         return None
 
 
-def _children(path: Path):
+def _children(path: Path) -> Iterator[os.DirEntry[str]]:
     try:
         # scandir remains bounded in memory even for an oversized directory.
         with os.scandir(path) as entries:
@@ -65,7 +83,7 @@ def _children(path: Path):
         return
 
 
-def _finite_number(value):
+def _finite_number(value: Any) -> float | None:
     if type(value) not in (int, float):
         return None
     try:
@@ -75,7 +93,7 @@ def _finite_number(value):
     return number if math.isfinite(number) and abs(number) <= 1e100 else None
 
 
-def _projection(repo: Path, metric_keys: tuple[str, ...]) -> dict:
+def _projection(repo: Path, metric_keys: tuple[str, ...]) -> PublicSummary:
     counts = {status: 0 for status in _STATUSES}
     counts["other"] = 0
     values: list[list[float]] = [[] for _ in metric_keys]
@@ -85,6 +103,7 @@ def _projection(repo: Path, metric_keys: tuple[str, ...]) -> dict:
     truncated = False
     root = repo / ".the_lab" / "experiments"
     # Reject static symlinked storage roots as well as symlinked records.
+    entries: Iterable[os.DirEntry[str]]
     if (repo / ".the_lab").is_symlink() or root.is_symlink():
         entries = ()
     else:
@@ -133,7 +152,7 @@ def _projection(repo: Path, metric_keys: tuple[str, ...]) -> dict:
                         values[index].append(number)
         if truncated:
             break
-    series = []
+    series: list[PublicMetric] = []
     for index, numbers in enumerate(values):
         # Sort by value to avoid exposing private execution chronology. Each
         # point is a numeric quantile, with a fixed maximum response size.
@@ -151,17 +170,17 @@ def _projection(repo: Path, metric_keys: tuple[str, ...]) -> dict:
 class PublicDemo:
     """Exact ASGI route table with no fallback to the private application."""
 
-    def __init__(self, repo: Path, metric_keys: tuple[str, ...], username: str, password: str):
+    def __init__(self, repo: Path, metric_keys: tuple[str, ...], username: str, password: str) -> None:
         self.repo = repo
         self.metric_keys = metric_keys
         self._auth = base64.b64encode(f"{username}:{password}".encode()) if username and password else None
         self._partial_auth = bool(username) != bool(password)
-        self._cache = None
+        self._cache: PublicSummary | None = None
         self._cache_at = 0.0
         self._lock = threading.Lock()
         self._page = Path(__file__).with_name("public_demo.html").read_text(encoding="utf-8")
 
-    def summary(self):
+    def summary(self) -> PublicSummary:
         with self._lock:
             now = time.monotonic()
             if self._cache is None or now - self._cache_at >= 15:
@@ -169,7 +188,7 @@ class PublicDemo:
                 self._cache_at = now
             return self._cache
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             while True:
                 event = await receive()
@@ -186,6 +205,7 @@ class PublicDemo:
         headers = dict(scope.get("headers", ()))
         auth = headers.get(b"authorization", b"")
         scheme, _, credential = auth.partition(b" ")
+        response: Response
         if self._partial_auth:
             response = JSONResponse({"detail": "Authentication is not configured completely"}, status_code=503)
         elif self._auth and not (scheme.lower() == b"basic" and secrets.compare_digest(credential, self._auth)):
@@ -220,7 +240,7 @@ class PublicDemo:
         await response(scope, receive, send)
 
 
-def create_public_demo(repo: Path):
+def create_public_demo(repo: Path) -> ASGIApp:
     # Source metric names stay private; the UI uses generated Metric 1 labels.
     keys = tuple(dict.fromkeys(key.strip() for key in os.environ.get("THE_LAB_PUBLIC_METRICS", "").split(",")
                               if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", key.strip())))[:8]
