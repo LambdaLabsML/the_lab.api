@@ -24,6 +24,13 @@ import sys
 import threading
 import urllib.request
 import urllib.parse
+from typing import Any, TypedDict
+
+
+class _SchemaCache(TypedDict, total=False):
+    url: str
+    etag: str | None
+    spec: dict[str, Any]
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -171,7 +178,7 @@ INCLUDE = {
 
 # ── OpenAPI parsing ───────────────────────────────────────────────────────────
 
-_COMPACT_DEFAULTS = {
+_COMPACT_DEFAULTS: dict[str, dict[str, str | int]] = {
     "get_experiment": {"view": "summary"},
     "get_progress": {"view": "summary"},
     "orient": {"view": "summary"},
@@ -183,8 +190,8 @@ _COMPACT_DEFAULTS = {
     "create_thread": {"view": "ack"},
     "update_thread": {"view": "ack"},
 }
-_conditional_etags = {}
-_schema_cache = {}
+_conditional_etags: dict[tuple[str, str | None], str] = {}
+_schema_cache: _SchemaCache = {}
 _api_instance = None
 
 
@@ -202,7 +209,9 @@ def fetch_openapi_spec():
     url = f"{_api_root()}/openapi.json"
     headers = {"Accept-Encoding": "gzip", "X-The-Lab-Source": "mcp-internal", "X-The-Lab-Client": _BRIDGE_CLIENT_ID}
     if _schema_cache.get("url") == url and _schema_cache.get("etag"):
-        headers["If-None-Match"] = _schema_cache["etag"]
+        etag = _schema_cache["etag"]
+        if etag is not None:
+            headers["If-None-Match"] = etag
     _user = os.environ.get("THE_LAB_USER", "").strip()
     _pw   = os.environ.get("THE_LAB_PASSWORD", "").strip()
     if _user and _pw:
@@ -223,7 +232,7 @@ def fetch_openapi_spec():
                 if resp.headers.get("Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
                 spec = json.loads(raw)
-                _schema_cache.update(url=url, etag=resp.headers.get("ETag"), spec=spec)
+                _schema_cache.update({"url": url, "etag": resp.headers.get("ETag"), "spec": spec})
                 return spec
         except urllib.error.HTTPError as e:
             _observe_instance(e.headers)
@@ -234,7 +243,9 @@ def fetch_openapi_spec():
             last_err = e
             if attempt < _MAX_RETRIES - 1:
                 time.sleep(_RETRY_BACKOFF * (attempt + 1))
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise ConnectionError("OpenAPI fetch exhausted without an attempt")
 
 
 def _api_root():
@@ -395,9 +406,9 @@ def build_tools(spec):
             if len(desc) > 300:
                 desc = desc[:297] + "..."
 
-            for key, value in _COMPACT_DEFAULTS.get(tool_name, {}).items():
-                if key in query_params and key in properties:
-                    properties[key]["default"] = value
+            for parameter, value in _COMPACT_DEFAULTS.get(tool_name, {}).items():
+                if parameter in query_params and parameter in properties:
+                    properties[parameter]["default"] = value
             input_schema = {"type": "object", "properties": properties}
             if required:
                 input_schema["required"] = required
@@ -727,7 +738,7 @@ def proxy_call(tool_name, arguments, tool_meta):
                 return json.dumps({"unchanged": True, "version": _conditional_etags.get(cache_key)})
             raw = e.read() if e.fp else b""
             try:
-                if raw and (e.headers or {}).get("Content-Encoding", "").lower() == "gzip":
+                if raw and e.headers is not None and e.headers.get("Content-Encoding", "").lower() == "gzip":
                     raw = gzip.decompress(raw)
                 body = raw.decode("utf-8", errors="replace")
             except (OSError, EOFError) as decode_error:
@@ -922,7 +933,10 @@ def _event_headers() -> dict:
 def _event_seq(event: dict, after_seq: int) -> int | None:
     """Return a newly consumed event's sequence number, if it is newer."""
     try:
-        seq = int(event.get("seq"))
+        value = event.get("seq")
+        if value is None:
+            return None
+        seq = int(value)
     except (TypeError, ValueError):
         return None
     return seq if seq > after_seq else None
@@ -1236,6 +1250,7 @@ def _call_ws_tool(name: str, args: dict) -> str:
     types   = args.get("types") or None
     keyword = args.get("keyword") or None
     timeout = float(args.get("timeout") or 3600)
+    after_seq: int | None
     explicit_cursor = "after_seq" in args and args.get("after_seq") is not None
     if explicit_cursor:
         try:
