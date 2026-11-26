@@ -6,7 +6,8 @@ import gzip
 import json
 import secrets
 import threading
-from typing import Annotated, Literal
+from dataclasses import dataclass
+from typing import Annotated, Literal, get_args
 
 from ..client_views import ClientViewRoute, client_data
 
@@ -887,9 +888,50 @@ def get_backlog(
     return project_fields(resp, fields)
 
 
+_OrientField = Literal[
+    "current_branch", "ideas_active", "experiments_completed", "experiments_running",
+    "experiments_failed", "tags_filter", "selection", "status", "recommendation",
+    "next_step", "alternatives", "running_experiment_labels", "then", "failures",
+    "suggested_ideas", "tag_health", "known_metric_keys", "metric_hint", "filter_hint",
+    "active_threads", "active_threads_total", "active_threads_hint",
+]
+_ORIENT_FIELDS: tuple[str, ...] = get_args(_OrientField)
+_ORIENT_STATE_FIELDS = frozenset({
+    "status", "recommendation", "next_step", "alternatives",
+    "running_experiment_labels", "then", "failures",
+})
+
+
+@dataclass(frozen=True)
+class _OrientSections:
+    """Dependencies for independent orientation response sections.
+
+    This describes work, rather than response filtering: related state fields
+    share one experiment pass, while live branch and caller-specific threads
+    stay outside any cached response.
+    """
+
+    fields: frozenset[str] | None
+
+    def wants(self, field: _OrientField) -> bool:
+        return self.fields is None or field in self.fields
+
+    @property
+    def state(self) -> bool:
+        return self.fields is None or bool(self.fields & _ORIENT_STATE_FIELDS)
+
+    @property
+    def threads(self) -> bool:
+        return self.fields is None or bool(self.fields & {"active_threads", "active_threads_total", "active_threads_hint"})
+
+    @classmethod
+    def for_fields(cls, fields: set[str] | None) -> _OrientSections:
+        return cls(None if fields is None else frozenset(fields))
+
+
 def _orient_data(
     request: Request,
-    tags: str | None = Query(default=None, description="Comma-separated tags to filter best score and active ideas (running experiments always shown)"),
+    tags: str | None = Query(default=None, description="Comma-separated tags to filter completed experiments and active ideas (running experiments always shown)"),
     filter: str | None = Query(default=None, description=FILTER_QUERY_DOC),
     where: str | None = Query(default=None, description=WHERE_QUERY_DOC),
     include_fields: set[str] | None = None,
@@ -897,7 +939,7 @@ def _orient_data(
     """Get a compact orientation summary with recommended next action.
 
     Returns current state and a clear recommendation for what to do next.
-    Use ``?tags=swarm-5,held-out`` to filter best score and active ideas
+    Use ``?tags=swarm-5,held-out`` to filter completed counts and active ideas
     to experiments matching ALL specified tags. Running experiments and
     suggested ideas are always shown regardless of tag filter.
 
@@ -905,7 +947,7 @@ def _orient_data(
         GET /api/v1/orient?tags=held-out
         -> {"current_branch": "idea/3", "status": "has_running",
             "recommendation": "Wait for experiment 1.3 to finish",
-            "next_steps": [...], "best_score": 0.91, "ideas_active": 2,
+            "next_step": "GET /api/v1/wait?experiment_id=1.3", "ideas_active": 2,
             "tags_filter": ["held-out"]}
     """
     tag_filter = {t.strip() for t in tags.split(",") if t.strip()} if tags else set()
@@ -920,138 +962,126 @@ def _orient_data(
         exp_tags = set(exp.get("tags") or [])
         return tag_filter.issubset(exp_tags)
 
-    current = get_current_branch(cwd=bindings.repo_dir)
-    all_ideas = bindings.store.list_ideas(status="active")
-    all_ideas_any = bindings.store.list_ideas()  # all statuses for leaderboard
+    sections = _OrientSections.for_fields(include_fields)
+    # Preserve validation of filter/where even when only independent sections
+    # are selected; the predicate itself is only needed for completed records.
+    include_completed = sections.state or sections.wants("experiments_completed")
+    include_running = sections.state or sections.wants("experiments_running")
+    include_failed = sections.state or sections.wants("experiments_failed")
+    filtered_active = sections.wants("ideas_active") and bool(tag_filter or selection is not None)
+    scan_experiments = include_completed or include_running or include_failed or filtered_active
+    all_ideas = bindings.store.list_ideas() if scan_experiments or sections.wants("ideas_active") else []
 
     # Always collect ALL running/pending (unfiltered)
     all_running = []
     all_pending = []
-    all_failed = []
+    failed_count = 0
     # Filtered by tags: completed experiments and active ideas with matching experiments
-    filtered_completed = []
+    completed_count = 0
     filtered_idea_ids = set()
-    best_score = None
-    best_exp_id = None
-    best_exp_label = None
-    best_idea_id = None
 
-    # Collect experiments across ALL ideas (not just active) for leaderboard
-    all_completed_with_score = []
-
-    for idea in all_ideas_any:
-        exps = bindings.store.list_experiments(idea["id"])
-        idea_has_matching = False
-        for e in exps:
-            # Running/pending: collected from active ideas only
-            if idea["status"] == "active":
-                if e["status"] == "running":
-                    all_running.append(e)
-                elif e["status"] == "pending":
-                    all_pending.append(e)
-            # Failed: collected from ALL ideas (so orient always flags failures)
-            if e["status"] == "failed":
-                all_failed.append({**e, "idea_description": idea["description"]})
-            # Completed: filter by tags for best score
-            if e["status"] == "completed" and _exp_matches_tags(e):
-                filtered_completed.append(e)
+    if scan_experiments:
+        for idea in all_ideas:
+            exps = bindings.store.list_experiments(idea["id"])
+            idea_has_matching = False
+            for e in exps:
+                # Running/pending: collected from active ideas only.
                 if idea["status"] == "active":
-                    idea_has_matching = True
-                metrics = e.get("metrics") or {}
-                for key in ("score", "accuracy", "final_score"):
-                    if key in metrics and isinstance(metrics[key], (int, float)):
-                        all_completed_with_score.append({
-                            "experiment_label": e.get("label", str(e["id"])),
-                            "idea_id": idea["id"],
-                            "idea_description": idea["description"],
-                            "score": metrics[key],
-                            "score_key": key,
-                        })
-                        if best_score is None or metrics[key] > best_score:
-                            best_score = metrics[key]
-                            best_exp_id = e["id"]
-                            best_exp_label = e.get("label", str(e["id"]))
-                            best_idea_id = e["idea_id"]
-        if idea["status"] == "active" and (idea_has_matching or not (tag_filter or selection is not None)):
-            filtered_idea_ids.add(idea["id"])
+                    if include_running and e["status"] == "running":
+                        all_running.append(e)
+                    elif sections.state and e["status"] == "pending":
+                        all_pending.append(e)
+                # Failures include every idea, regardless of filters.
+                if include_failed and e["status"] == "failed":
+                    failed_count += 1
+                if (include_completed or filtered_active) and e["status"] == "completed" and _exp_matches_tags(e):
+                    completed_count += 1
+                    if idea["status"] == "active":
+                        idea_has_matching = True
+            if idea["status"] == "active" and idea_has_matching:
+                filtered_idea_ids.add(idea["id"])
 
-    filtered_ideas = [i for i in all_ideas if i["id"] in filtered_idea_ids]
-
-    resp = {
-        "current_branch": current,
-        "ideas_active": len(filtered_ideas),
-        "experiments_completed": len(filtered_completed),
-        "experiments_running": len(all_running),
-        "experiments_failed": len(all_failed),
-    }
+    resp: dict = {}
+    if sections.wants("current_branch"):
+        resp["current_branch"] = get_current_branch(cwd=bindings.repo_dir)
+    if sections.wants("ideas_active"):
+        resp["ideas_active"] = len(filtered_idea_ids) if filtered_active else sum(i["status"] == "active" for i in all_ideas)
+    if include_completed:
+        resp["experiments_completed"] = completed_count
+    if include_running:
+        resp["experiments_running"] = len(all_running)
+    if include_failed:
+        resp["experiments_failed"] = failed_count
     if tag_filter:
         resp["tags_filter"] = sorted(tag_filter)
     if selection is not None:
         resp["selection"] = {"filter": filter, "where": where}
 
-    # Determine recommendation -- single focused action per state
-    if all_running:
-        n = len(all_running)
-        labels = [(e.get("label") or str(e["id"])) for e in all_running]
-        resp["status"] = "has_running"
-        if n == 1:
-            resp["recommendation"] = f"Wait for experiment {labels[0]} to finish"
-            resp["next_step"] = f"GET /api/v1/wait?experiment_id={labels[0]}"
-        else:
-            shown = ", ".join(labels[:5]) + (", …" if n > 5 else "")
+    # Preserve idea/creation order for running labels and the first pending action.
+    if sections.state:
+        if all_running:
+            n = len(all_running)
+            labels = [(e.get("label") or str(e["id"])) for e in all_running]
+            resp["status"] = "has_running"
+            if n == 1:
+                resp["recommendation"] = f"Wait for experiment {labels[0]} to finish"
+                resp["next_step"] = f"GET /api/v1/wait?experiment_id={labels[0]}"
+            else:
+                shown = ", ".join(labels[:5]) + (", …" if n > 5 else "")
+                resp["recommendation"] = (
+                    f"{n} experiments running ({shown}). You can wait for any to finish, "
+                    "or branch a new idea / start a parallel experiment in the meantime."
+                )
+                resp["next_step"] = "GET /api/v1/wait  # blocks until any running experiment finishes"
+                resp["alternatives"] = [
+                    "POST /api/v1/ideas/new       # branch a new idea",
+                    "POST /api/v1/ideas/{idea_id}/experiments  # start a parallel experiment under an existing active idea",
+                ]
+                resp["running_experiment_labels"] = labels
+        elif failed_count and not completed_count:
+            resp["status"] = "has_failures"
             resp["recommendation"] = (
-                f"{n} experiments running ({shown}). You can wait for any to finish, "
-                "or branch a new idea / start a parallel experiment in the meantime."
+                f"{failed_count} experiment(s) failed. "
+                f"Read the logs to diagnose, then check the leaderboard."
             )
-            resp["next_step"] = "GET /api/v1/wait  # blocks until any running experiment finishes"
-            resp["alternatives"] = [
-                "POST /api/v1/ideas/new       # branch a new idea",
-                "POST /api/v1/ideas/{idea_id}/experiments  # start a parallel experiment under an existing active idea",
-            ]
-            resp["running_experiment_labels"] = labels
-    elif all_failed and not filtered_completed:
-        resp["status"] = "has_failures"
-        resp["recommendation"] = (
-            f"{len(all_failed)} experiment(s) failed. "
-            f"Read the logs to diagnose, then check the leaderboard."
-        )
-        resp["next_step"] = "GET /api/v1/experiments/log"
-        resp["then"] = "GET /api/v1/leaderboard/search?metric=score"
-    elif all_pending:
-        exp = all_pending[0]
-        resp["status"] = "has_pending"
-        resp["recommendation"] = f"Start pending experiment {exp.get('label', exp['id'])}"
-        resp["next_step"] = f"POST /api/v1/experiments/{exp.get('label', exp['id'])}/start"
-    elif all_failed:
-        # Has both completed and failed — main path is leaderboard, but alert about failures
-        resp["status"] = "has_failures_and_completions"
-        resp["recommendation"] = "Check the leaderboard and search for related ideas."
-        resp["next_step"] = "GET /api/v1/leaderboard/search?metric=score"
-        resp["failures"] = {
-            "count": len(all_failed),
-            "action": "GET /api/v1/experiments/log",
-            "message": f"{len(all_failed)} experiment(s) failed — read logs to diagnose: GET /api/v1/experiments/log",
-        }
-    else:
-        resp["status"] = "ready" if filtered_completed else "no_experiments"
-        resp["recommendation"] = "Check the leaderboard and search for related ideas."
-        resp["next_step"] = "GET /api/v1/leaderboard/search?metric=score"
+            resp["next_step"] = "GET /api/v1/experiments/log"
+            resp["then"] = "GET /api/v1/leaderboard/search?metric=score"
+        elif all_pending:
+            exp = all_pending[0]
+            resp["status"] = "has_pending"
+            resp["recommendation"] = f"Start pending experiment {exp.get('label', exp['id'])}"
+            resp["next_step"] = f"POST /api/v1/experiments/{exp.get('label', exp['id'])}/start"
+        elif failed_count:
+            resp["status"] = "has_failures_and_completions"
+            resp["recommendation"] = "Check the leaderboard and search for related ideas."
+            resp["next_step"] = "GET /api/v1/leaderboard/search?metric=score"
+            resp["failures"] = {
+                "count": failed_count,
+                "action": "GET /api/v1/experiments/log",
+                "message": f"{failed_count} experiment(s) failed — read logs to diagnose: GET /api/v1/experiments/log",
+            }
+        else:
+            resp["status"] = "ready" if completed_count else "no_experiments"
+            resp["recommendation"] = "Check the leaderboard and search for related ideas."
+            resp["next_step"] = "GET /api/v1/leaderboard/search?metric=score"
 
     # Suggested ideas: always shown (unfiltered)
-    suggested = bindings.store.list_ideas(status="suggested")
-    if suggested and (include_fields is None or "suggested_ideas" in include_fields):
+    suggested = bindings.store.list_ideas(status="suggested") if sections.wants("suggested_ideas") else []
+    if suggested:
         resp["suggested_ideas"] = [
             {"id": s["id"], "description": s["description"], "priority": s.get("priority", "normal")}
             for s in suggested
         ]
 
     # Tag health: only when duplicate/messy tags exist (targeted at T8-like fixtures)
-    all_exps_orient = bindings.store.list_all_experiments()
+    include_tags = sections.wants("tag_health") or sections.wants("filter_hint")
+    all_exps_orient = bindings.store.list_all_experiments() if (include_tags or sections.wants("known_metric_keys") or sections.wants("metric_hint")) else []
     tag_counts: dict[str, int] = {}
-    for exp in all_exps_orient:
-        for tag in exp.get("tags") or []:
-            tag_counts[tag] = tag_counts.get(tag, 0) + 1
-    if tag_counts and (include_fields is None or "tag_health" in include_fields):
+    if include_tags:
+        for exp in all_exps_orient:
+            for tag in exp.get("tags") or []:
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+    if tag_counts and sections.wants("tag_health"):
         by_lower: dict[str, list[str]] = {}
         for tag in tag_counts:
             by_lower.setdefault(tag.lower().replace("-", "").replace("_", ""), []).append(tag)
@@ -1066,10 +1096,11 @@ def _orient_data(
     # Enumerate all metric keys seen across completed experiments so agents know
     # what to pass to ?metric=, /leaderboard, and /leaderboard/search.
     metric_key_counts: dict[str, int] = {}
-    for exp in all_exps_orient if include_fields is None or "known_metric_keys" in include_fields else []:
-        if exp.get("status") == "completed":
-            for k in (exp.get("metrics") or {}):
-                metric_key_counts[k] = metric_key_counts.get(k, 0) + 1
+    if sections.wants("known_metric_keys"):
+        for exp in all_exps_orient:
+            if exp.get("status") == "completed":
+                for k in (exp.get("metrics") or {}):
+                    metric_key_counts[k] = metric_key_counts.get(k, 0) + 1
     if metric_key_counts:
         # Sort by frequency descending so the most-used keys come first
         resp["known_metric_keys"] = sorted(
@@ -1077,7 +1108,7 @@ def _orient_data(
         )
 
     # Targeted hint: if convergence_gap metric exists, tell agent how to query it
-    has_convergence_gap = any(
+    has_convergence_gap = sections.wants("metric_hint") and any(
         "convergence_gap" in (exp.get("metrics") or {})
         for exp in all_exps_orient
         if exp.get("status") == "completed"
@@ -1086,23 +1117,20 @@ def _orient_data(
         resp["metric_hint"] = "convergence_gap is lower-is-better. Query: GET /api/v1/leaderboard/search?metric=convergence_gap&sort=asc"
 
     # Targeted hint: if multiple tags exist, suggest filtering
-    if len(tag_counts) >= 2:
+    if sections.wants("filter_hint") and len(tag_counts) >= 2:
         sample_tag = sorted(tag_counts.keys())[0]
         resp["filter_hint"] = f"Filter by approach: add ?tags={sample_tag} to /orient or /leaderboard/search"
 
     # Ongoing discussions the caller can see, so agents join existing threads
     # rather than re-broadcasting the same topic.
     agent_id = getattr(request.state, "agent_id", None)
-    if agent_id and (include_fields is None or include_fields & {"active_threads", "active_threads_total", "active_threads_hint"}):
+    if agent_id and sections.threads:
         from .. import agents as agents_mod
         from .. import messages as messages_mod
         role = (agents_mod.lookup_agent(bindings.repo_dir, agent_id) or {}).get("role")
         resp.update(messages_mod.threads_digest(bindings.repo_dir, agent_id=agent_id, role=role, limit=3))
 
     return resp
-
-
-_ORIENT_FIELDS = ("current_branch", "ideas_active", "experiments_completed", "experiments_running", "experiments_failed", "tags_filter", "selection", "status", "recommendation", "next_step", "alternatives", "running_experiment_labels", "then", "failures", "suggested_ideas", "tag_health", "known_metric_keys", "metric_hint", "filter_hint", "active_threads", "active_threads_total", "active_threads_hint")
 
 
 @router.get("/orient/list")
