@@ -1,6 +1,32 @@
 """Notification publication redacts complete sources and preserves delivery state."""
 import subprocess
 import sys
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
+
+from fastapi import Request
+from starlette.responses import StreamingResponse
+
+
+class DashboardNotificationTests(IsolatedAsyncioTestCase):
+    async def test_dashboard_json_stream_reaches_client_without_being_consumed(self):
+        from the_lab.private_app import inject_notifications
+
+        chunks_read = []
+        async def chunks():
+            chunks_read.append(True)
+            yield b'{"hello":"dashboard"}'
+
+        response = StreamingResponse(chunks(), media_type="application/json")
+        response.set_cookie("first", "one")
+        response.set_cookie("second", "two")
+        request = Request({"type": "http", "path": "/api/v1/dashboard/inbox", "headers": [],
+                           "scheme": "http", "query_string": b"", "method": "POST"})
+        result = await inject_notifications(request, AsyncMock(return_value=response))
+        self.assertIs(result, response)
+        self.assertEqual(chunks_read, [])
+        self.assertEqual(len(result.headers.getlist("set-cookie")), 2)
+        self.assertEqual([chunk async for chunk in result.body_iterator], [b'{"hello":"dashboard"}'])
 
 
 def test_notification_http_and_socket_publication_use_the_same_safe_preview():
