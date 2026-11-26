@@ -205,3 +205,8 @@ Ideas form a DAG — each idea is a git branch that can fork from parents. Exper
 - **MCP + curl** — agents use typed MCP tools or plain HTTP, both work
 - **Sandbox** — `rootlesskit` + `bubblewrap` + transparent proxy; default-deny network with per-path file rules (rw / ro / hidden)
 - **Auth** — optional Basic Auth; scoped bearer tokens for experiment callbacks
+
+## Development checks
+
+See [Contributor checks](docs/contributing.md) for the locked install, isolated
+Python tests, whole-package type checking and dashboard checks used by CI.
