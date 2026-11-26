@@ -1,7 +1,7 @@
 """Route-level fencing regressions for native Slurm callbacks."""
 from __future__ import annotations
 
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import json
 import tempfile
 import unittest
@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
+from the_lab.app_services import bindings
 from the_lab.routes import experiments
 from the_lab.schemas import RequeueRequest, SlurmDoneRequest
 from the_lab.store import Store
@@ -49,11 +50,9 @@ class SlurmCallbackRouteTests(unittest.IsolatedAsyncioTestCase):
         self.store.save_idea(idea)
         self.idea_id = idea["id"]
         self.runner = _Runner()
-        self.patches = ExitStack()
-        self.addCleanup(self.patches.close)
-        self.patches.enter_context(patch.object(experiments, "store", self.store))
-        self.patches.enter_context(patch.object(experiments, "runner", self.runner))
-        self.patches.enter_context(patch.object(experiments, "REPO_DIR", self.root))
+        self.patches = AsyncExitStack()
+        self.addAsyncCleanup(self.patches.aclose)
+        self.patches.enter_context(bindings.override(store=self.store, runner=self.runner, repo_dir=self.root))
         self.patches.enter_context(patch.object(
             experiments, "_resolve_exp", lambda ref: self.store.get_experiment(ref)))
 
@@ -92,6 +91,8 @@ class SlurmCallbackRouteTests(unittest.IsolatedAsyncioTestCase):
         progress = self.root / exp["script"].replace(".sh", ".progress")
         self.assertEqual(result, {"ok": True})
         self.assertEqual(json.loads(progress.read_text()), {"step": 2})
+        heartbeat = self.root / exp["script"].replace(".sh", ".heartbeats")
+        self.assertEqual(len(heartbeat.read_text().splitlines()), 1)
 
     async def test_progress_rechecks_generation_after_body_await(self):
         exp = self._experiment(meta={

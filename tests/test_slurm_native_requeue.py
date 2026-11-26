@@ -11,6 +11,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
+from the_lab.app_services import bindings
 from the_lab.executors.slurm import SlurmExecutor
 from the_lab.routes.experiments import _visible_meta
 from the_lab.routes import experiments as experiment_routes
@@ -37,8 +38,7 @@ class NativeRequeueWrapperTests(unittest.TestCase):
             bucket = db / "bucket_a"; bucket.mkdir(parents=True); root.mkdir()
             image = bucket / "0123456789abcdef.png"; image.write_bytes(b"png")
             (root / "images").symlink_to(db)
-            old_root = experiment_routes.REPO_DIR; experiment_routes.REPO_DIR = root
-            try:
+            with bindings.override(repo_dir=root):
                 with patch.dict(os.environ, {}, clear=False):
                     os.environ.pop("THE_LAB_IMAGE_DB_ROOT", None)
                     with self.assertRaisesRegex(Exception, "access denied"):
@@ -47,8 +47,6 @@ class NativeRequeueWrapperTests(unittest.TestCase):
                     response = experiment_routes.serve_repo_file("images/bucket_a/0123456789abcdef.png")
                 self.assertEqual(response.media_type, "image/png")
                 self.assertEqual(response.headers["x-content-type-options"], "nosniff")
-            finally:
-                experiment_routes.REPO_DIR = old_root
 
     def test_external_image_allowlist_denies_escape_non_png_and_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,15 +56,12 @@ class NativeRequeueWrapperTests(unittest.TestCase):
             (outside / "0123456789abcdef.png").write_bytes(b"png")
             (root / "images").symlink_to(db)
             (root / "outside").symlink_to(outside)
-            old_root = experiment_routes.REPO_DIR; experiment_routes.REPO_DIR = root
-            try:
+            with bindings.override(repo_dir=root):
                 with patch.dict(os.environ, {"THE_LAB_IMAGE_DB_ROOT": str(db)}):
                     for path in ("images/bucket/0123456789abcdef.jpg",
                                  "outside/0123456789abcdef.png", "../outside/0123456789abcdef.png"):
                         with self.assertRaisesRegex(Exception, "access denied"):
                             experiment_routes.serve_repo_file(path)
-            finally:
-                experiment_routes.REPO_DIR = old_root
 
     def _run_wrapped(self, root: Path, content: str):
         script = root / "wrapped.sh"

@@ -1,4 +1,5 @@
 """Small initial entity index and safe caching for immutable assets."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab.static_assets import DashboardAssets
 from the_lab.routes import overview
 
@@ -15,7 +17,7 @@ class DashboardLoadingTests(TestCase):
         store=Mock()
         store.list_ideas.return_value=[{'id':1,'status':'active','description':'x'*10000,'parent_ids':[]}]
         store.list_all_experiments.return_value=[{'id':2,'label':'1.1','metrics':{'huge':'y'*1000000}}]
-        with patch.object(overview,'store',store):
+        with bindings.override(store=store):
             result=overview.get_reference_index.__wrapped__()
         self.assertEqual(result['labels'],['1.1'])
         self.assertEqual(len(result['nodes'][0]['description']),160)
@@ -48,9 +50,9 @@ class ResearchSnapshotTests(TestCase):
         self.idea_id = idea['id']
         self.label = self.store.create_experiment(self.idea_id, 'Experiment details ' * 200)['label']
         self.store.update_experiment(self.label, status='completed', metrics={'accuracy': 0.8, 'nested': {'score': 0.7}})
-        for p in (patch.object(overview, 'store', self.store), patch.object(overview, 'REPO_DIR', self.root), patch('the_lab.deps.store', self.store), patch('the_lab.deps.REPO_DIR', self.root)):
-            p.start()
-            self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.root))
         cache.clear()
         overview._research_data_last = None
         app = FastAPI()

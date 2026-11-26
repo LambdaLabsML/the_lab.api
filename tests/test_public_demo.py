@@ -127,7 +127,7 @@ assert 'the_lab.private_app' not in sys.modules
 with TestClient(app) as client:
     assert client.get('/api/v1/public/summary').status_code == 200
     assert client.get('/api/v1/config').status_code == 404
-assert deps.store is None
+assert deps.bindings.optional_store is None
 """
         env = {**os.environ, "THE_LAB_REPO": str(self.repo), "THE_LAB_DEMO": "0",
                "PYTHONDONTWRITEBYTECODE": "1"}
@@ -174,7 +174,7 @@ def serve(target, **kwargs):
 with patch('uvicorn.run', side_effect=serve) as run, patch.object(cli, '_build_dashboard', side_effect=AssertionError('demo build')), patch.object(cli, 'cmd_init', side_effect=AssertionError('demo init')):
     cli.main(['serve', '--repo', os.environ['THE_LAB_REPO'], '--no-input'] + sys.argv[1:])
     run.assert_called_once()
-assert deps.store is None
+assert deps.bindings.optional_store is None
 """
         for flag in (True, False):
             with self.subTest(explicit_demo_flag=flag):

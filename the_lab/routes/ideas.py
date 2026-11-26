@@ -10,9 +10,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..cache import cached_response
 from ..deps import (
+    bindings,
     sanitize_error,
-    store,
-    REPO_DIR,
     agent_cwd,
     _idea_context,
     _agents_on_idea,
@@ -105,13 +104,13 @@ def create_idea(req: NewIdeaRequest, request: Request):
         if current.startswith("idea/"):
             try:
                 current_idea_id = int(current.split("/")[1])
-                if store.get_idea(current_idea_id):
+                if bindings.store.get_idea(current_idea_id):
                     parent_ids = [current_idea_id]
             except (ValueError, IndexError):
                 pass
 
     for pid in parent_ids:
-        if not store.get_idea(pid):
+        if not bindings.store.get_idea(pid):
             raise HTTPException(404, f"parent idea {pid} not found")
 
     if req.commit and len(parent_ids) > 1:
@@ -124,7 +123,7 @@ def create_idea(req: NewIdeaRequest, request: Request):
         except GitError as e:
             raise HTTPException(400, sanitize_error(e))
 
-    idea = store.create_idea(req.description, parent_ids, branch="")
+    idea = bindings.store.create_idea(req.description, parent_ids, branch="")
     idea_id = idea["id"]
     branch_name = f"idea/{idea_id}"
     idea["branch"] = branch_name
@@ -135,30 +134,30 @@ def create_idea(req: NewIdeaRequest, request: Request):
             # anything out, so the caller's worktree (and any uncommitted
             # work in it) is untouched — no stash/carry-over commit risk.
             create_branch_from(branch_name, resolved_commit, cwd=cwd)
-            store.save_idea(idea)
-            similar = store.find_similar_ideas(req.description)
+            bindings.store.save_idea(idea)
+            similar = bindings.store.find_similar_ideas(req.description)
             similar = [s for s in similar if s["id"] != idea["id"]]
             return _new_idea_response(idea, similar=similar, checked_out=False)
         if len(parent_ids) == 0:
             base = get_default_branch(cwd=cwd)
             create_branch_from(branch_name, base, cwd=cwd)
         elif len(parent_ids) == 1:
-            parent = store.get_idea(parent_ids[0])
+            parent = bindings.store.get_idea(parent_ids[0])
             create_branch_from(branch_name, parent["branch"], cwd=cwd)
         else:
-            parent_branches = [store.get_idea(pid)["branch"] for pid in parent_ids]
+            parent_branches = [bindings.store.get_idea(pid)["branch"] for pid in parent_ids]
             # carry=True: stash current changes, create merge branch, pop+commit there
             conflicts = create_branch_from_merge(branch_name, parent_branches, cwd=cwd, carry=True)
             if conflicts is not None:
                 return {"status": "conflict", "conflicts": conflicts}
             # create_branch_from_merge already checked out the new branch
-            store.save_idea(idea)
-            similar = store.find_similar_ideas(req.description)
+            bindings.store.save_idea(idea)
+            similar = bindings.store.find_similar_ideas(req.description)
             similar = [s for s in similar if s["id"] != idea["id"]]
             return _new_idea_response(idea, similar=similar, checked_out=True)
 
-        store.save_idea(idea)
-        similar = store.find_similar_ideas(req.description)
+        bindings.store.save_idea(idea)
+        similar = bindings.store.find_similar_ideas(req.description)
         similar = [s for s in similar if s["id"] != idea["id"]]
         checked_out = False
         if req.auto_checkout:
@@ -170,7 +169,7 @@ def create_idea(req: NewIdeaRequest, request: Request):
                 pass
         return _new_idea_response(idea, similar=similar, checked_out=checked_out)
     except GitError as e:
-        store.release_unused_idea_id(idea_id)
+        bindings.store.release_unused_idea_id(idea_id)
         raise HTTPException(500, sanitize_error(e))
 
 
@@ -188,7 +187,7 @@ def checkout_idea_endpoint(idea_id: int, request: Request):
         -> {"branch": "idea/2", "stashed": false, "idea_id": 2, "idea_description": "..."}
     """
     cwd = agent_cwd(request)
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     branch_name = f"idea/{idea_id}"
@@ -205,7 +204,7 @@ def checkout_idea_endpoint(idea_id: int, request: Request):
     # Refuse if some other worktree (another agent / the main repo) already
     # holds this branch — git would refuse anyway, but with a clearer 409.
     from .. import agents as _agents_mod
-    holder = _agents_mod.find_branch_holder(REPO_DIR, branch_name)
+    holder = _agents_mod.find_branch_holder(bindings.repo_dir, branch_name)
     if holder and str(Path(holder["worktree"]).resolve()) != str(Path(cwd).resolve()):
         held_by = holder.get("agent_id") or "the main repo"
         raise HTTPException(
@@ -258,7 +257,7 @@ def list_ideas(
         -> [{"id": 1, "description": "...", "status": "active",
              "notes": [...], "experiment_summary": {"total": 5, "completed": 3, ...}}, ...]
     """
-    ideas = store.list_ideas(status=status, source=source)
+    ideas = bindings.store.list_ideas(status=status, source=source)
     # Pager feedback (OPT-IN): when `page` is given, sort newest-first and slice
     # to the page *before* enrichment so we only build notes/summaries for the
     # page we return. Filters (status/source) already applied above. When `page`
@@ -277,9 +276,9 @@ def list_ideas(
     ideas = [dict(i) for i in ideas]  # copies — never annotate live store records
     for idea in ideas:
         if want_notes:
-            idea["notes"] = store.get_notes(idea["id"], levels=Store.LISTING_LEVELS)
+            idea["notes"] = bindings.store.get_notes(idea["id"], levels=Store.LISTING_LEVELS)
         if want_summary:
-            exps = store.list_experiments(idea["id"])
+            exps = bindings.store.list_experiments(idea["id"])
             completed = [e for e in exps if e["status"] == "completed" and e.get("metrics")]
             latest = max(completed, key=lambda e: e.get("finished_at", "")) if completed else None
             idea["experiment_summary"] = {
@@ -344,7 +343,7 @@ def search_ideas(
     if min_metric is not None and not metric:
         raise HTTPException(400, "min_metric requires the metric parameter")
 
-    results = store.search_ideas_by_keywords(keywords)
+    results = bindings.store.search_ideas_by_keywords(keywords)
 
     if status is not None:
         results = [r for r in results if r.get("status") == status]
@@ -381,7 +380,7 @@ def _caller_identity(request: Request) -> tuple[str, str]:
     agent_id = getattr(request.state, "agent_id", None)
     if not agent_id:
         return messages_mod.UI_USER, messages_mod.UI_USER
-    entry = agents_mod.lookup_agent(REPO_DIR, agent_id) or {}
+    entry = agents_mod.lookup_agent(bindings.repo_dir, agent_id) or {}
     return agent_id, entry.get("role") or "default"
 
 
@@ -406,31 +405,31 @@ def _open_suggestion_thread(idea: dict, request: Request) -> int | None:
     ]
     try:
         meta, _root = messages_mod.create_thread(
-            REPO_DIR, from_agent=sender, from_role=role, title=f"Suggestion: {head}",
+            bindings.repo_dir, from_agent=sender, from_role=role, title=f"Suggestion: {head}",
             text="\n".join(lines).strip(), tldr=f"Suggested idea {idea['id']}: {head}"[:500],
             visibility="public", announce=True, kind="suggestion", idea_id=idea["id"],
             references=[{"kind": "idea", "id": idea["id"]}],
         )
     except Exception:  # noqa: BLE001
         return None
-    store.update_idea(idea["id"], thread_id=meta["id"])
+    bindings.store.update_idea(idea["id"], thread_id=meta["id"])
     return meta["id"]
 
 
 def _resolve_suggestion_thread(idea_id: int, request: Request, conclusion: str) -> None:
     """Post the outcome to the idea's suggestion thread and close it."""
     from .. import messages as messages_mod
-    idea = store.get_idea(idea_id) or {}
+    idea = bindings.store.get_idea(idea_id) or {}
     tid = idea.get("thread_id")
     if tid is None:
-        meta = messages_mod.find_thread_for_idea(REPO_DIR, idea_id)
+        meta = messages_mod.find_thread_for_idea(bindings.repo_dir, idea_id)
         tid = meta and meta["id"]
     if tid is None:
         return
     sender, role = _caller_identity(request)
     try:
         messages_mod.update_thread(
-            REPO_DIR, tid, requester=sender, requester_role=role, operator=True,
+            bindings.repo_dir, tid, requester=sender, requester_role=role, operator=True,
             status="closed", conclusion=conclusion,
         )
     except Exception:  # noqa: BLE001
@@ -457,10 +456,10 @@ def suggest_idea(req: SuggestIdeaRequest, request: Request):
         -> {"id": 5, "status": "suggested", "source": "human", "priority": "high", ...}
     """
     for pid in req.parent_ids:
-        if not store.get_idea(pid):
+        if not bindings.store.get_idea(pid):
             raise HTTPException(404, f"parent idea {pid} not found")
     resources = [r.model_dump() for r in req.resources] if req.resources else []
-    idea = store.create_idea(
+    idea = bindings.store.create_idea(
         req.description,
         parent_ids=req.parent_ids,
         branch="",
@@ -469,16 +468,16 @@ def suggest_idea(req: SuggestIdeaRequest, request: Request):
         priority=req.priority,
         resources=resources,
     )
-    store.save_idea(idea)
+    bindings.store.save_idea(idea)
     _open_suggestion_thread(idea, request)
-    return store.get_idea(idea["id"]) or idea
+    return bindings.store.get_idea(idea["id"]) or idea
 
 
 def _has_output_md(script_relpath: str | None) -> bool:
     """True if an output file (HTML or markdown) exists for this experiment."""
     if not script_relpath:
         return False
-    p = REPO_DIR / script_relpath
+    p = bindings.repo_dir / script_relpath
     return (
         (p.parent / (p.stem + ".output.html")).exists()
         or (p.parent / (p.stem + ".output.md")).exists()
@@ -494,15 +493,15 @@ def _get_idea_cacheable(idea_id: int, notes: str | None):
     This function must NOT mutate the store's dicts — its return value is
     shared across cache hits.
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         return None
     result = {**idea}  # shallow copy so we don't mutate _ideas[idea_id]
-    result["experiments"] = store.list_experiments(idea_id)
+    result["experiments"] = bindings.store.list_experiments(idea_id)
     if notes == "all":
-        result["notes"] = store.get_notes(idea_id, levels=Store.ALL_LEVELS)
+        result["notes"] = bindings.store.get_notes(idea_id, levels=Store.ALL_LEVELS)
     else:
-        result["notes"] = store.get_notes(idea_id, levels=Store.DETAIL_LEVELS)
+        result["notes"] = bindings.store.get_notes(idea_id, levels=Store.DETAIL_LEVELS)
     return result
 
 
@@ -667,16 +666,16 @@ def get_idea_parent(idea_id: int):
         -> [{"id": 2, "description": "...", "status": "concluded",
              "experiments": [...], "notes": [...]}]
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     parents = []
     for pid in idea.get("parent_ids", []):
-        parent = store.get_idea(pid)
+        parent = bindings.store.get_idea(pid)
         if parent:
             parent = dict(parent)
-            parent["experiments"] = store.list_experiments(pid)
-            parent["notes"] = store.get_notes(pid)
+            parent["experiments"] = bindings.store.list_experiments(pid)
+            parent["notes"] = bindings.store.get_notes(pid)
             parents.append(parent)
     return parents
 
@@ -694,7 +693,7 @@ def get_idea_tree(idea_id: int):
         GET /api/v1/ideas/3/tree
         -> {"idea": {"id": 3, ...}, "ancestors": [{"id": 1, ...}], "descendants": [{"id": 5, ...}]}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
 
@@ -706,31 +705,31 @@ def get_idea_tree(idea_id: int):
         if pid in visited:
             continue
         visited.add(pid)
-        parent = store.get_idea(pid)
+        parent = bindings.store.get_idea(pid)
         if parent:
-            parent["notes"] = store.get_notes(pid, levels=Store.LISTING_LEVELS)
+            parent["notes"] = bindings.store.get_notes(pid, levels=Store.LISTING_LEVELS)
             ancestors.append(parent)
             queue.extend(parent.get("parent_ids", []))
 
     descendants = []
     visited = set()
-    all_ideas = store.list_ideas()
+    all_ideas = bindings.store.list_ideas()
     queue_ids = [i["id"] for i in all_ideas if idea_id in i.get("parent_ids", [])]
     while queue_ids:
         cid = queue_ids.pop(0)
         if cid in visited:
             continue
         visited.add(cid)
-        child = store.get_idea(cid)
+        child = bindings.store.get_idea(cid)
         if child:
             child = dict(child)
-            child["notes"] = store.get_notes(cid, levels=Store.LISTING_LEVELS)
+            child["notes"] = bindings.store.get_notes(cid, levels=Store.LISTING_LEVELS)
             descendants.append(child)
             queue_ids.extend(i["id"] for i in all_ideas if cid in i.get("parent_ids", []))
 
     idea = dict(idea)
-    idea["experiments"] = store.list_experiments(idea_id)
-    idea["notes"] = store.get_notes(idea_id, levels=Store.DETAIL_LEVELS)
+    idea["experiments"] = bindings.store.list_experiments(idea_id)
+    idea["notes"] = bindings.store.get_notes(idea_id, levels=Store.DETAIL_LEVELS)
     return {"idea": idea, "ancestors": ancestors, "descendants": descendants}
 
 
@@ -752,7 +751,7 @@ def get_idea_diff(
     """
     from ..git_ops import branch_diff as _branch_diff
 
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     idea_branch = idea.get("branch", "")
@@ -762,12 +761,12 @@ def get_idea_diff(
     if base is None:
         parent_ids = idea.get("parent_ids", [])
         if parent_ids:
-            parent = store.get_idea(parent_ids[0])
+            parent = bindings.store.get_idea(parent_ids[0])
             base = parent["branch"] if parent and parent.get("branch") else "main"
         else:
             base = "main"
 
-    return _branch_diff(idea_branch, base, cwd=REPO_DIR)
+    return _branch_diff(idea_branch, base, cwd=bindings.repo_dir)
 
 
 @router.post("/ideas/{idea_id}/conclude")
@@ -782,12 +781,12 @@ def conclude_idea(idea_id: int, req: ConcludeRequest):
         POST /api/v1/ideas/1/conclude {"conclusion": "Learning rate 3e-4 is optimal"}
         -> {"id": 1, "status": "concluded", "conclusion": "Learning rate 3e-4 is optimal", ...}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     if idea["status"] != "active":
         raise HTTPException(400, f"idea is {idea['status']}, cannot conclude")
-    store.update_idea(idea_id, status="concluded", conclusion=req.conclusion)
+    bindings.store.update_idea(idea_id, status="concluded", conclusion=req.conclusion)
     return {
         "id": idea_id,
         "status": "concluded",
@@ -810,12 +809,12 @@ def abandon_idea(idea_id: int, req: AbandonRequest, request: Request):
         POST /api/v1/ideas/2/abandon {"reason": "Approach too slow, superseded by idea 4"}
         -> {"id": 2, "status": "abandoned", "conclusion": "Approach too slow, superseded by idea 4", ...}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     if idea["status"] not in ("active", "suggested"):
         raise HTTPException(400, f"idea is {idea['status']}, cannot abandon")
-    store.update_idea(idea_id, status="abandoned", conclusion=req.reason)
+    bindings.store.update_idea(idea_id, status="abandoned", conclusion=req.reason)
     if idea["status"] == "suggested":
         _resolve_suggestion_thread(idea_id, request, f"Abandoned: {req.reason}")
     return {
@@ -840,7 +839,7 @@ def reopen_idea(idea_id: int, req: ReopenRequest):
         POST /api/v1/ideas/1/reopen {"reason": "New data suggests this is worth revisiting"}
         -> {"id": 1, "status": "active", "conclusion": null, ...}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     if idea["status"] not in ("concluded", "abandoned"):
@@ -849,14 +848,14 @@ def reopen_idea(idea_id: int, req: ReopenRequest):
     old_status = idea["status"]
     old_conclusion = idea.get("conclusion")
     if old_conclusion:
-        store.add_note(
+        bindings.store.add_note(
             idea_id,
             f"[reopened from {old_status}] previous conclusion: {old_conclusion}",
             level="insight",
         )
 
-    store.add_note(idea_id, f"reopened: {req.reason}", level="milestone")
-    return store.update_idea(idea_id, status="active", conclusion=None)
+    bindings.store.add_note(idea_id, f"reopened: {req.reason}", level="milestone")
+    return bindings.store.update_idea(idea_id, status="active", conclusion=None)
 
 
 @router.post("/ideas/{idea_id}/note", status_code=201)
@@ -875,11 +874,11 @@ def add_note(idea_id: int, req: NoteRequest):
                                     "resources": [{"url": "https://wandb.ai/run/42", "label": "W&B run"}]}
         -> {"id": 7, "idea_id": 1, "text": "Loss plateaued at 0.35", "level": "insight", ...}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     resources = [r.model_dump() for r in req.resources] if req.resources else None
-    return store.add_note(idea_id, req.text, level=req.level, resources=resources)
+    return bindings.store.add_note(idea_id, req.text, level=req.level, resources=resources)
 
 
 @router.get("/ideas/{idea_id}/notes")
@@ -903,11 +902,11 @@ def get_notes(
         GET /api/v1/ideas/1/notes?level=insight
         -> [{"text": "Loss plateaued at 0.35", "level": "insight", "created_at": "..."}]
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     levels = {level} if level else None
-    notes = store.get_notes(idea_id, levels=levels)
+    notes = bindings.store.get_notes(idea_id, levels=levels)
     # Pager feedback (OPT-IN): page is None -> unchanged bare-list shape.
     if page is not None:
         import math
@@ -926,7 +925,7 @@ def get_notes(
 
 def _descendant_ids(idea_id: int) -> set[int]:
     children: dict[int, list[int]] = {}
-    for i in store.list_ideas():
+    for i in bindings.store.list_ideas():
         for pid in i.get("parent_ids", []):
             children.setdefault(pid, []).append(i["id"])
     seen: set[int] = set()
@@ -962,7 +961,7 @@ def reparent_idea(idea_id: int, req: ReparentRequest):
         -> {"id": 12, "parent_ids": [9], "old_parent_ids": [5],
             "rebase": {"old_head": "...", "new_head": "...", "commits": 3, "backup_ref": "..."}}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     new_parents = list(dict.fromkeys(req.parent_ids))
@@ -970,7 +969,7 @@ def reparent_idea(idea_id: int, req: ReparentRequest):
     for pid in new_parents:
         if pid == idea_id:
             raise HTTPException(400, "an idea cannot be its own parent")
-        if not store.get_idea(pid):
+        if not bindings.store.get_idea(pid):
             raise HTTPException(404, f"parent idea {pid} not found")
     cycle = set(new_parents) & _descendant_ids(idea_id)
     if cycle:
@@ -983,39 +982,39 @@ def reparent_idea(idea_id: int, req: ReparentRequest):
         branch = idea.get("branch") or f"idea/{idea_id}"
         if len(new_parents) > 1 or len(old_parents) > 1:
             raise HTTPException(400, "rebase works for a single parent only; use rebase: false to only change the graph")
-        if not branch_exists(branch, cwd=REPO_DIR):
+        if not branch_exists(branch, cwd=bindings.repo_dir):
             raise HTTPException(400, f"branch {branch} does not exist; use rebase: false")
         from .. import agents as _agents_mod
-        holder = _agents_mod.find_branch_holder(REPO_DIR, branch)
+        holder = _agents_mod.find_branch_holder(bindings.repo_dir, branch)
         if holder:
             raise HTTPException(
                 409,
                 f"branch '{branch}' is checked out by {holder.get('agent_id') or holder.get('worktree')}; "
                 "it must switch away (or be unregistered) before the branch can be rebased",
             )
-        default = get_default_branch(cwd=REPO_DIR)
+        default = get_default_branch(cwd=bindings.repo_dir)
         def _branch_of(ids: list[int]) -> str:
-            return store.get_idea(ids[0])["branch"] if ids else default
+            return bindings.store.get_idea(ids[0])["branch"] if ids else default
         onto = _branch_of(new_parents)
-        if not branch_exists(onto, cwd=REPO_DIR):
+        if not branch_exists(onto, cwd=bindings.repo_dir):
             raise HTTPException(400, f"new parent's branch {onto} does not exist")
         old_base_branch = _branch_of(old_parents)
-        upstream = merge_base(branch, old_base_branch, cwd=REPO_DIR) if branch_exists(old_base_branch, cwd=REPO_DIR) else None
+        upstream = merge_base(branch, old_base_branch, cwd=bindings.repo_dir) if branch_exists(old_base_branch, cwd=bindings.repo_dir) else None
         if not upstream:
-            upstream = merge_base(branch, onto, cwd=REPO_DIR)
+            upstream = merge_base(branch, onto, cwd=bindings.repo_dir)
         if not upstream:
             raise HTTPException(400, f"cannot find where {branch} branched off; use rebase: false")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         backup_ref = f"refs/the-lab/rebased/idea-{idea_id}/{stamp}"
         try:
-            rebase_info = rebase_branch_onto(branch, onto, upstream, cwd=REPO_DIR, backup_ref=backup_ref)
+            rebase_info = rebase_branch_onto(branch, onto, upstream, cwd=bindings.repo_dir, backup_ref=backup_ref)
         except RebaseConflict as e:
             raise HTTPException(409, {"error": f"rebase onto {onto} has conflicts; nothing changed", "conflicts": e.files})
         except GitError as e:
             raise HTTPException(500, sanitize_error(e))
         rebase_info.update(branch=branch, onto_branch=onto, backup_ref=backup_ref)
 
-    store.update_idea(idea_id, parent_ids=new_parents)
+    bindings.store.update_idea(idea_id, parent_ids=new_parents)
     fmt = lambda ids: ", ".join(f"#{i}" for i in ids) or "root"
     text = f"Moved in the idea graph: parents {fmt(old_parents)} → {fmt(new_parents)}."
     if rebase_info:
@@ -1026,8 +1025,8 @@ def reparent_idea(idea_id: int, req: ReparentRequest):
         )
     if req.note:
         text += f" Reason: {req.note}"
-    store.add_note(idea_id, text, level="milestone")
-    children = sorted(i["id"] for i in store.list_ideas() if idea_id in i.get("parent_ids", []))
+    bindings.store.add_note(idea_id, text, level="milestone")
+    children = sorted(i["id"] for i in bindings.store.list_ideas() if idea_id in i.get("parent_ids", []))
     return {
         "id": idea_id,
         "parent_ids": new_parents,
@@ -1060,7 +1059,7 @@ def adopt_idea(idea_id: int, request: Request, req: AdoptRequest | None = None):
         -> {"id": 5, "status": "active", "branch": "idea/5", "checked_out": true, ...}
     """
     cwd = agent_cwd(request)
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     if idea["status"] != "suggested":
@@ -1073,7 +1072,7 @@ def adopt_idea(idea_id: int, request: Request, req: AdoptRequest | None = None):
     # git would refuse the subsequent checkout anyway; the 409 gives a
     # clearer error and matches /checkout_idea behaviour.
     from .. import agents as _agents_mod
-    holder = _agents_mod.find_branch_holder(REPO_DIR, branch_name)
+    holder = _agents_mod.find_branch_holder(bindings.repo_dir, branch_name)
     if holder and str(Path(holder["worktree"]).resolve()) != str(Path(cwd).resolve()):
         held_by = holder.get("agent_id") or "the main repo"
         raise HTTPException(
@@ -1095,18 +1094,18 @@ def adopt_idea(idea_id: int, request: Request, req: AdoptRequest | None = None):
                 base = get_default_branch(cwd=cwd)
                 create_branch_from(branch_name, base, cwd=cwd)
             elif len(parent_ids) == 1:
-                parent = store.get_idea(parent_ids[0])
+                parent = bindings.store.get_idea(parent_ids[0])
                 create_branch_from(branch_name, parent["branch"], cwd=cwd)
             else:
-                parent_branches = [store.get_idea(pid)["branch"] for pid in parent_ids]
+                parent_branches = [bindings.store.get_idea(pid)["branch"] for pid in parent_ids]
                 # carry=True: uncommitted changes land on new branch, not the old one
                 conflicts = create_branch_from_merge(branch_name, parent_branches, cwd=cwd, carry=True)
                 if conflicts is not None:
                     return {"status": "conflict", "conflicts": conflicts}
 
-        store.update_idea(idea_id, status="active", branch=branch_name)
+        bindings.store.update_idea(idea_id, status="active", branch=branch_name)
         if req and req.agent_note:
-            store.add_note(idea_id, req.agent_note, level="observation")
+            bindings.store.add_note(idea_id, req.agent_note, level="observation")
         adopter, _ = _caller_identity(request)
         _resolve_suggestion_thread(
             idea_id, request,
@@ -1119,7 +1118,7 @@ def adopt_idea(idea_id: int, request: Request, req: AdoptRequest | None = None):
         # Auto-commits or stashes any uncommitted changes on the previous
         # branch, same as POST /ideas/<id>/checkout does.
         checkout_result = checkout_idea(idea_id, cwd=cwd)
-        result = store.get_idea(idea_id)
+        result = bindings.store.get_idea(idea_id)
         result["checked_out"] = True
         result["checkout"] = checkout_result
         return result

@@ -1,10 +1,11 @@
 """Immutable shared views keep complex dashboard URLs short across browsers."""
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab.routes import dashboard_views
 
 
@@ -12,7 +13,9 @@ class DashboardViewsTests(TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
-        self.patch = patch.object(dashboard_views, "REPO_DIR", self.repo); self.patch.start(); self.addCleanup(self.patch.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
         app = FastAPI()
         @app.middleware("http")
         async def identity(request: Request, call_next):

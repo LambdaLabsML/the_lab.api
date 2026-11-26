@@ -1,14 +1,15 @@
 """GET /api/v1/artifacts: the dashboard's read-only artifacts explorer."""
+from contextlib import ExitStack
 import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 
+from the_lab.app_services import bindings
 class ArtifactsListingTests(unittest.TestCase):
     def setUp(self):
         from the_lab.routes import experiments
@@ -21,8 +22,9 @@ class ArtifactsListingTests(unittest.TestCase):
         (self.root / "Zeta").mkdir()
         self.outside = Path(tempfile.mkdtemp()); self.addCleanup(lambda: os.rmdir(self.outside))
         os.symlink(self.outside, self.root / "elsewhere")
-        for p in (patch.object(experiments, "REPO_DIR", self.repo), patch("the_lab.deps.REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
         app = FastAPI(); app.include_router(experiments.router)
         self.client = TestClient(app)
 
@@ -58,8 +60,9 @@ class ArtifactEditingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name).resolve()
         (self.repo / ".the_lab" / "artifacts").mkdir(parents=True)
-        for p in (patch.object(experiments, "REPO_DIR", self.repo), patch("the_lab.deps.REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
         app = FastAPI(); app.include_router(experiments.router)
         self.client = TestClient(app)
 

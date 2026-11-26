@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from the_lab.app_services import bindings
 from the_lab.agent_cli import _resolve_api
 from the_lab.local_credentials import load_local_credentials, save_local_credentials
 from the_lab.sandbox import save_runtime_info
@@ -92,7 +93,7 @@ class SummaryApiTests(TestCase):
         from fastapi.testclient import TestClient
         from the_lab import messages
         from the_lab.routes import messages as routes
-        with TemporaryDirectory() as tmp, patch.object(routes, 'REPO_DIR', Path(tmp)):
+        with TemporaryDirectory() as tmp, bindings.override(repo_dir=Path(tmp)):
             messages._cache = messages._cache_path = None
             self.addCleanup(lambda: setattr(messages, '_cache', None))
             self.addCleanup(lambda: setattr(messages, '_cache_path', None))

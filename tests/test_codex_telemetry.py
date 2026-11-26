@@ -11,6 +11,7 @@ from concurrent.futures import Future
 import unittest
 from unittest.mock import patch
 
+from the_lab.app_services import bindings
 from the_lab import codex_usage as usage, agent_presence as presence
 
 
@@ -172,7 +173,7 @@ class AgentCostIntegrationTests(unittest.TestCase):
             repo=Path(tmp)
             agent={'agent_id':'test','worktree':str(repo/'agent'),'created_at':'2026-10-22T00:00:00Z'}
             sample={'input_tokens':1000,'cached_input_tokens':800,'output_tokens':100,'cost_usd':.00148,'cost_complete':True,'models':['gpt-6.1-sol']}
-            with patch.object(routes,'REPO_DIR',repo), patch.object(routes.agents_mod,'list_agents',return_value=[agent]), patch.object(routes.agents_mod,'list_past_agents',return_value=[]), patch.object(routes,'_find_agent_project_dir',return_value=None), patch.object(routes.codex_usage,'usage_snapshot',return_value=sample) as snapshot:
+            with bindings.override(repo_dir=repo), patch.object(routes.agents_mod,'list_agents',return_value=[agent]), patch.object(routes.agents_mod,'list_past_agents',return_value=[]), patch.object(routes,'_find_agent_project_dir',return_value=None), patch.object(routes.codex_usage,'usage_snapshot',return_value=sample) as snapshot:
                 result=routes.get_agent_costs()['test']
                 self.assertTrue(result['cost_estimated']);self.assertEqual(result['provider'],'codex')
                 self.assertEqual(result['readings'][-1]['inTok'],1000)

@@ -1,4 +1,5 @@
 """Shared-filesystem Slurm results are linked into experiment dirs, not copied."""
+from contextlib import ExitStack
 import os
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from the_lab.app_services import bindings
 from the_lab.executors.slurm import SlurmExecutor
 
 
@@ -98,10 +100,10 @@ class SharedJobFilesRouteTests(unittest.TestCase):
         res = queue_mod.Resource(name="s", kind="slurm",
                                  executor_config={"ssh_host": "local", "remote_base": str(jobs)})
         store = type("S", (), {"instance_id": "inst1"})()
-        for p in (patch.object(experiments, "REPO_DIR", self.repo), patch("the_lab.deps.REPO_DIR", self.repo),
-                  patch.object(experiments, "store", store),
-                  patch.object(queue_mod, "load_config", return_value=([res], {}))):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=store, repo_dir=self.repo))
+        contexts.enter_context(patch.object(queue_mod, "load_config", return_value=([res], {})))
         app = FastAPI(); app.include_router(experiments.router)
         self.client = TestClient(app)
 

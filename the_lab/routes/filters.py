@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .. import filters as filters_mod
 from .. import messages as messages_mod
-from ..deps import REPO_DIR, store, experiment_selection, FILTER_QUERY_DOC, WHERE_QUERY_DOC
+from ..deps import bindings, experiment_selection, FILTER_QUERY_DOC, WHERE_QUERY_DOC
 
 router = APIRouter(route_class=ClientViewRoute, prefix="/api/v1")
 
@@ -62,14 +62,14 @@ class FilterCopy(BaseModel):
 
 
 def _get_or_404(ref: str) -> dict:
-    rec = filters_mod.get_filter(REPO_DIR, ref)
+    rec = filters_mod.get_filter(bindings.repo_dir, ref)
     if rec is None:
         raise HTTPException(404, f"no saved filter {ref!r}")
     return rec
 
 
 def _matches(filter: str | None, where: str | None) -> tuple[list[dict], int]:
-    exps = store.list_all_experiments()
+    exps = bindings.store.list_all_experiments()
     pred = experiment_selection(filter, where)
     return (exps if pred is None else [e for e in exps if pred(e)]), len(exps)
 
@@ -84,7 +84,7 @@ def list_filters(include_archived: bool = False):
     ``exclude`` (labels always left out), ``owner`` and ``shared``. Only
     humans create and edit them; pass your own expression as ``where=``.
     """
-    return {"filters": filters_mod.list_filters(REPO_DIR, include_archived=include_archived)}
+    return {"filters": filters_mod.list_filters(bindings.repo_dir, include_archived=include_archived)}
 
 
 @router.get("/filters/check")
@@ -120,9 +120,12 @@ def filter_vocabulary(values_per_key: int = Query(12, ge=0, le=50)):
     ``saved``: names of saved filters (usable as ``@name``).
     """
     import collections
-    exps = store.list_all_experiments()
-    key = (id(store), len(exps), getattr(store, "_version", None), values_per_key)
-    if _vocab_cache.get("key") != key:
+    exps = bindings.store.list_all_experiments()
+    key = (bindings.identity, len(exps), bindings.store.version, values_per_key)
+    cached = _vocab_cache.get("entry")
+    if cached is not None and cached[0] == key:
+        data = cached[1]
+    else:
         meta_vals: dict[str, collections.Counter] = {}
         metric_count: collections.Counter = collections.Counter()
         tags: collections.Counter = collections.Counter()
@@ -148,15 +151,17 @@ def filter_vocabulary(values_per_key: int = Query(12, ge=0, le=50)):
             meta.append({"key": k, "count": n,
                          "values": [v for v, _ in c.most_common(values_per_key)]})
         meta.sort(key=lambda m: (-m["count"], m["key"]))
-        _vocab_cache["key"] = key
-        _vocab_cache["data"] = {
+        data = {
             "meta": meta,
             "metrics": [{"key": k, "count": n} for k, n in metric_count.most_common()],
             "tags": [{"tag": t, "count": n} for t, n in tags.most_common()],
             "statuses": [s for s, _ in statuses.most_common()],
         }
-    return {**_vocab_cache["data"],
-            "saved": [f["name"] for f in filters_mod.list_filters(REPO_DIR)]}
+        # Publish owner and value together; return this request's local value
+        # even if a concurrent lab replaces the single cached entry afterward.
+        _vocab_cache["entry"] = (key, data)
+    return {**data,
+            "saved": [f["name"] for f in filters_mod.list_filters(bindings.repo_dir)]}
 
 
 @router.get("/filters/match", include_in_schema=False)
@@ -176,7 +181,7 @@ def get_filter(ref: str):
 def create_filter(req: FilterCreate, request: Request):
     owner = _human(request, req.as_user)
     try:
-        return filters_mod.create_filter(REPO_DIR, name=req.name, expr=req.expr, owner=owner,
+        return filters_mod.create_filter(bindings.repo_dir, name=req.name, expr=req.expr, owner=owner,
                                          description=req.description, shared=req.shared,
                                          exclude=req.exclude)
     except filters_mod.FilterError as e:
@@ -200,7 +205,7 @@ def update_filter(ref: str, req: FilterUpdate, request: Request):
         cur -= {str(x) for x in req.remove_exclude or []}
         exclude = sorted(cur)
     try:
-        return filters_mod.update_filter(REPO_DIR, rec["id"], name=req.name, expr=req.expr,
+        return filters_mod.update_filter(bindings.repo_dir, rec["id"], name=req.name, expr=req.expr,
                                          description=req.description, shared=req.shared, exclude=exclude)
     except filters_mod.FilterError as e:
         raise HTTPException(400, str(e))
@@ -212,7 +217,7 @@ def archive_filter(ref: str, request: Request, as_user: str | None = None):
     rec = _get_or_404(ref)
     if rec.get("owner") != me and not rec.get("shared"):
         raise HTTPException(403, "only its owner can remove a personal filter")
-    return filters_mod.update_filter(REPO_DIR, rec["id"], archived=True)
+    return filters_mod.update_filter(bindings.repo_dir, rec["id"], archived=True)
 
 
 @router.post("/filters/{ref}/copy", status_code=201, include_in_schema=False)
@@ -220,7 +225,7 @@ def copy_filter(ref: str, req: FilterCopy, request: Request):
     owner = _human(request, req.as_user)
     rec = _get_or_404(ref)
     try:
-        return filters_mod.create_filter(REPO_DIR, name=req.name, expr=rec.get("expr") or "", owner=owner,
+        return filters_mod.create_filter(bindings.repo_dir, name=req.name, expr=rec.get("expr") or "", owner=owner,
                                          description=rec.get("description") or "", shared=req.shared,
                                          exclude=rec.get("exclude"), copied_from=rec["id"])
     except filters_mod.FilterError as e:

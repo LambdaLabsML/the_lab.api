@@ -24,15 +24,13 @@ from ..local_credentials import is_local_credential_file
 from ..response_views import FIELDS_HELP, field_names, key_catalog, select, conditional_json
 from ..git_ops import GitError, resolve_commit
 from ..deps import (
+    bindings,
     select_experiments,
     FILTER_QUERY_DOC,
     WHERE_QUERY_DOC,
     with_progress_views,
     with_run_pct,
     sanitize_error,
-    store,
-    runner,
-    REPO_DIR,
     _resolve_exp,
     _branch_diff_summary,
     _description_short,
@@ -111,7 +109,7 @@ def _list_row(exp: dict, idea_cache: dict[int, dict], metric: str | None,
     label = exp.get("label", str(exp["id"]))
     idea_id = exp["idea_id"]
     if idea_id not in idea_cache:
-        idea_cache[idea_id] = store.get_idea(idea_id)
+        idea_cache[idea_id] = bindings.store.get_idea(idea_id)
     idea = idea_cache[idea_id]
 
     # When ?metric=X is given, show only that value (the caller knows what
@@ -162,10 +160,10 @@ def _create_and_queue_experiment(
     script, flip to ``queued``, broadcast, and wake the scheduler. Returns the
     (queued) experiment record.
     """
-    exp = store.create_experiment(idea_id, description, meta=meta, tags=tags)
+    exp = bindings.store.create_experiment(idea_id, description, meta=meta, tags=tags)
 
     if script_content is not None:
-        script_path = REPO_DIR / exp["script"]
+        script_path = bindings.repo_dir / exp["script"]
         script_path.parent.mkdir(parents=True, exist_ok=True)
         script_path.write_text(_wrap_script(script_content))
         os.chmod(script_path, 0o755)
@@ -175,12 +173,12 @@ def _create_and_queue_experiment(
     # have settled. The legacy `auto_start` flag is ignored — queueing is
     # mandatory now.
     label = exp.get("label") or str(exp["id"])
-    store.update_experiment(
+    bindings.store.update_experiment(
         label,
         status="queued",
         queued_at=datetime.now(timezone.utc).isoformat(),
     )
-    exp = store.get_experiment(label) or exp
+    exp = bindings.store.get_experiment(label) or exp
     try:
         from .. import ws as ws_mod
         ws_mod.broadcaster.broadcast_soon({
@@ -190,7 +188,7 @@ def _create_and_queue_experiment(
         })
     except Exception:
         pass
-    runner.wake_scheduler()
+    bindings.runner.wake_scheduler()
     return exp
 
 
@@ -215,7 +213,7 @@ async def create_experiment(idea_id: int, req: NewExperimentRequest):
                                            "auto_start": true}
         -> {"id": 4, "idea_id": 1, "status": "running", "script": ".the_lab/scripts/4.sh", ...}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     if idea["status"] != "active":
@@ -315,7 +313,7 @@ async def batch_create_experiments(idea_id: int, req: BatchCreateExperimentsRequ
         POST /api/v1/ideas/1/experiments/batch
         -> {"created": [{"id": "1.4", "label": "1.4"}, {"id": "1.5", "label": "1.5"}], "count": 2}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "idea not found")
     if idea["status"] != "active":
@@ -376,9 +374,9 @@ def list_experiments(
     # is provided; compact the full store records so placeholders point at real
     # nested data reachable via GET /experiments/<ref>.
     if page is not None:
-        return _paginate(store.list_experiments(idea_id), page, page_size)
+        return _paginate(bindings.store.list_experiments(idea_id), page, page_size)
 
-    exps = store.list_experiments(idea_id)
+    exps = bindings.store.list_experiments(idea_id)
     results = []
     for exp in exps:
         label = exp.get("label", str(exp["id"]))
@@ -449,7 +447,7 @@ def list_all_experiments(
         if names is None:
             return _list_row(exp, idea_cache, metric, tag_list)
         return select({**exp, "meta": _visible_meta(exp)}, fields, known=_EXPERIMENT_FIELDS)
-    all_exps = select_experiments(store.list_all_experiments(), filter, where)
+    all_exps = select_experiments(bindings.store.list_all_experiments(), filter, where)
     idea_cache: dict[int, dict] = {}
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
@@ -507,10 +505,10 @@ def get_all_failed_logs(tail: int = Query(default=30, description="Number of log
         -> {"failed_experiments": [{"label": "14.1", "idea_id": 14, "log": "..."}]}
     """
     failed = []
-    for exp in store.list_all_experiments():
+    for exp in bindings.store.list_all_experiments():
         if exp.get("status") == "failed":
             _published_file_path(exp["script"].replace(".sh", ".log"))
-            log = runner.get_log(exp["id"], tail=tail)
+            log = bindings.runner.get_log(exp["id"], tail=tail)
             failed.append({
                 "label": exp.get("label", str(exp["id"])),
                 "idea_id": exp["idea_id"],
@@ -535,7 +533,7 @@ def list_tags():
         -> {"tags": [{"tag": "baseline", "count": 3}, {"tag": "v2", "count": 1}]}
     """
     tag_counts: dict[str, int] = {}
-    for exp in store.list_all_experiments():
+    for exp in bindings.store.list_all_experiments():
         for tag in exp.get("tags") or []:
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
     return {"tags": [{"tag": t, "count": c} for t, c in sorted(tag_counts.items())]}
@@ -555,7 +553,7 @@ def rename_tag(req: RenameTagRequest):
         -> {"old": "basline", "new": "baseline", "updated": 2}
     """
     updated = 0
-    for exp in store.list_all_experiments():
+    for exp in bindings.store.list_all_experiments():
         tags = exp.get("tags") or []
         if req.old in tags:
             new_tags = [req.new if t == req.old else t for t in tags]
@@ -566,7 +564,7 @@ def rename_tag(req: RenameTagRequest):
                 if t not in seen:
                     seen.add(t)
                     deduped.append(t)
-            store.update_experiment(exp["id"], tags=deduped)
+            bindings.store.update_experiment(exp["id"], tags=deduped)
             updated += 1
     return {"old": req.old, "new": req.new, "updated": updated}
 
@@ -592,7 +590,7 @@ def update_experiment_tags(exp_ref: str, req: UpdateTagsRequest):
     for t in req.add:
         if t not in tags:
             tags.append(t)
-    store.update_experiment(exp["id"], tags=tags)
+    bindings.store.update_experiment(exp["id"], tags=tags)
     return {"label": exp.get("label", exp["id"]), "tags": tags}
 
 
@@ -606,7 +604,7 @@ def batch_update_tags(req: UpdateTagsRequest, experiments: str = Query(..., desc
     labels = [l.strip() for l in experiments.split(",") if l.strip()]
     updated = []
     for label in labels:
-        exp = store.resolve_experiment(label)
+        exp = bindings.store.resolve_experiment(label)
         if not exp:
             continue
         tags = list(exp.get("tags") or [])
@@ -616,7 +614,7 @@ def batch_update_tags(req: UpdateTagsRequest, experiments: str = Query(..., desc
         for t in req.add:
             if t not in tags:
                 tags.append(t)
-        store.update_experiment(exp["id"], tags=tags)
+        bindings.store.update_experiment(exp["id"], tags=tags)
         updated.append({"label": exp.get("label", exp["id"]), "tags": tags})
     return {"updated": len(updated), "experiments": updated}
 
@@ -653,7 +651,7 @@ def compare_experiments(
 
     experiments = []
     for eid in exp_ids:
-        exp = store.get_experiment(eid)
+        exp = bindings.store.get_experiment(eid)
         if not exp:
             raise HTTPException(404, f"experiment {eid} not found")
         experiments.append(exp)
@@ -683,7 +681,7 @@ def compare_experiments(
 
     idea_descs = []
     for e in experiments:
-        idea = store.get_idea(e["idea_id"])
+        idea = bindings.store.get_idea(e["idea_id"])
         idea_descs.append({"idea_id": e["idea_id"], "idea_description": idea["description"] if idea else None})
     idea_desc_diff = idea_descs if len(set(d["idea_description"] for d in idea_descs)) > 1 else None
 
@@ -730,7 +728,7 @@ async def analyze_experiments(req: AnalyzeRequest):
 
     # Validate script name (prevent path traversal)
     script_name = req.script.replace("/", "").replace("\\", "").replace("..", "")
-    tools_dir = REPO_DIR / ".the_lab" / "artifacts" / "trace_tools"
+    tools_dir = bindings.repo_dir / ".the_lab" / "artifacts" / "trace_tools"
     script_path = None
     for ext in ("", ".py", ".sh"):
         candidate = tools_dir / (script_name + ext)
@@ -744,23 +742,23 @@ async def analyze_experiments(req: AnalyzeRequest):
     # Build manifest with experiment metadata and paths
     experiments = []
     for eid in req.experiment_ids:
-        exp = store.get_experiment(eid)
+        exp = bindings.store.get_experiment(eid)
         if not exp:
             raise HTTPException(404, f"experiment {eid} not found")
-        idea = store.get_idea(exp["idea_id"])
-        exp_dir = str(store.lab_dir / str(exp["idea_id"]))
+        idea = bindings.store.get_idea(exp["idea_id"])
+        exp_dir = str(bindings.store.lab_dir / str(exp["idea_id"]))
         # Find rollout output dir from meta if available
         rollout_dir = None
         meta = exp.get("meta") or {}
         for key in ("outdir", "rollout_outdir"):
             if key in meta:
-                candidate = REPO_DIR / meta[key]
+                candidate = bindings.repo_dir / meta[key]
                 if candidate.exists():
                     rollout_dir = str(candidate)
                     break
         # Also check standard location: {exp_id}_rollouts/
         if not rollout_dir:
-            standard = store.lab_dir / str(exp["idea_id"]) / f"{eid}_rollouts"
+            standard = bindings.store.lab_dir / str(exp["idea_id"]) / f"{eid}_rollouts"
             if standard.exists():
                 rollout_dir = str(standard)
         experiments.append({
@@ -771,8 +769,8 @@ async def analyze_experiments(req: AnalyzeRequest):
             "status": exp.get("status"),
             "dir": exp_dir,
             "rollout_dir": rollout_dir,
-            "script_path": str(REPO_DIR / exp["script"]) if exp.get("script") else None,
-            "log_path": str((REPO_DIR / exp["script"]).with_suffix(".log")) if exp.get("script") else None,
+            "script_path": str(bindings.repo_dir / exp["script"]) if exp.get("script") else None,
+            "log_path": str((bindings.repo_dir / exp["script"]).with_suffix(".log")) if exp.get("script") else None,
             "meta": meta,
             "metrics": exp.get("metrics"),
             "tags": exp.get("tags", []),
@@ -794,7 +792,7 @@ async def analyze_experiments(req: AnalyzeRequest):
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(REPO_DIR),
+            cwd=str(bindings.repo_dir),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
 
@@ -857,7 +855,7 @@ def compare_curves(
         raise HTTPException(400, "ids must be comma-separated integers")
     result = []
     for eid in exp_ids:
-        points = store.get_timeseries(eid)
+        points = bindings.store.get_timeseries(eid)
         if points is None:
             raise HTTPException(404, f"experiment {eid} not found")
         curve = [{"step": p.get("step"), key: p.get(key)} for p in points if key in p]
@@ -878,7 +876,7 @@ def _shared_job_roots() -> list[Path]:
     into experiment dirs: ``<remote_base>/<instance_id>`` on a shared FS."""
     try:
         from .. import queue as queue_mod
-        resources, _ = queue_mod.load_config(REPO_DIR)
+        resources, _ = queue_mod.load_config(bindings.repo_dir)
     except Exception:
         return []
     roots = []
@@ -891,8 +889,8 @@ def _shared_job_roots() -> list[Path]:
             continue
         base = str(cfg.get("remote_base") or "$HOME/.thelab/jobs").replace("$HOME", "~")
         root = Path(os.path.expanduser(base))
-        if store.instance_id:
-            root = root / store.instance_id
+        if bindings.store.instance_id:
+            root = root / bindings.store.instance_id
         try:
             roots.append(root.resolve())
         except OSError:
@@ -956,7 +954,7 @@ def _published_file_path(file_path: str, *, allow_image: bool = False, repo_dir:
             or "\\" in file_path or "\x00" in file_path):
         raise HTTPException(403, "access denied")
     try:
-        repo = (REPO_DIR if repo_dir is None else repo_dir).resolve()
+        repo = (bindings.repo_dir if repo_dir is None else repo_dir).resolve()
         target = (repo / requested).resolve()
         for relative_root in _PUBLISHED_ROOTS:
             try:
@@ -1200,7 +1198,7 @@ async def write_artifact_file(request: Request, path: str = Query(...)):
     version = _artifact_version(data)
     rel = target.relative_to(_artifacts_root()).as_posix()
     try:
-        with open(REPO_DIR / ".the_lab" / "artifact_edits.jsonl", "a") as log:
+        with open(bindings.repo_dir / ".the_lab" / "artifact_edits.jsonl", "a") as log:
             log.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "user": "user",
                                   "path": rel, "version": version, "bytes": len(data),
                                   "created": not exists}) + "\n")
@@ -1278,7 +1276,7 @@ def serve_repo_file(file_path: str, request: Request = None):
 def _queue_position(exp_id) -> int | None:
     """1-based position of *exp_id* in the scheduler's queued/pending order."""
     queue = [
-        e for e in store.list_all_experiments()
+        e for e in bindings.store.list_all_experiments()
         if e.get("status") in ("queued", "pending")
     ]
     queue.sort(key=lambda e: (
@@ -1311,7 +1309,7 @@ def _visible_meta(exp: dict) -> dict:
 @router.get("/experiments/list")
 def list_experiment_keys(prefix: str = ""):
     """Discover experiment field paths without returning their values."""
-    return key_catalog(({**exp, "meta": _visible_meta(exp)} for exp in store.list_all_experiments()),
+    return key_catalog(({**exp, "meta": _visible_meta(exp)} for exp in bindings.store.list_all_experiments()),
                        known=_EXPERIMENT_FIELDS, prefix=prefix, views=_EXPERIMENT_VIEWS)
 
 
@@ -1437,7 +1435,7 @@ def delete_experiment(exp_ref: str):
     exp_id = exp["id"]
     if exp.get("status") == "running":
         raise HTTPException(400, "running experiment must be cancelled before deletion")
-    deleted = store.delete_experiment(exp_id)
+    deleted = bindings.store.delete_experiment(exp_id)
     if deleted is None:
         raise HTTPException(404, "experiment not found")
     try:
@@ -1512,7 +1510,7 @@ async def start_experiment(exp_ref: str, req: StartExperimentRequest | None = No
         meta_update["timeout"] = float(req.timeout)
     # Clear any leftover error / finished_at from a previous failed run so
     # the row reads cleanly as queued.
-    store.update_experiment(
+    bindings.store.update_experiment(
         label,
         status="queued",
         meta=meta_update,
@@ -1520,7 +1518,7 @@ async def start_experiment(exp_ref: str, req: StartExperimentRequest | None = No
         finished_at=None,
         queued_at=datetime.now(timezone.utc).isoformat(),
     )
-    exp_queued = store.get_experiment(label) or exp_check
+    exp_queued = bindings.store.get_experiment(label) or exp_check
     try:
         from .. import ws as ws_mod
         ws_mod.broadcaster.broadcast_soon({
@@ -1530,11 +1528,11 @@ async def start_experiment(exp_ref: str, req: StartExperimentRequest | None = No
         })
     except Exception:
         pass
-    runner.wake_scheduler()
+    bindings.runner.wake_scheduler()
 
     # SHORT response (same slimming as /cancel): id/label/queue_position,
     # not the full record — that stays behind GET /experiments/{ref}.
-    exp = store.get_experiment(label) or exp_check
+    exp = bindings.store.get_experiment(label) or exp_check
     return {
         "status": "queued",
         "id": exp["id"],
@@ -1571,14 +1569,14 @@ async def rerun_experiment(exp_ref: str):
     source = _resolve_exp(exp_ref)
     idea_id = source["idea_id"]
 
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "parent idea not found")
     if idea["status"] != "active":
         raise HTTPException(400, f"idea is {idea['status']}, reopen it before rerunning experiments")
 
     # Read the source experiment's script
-    script_path = REPO_DIR / source["script"]
+    script_path = bindings.repo_dir / source["script"]
     if not script_path.exists():
         raise HTTPException(400, f"script file not found: {source['script']}")
     script_content = script_path.read_text()
@@ -1591,12 +1589,12 @@ async def rerun_experiment(exp_ref: str):
     stale_keys = {"slurm_job_id", "worktree", "pid", "git_commit", "git_branch"}
     clean_meta = {k: v for k, v in (source.get("meta") or {}).items()
                   if k not in stale_keys}
-    new_exp = store.create_experiment(
+    new_exp = bindings.store.create_experiment(
         idea_id, desc, meta=clean_meta, tags=source.get("tags"),
     )
 
     # Write the script (reuse content as-is — it's already wrapped)
-    new_script_path = REPO_DIR / new_exp["script"]
+    new_script_path = bindings.repo_dir / new_exp["script"]
     new_script_path.parent.mkdir(parents=True, exist_ok=True)
     new_script_path.write_text(script_content)
     os.chmod(new_script_path, 0o755)
@@ -1605,12 +1603,12 @@ async def rerun_experiment(exp_ref: str):
     # resource capacity, priorities, and parallel-job caps instead of
     # racing past the scheduler.
     label = new_exp.get("label") or str(new_exp["id"])
-    store.update_experiment(
+    bindings.store.update_experiment(
         label,
         status="queued",
         queued_at=datetime.now(timezone.utc).isoformat(),
     )
-    new_exp = store.get_experiment(label) or new_exp
+    new_exp = bindings.store.get_experiment(label) or new_exp
     try:
         from .. import ws as ws_mod
         ws_mod.broadcaster.broadcast_soon({
@@ -1620,7 +1618,7 @@ async def rerun_experiment(exp_ref: str):
         })
     except Exception:
         pass
-    runner.wake_scheduler()
+    bindings.runner.wake_scheduler()
 
     # SHORT response (same slimming as /start and /cancel).
     src_label = source.get("label", str(source["id"]))
@@ -1678,7 +1676,7 @@ async def clone_experiment(req: CloneExperimentRequest):
     """
     source = _resolve_exp(req.clone_of)
     idea_id = source["idea_id"]
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         raise HTTPException(404, "parent idea not found")
     if idea["status"] != "active":
@@ -1686,7 +1684,7 @@ async def clone_experiment(req: CloneExperimentRequest):
 
     reject_runtime_meta_keys(req.overrides, where="overrides")
 
-    script_path = REPO_DIR / source["script"]
+    script_path = bindings.repo_dir / source["script"]
     if not script_path.exists():
         raise HTTPException(400, f"script file not found: {source['script']}")
     script_content = script_path.read_text()
@@ -1700,7 +1698,7 @@ async def clone_experiment(req: CloneExperimentRequest):
     resolved_commit = None
     if req.commit:
         try:
-            resolved_commit = resolve_commit(req.commit, cwd=REPO_DIR)
+            resolved_commit = resolve_commit(req.commit, cwd=bindings.repo_dir)
         except GitError as e:
             raise HTTPException(400, sanitize_error(e))
 
@@ -1735,19 +1733,19 @@ async def clone_experiment(req: CloneExperimentRequest):
             origin = f"{src_label}: {src_desc}" if src_desc else src_label
             description = f"{summary} · from {origin}" if summary else f"repeat of {origin}"
 
-        new_exp = store.create_experiment(
+        new_exp = bindings.store.create_experiment(
             idea_id, description, meta=clone_meta, tags=tags, trusted_meta=trusted_meta,
         )
-        new_script_path = REPO_DIR / new_exp["script"]
+        new_script_path = bindings.repo_dir / new_exp["script"]
         new_script_path.parent.mkdir(parents=True, exist_ok=True)
         new_script_path.write_text(script_content)
         os.chmod(new_script_path, 0o755)
 
         label = new_exp.get("label") or str(new_exp["id"])
-        store.update_experiment(
+        bindings.store.update_experiment(
             label, status="queued", queued_at=datetime.now(timezone.utc).isoformat(),
         )
-        new_exp = store.get_experiment(label) or new_exp
+        new_exp = bindings.store.get_experiment(label) or new_exp
         try:
             from .. import ws as ws_mod
             ws_mod.broadcaster.broadcast_soon({
@@ -1758,7 +1756,7 @@ async def clone_experiment(req: CloneExperimentRequest):
         created.append({"id": new_exp["id"], "label": label})
         diffs.append({"label": label, "diff": meta_settings_diff(source_meta, new_exp.get("meta") or {})})
 
-    runner.wake_scheduler()
+    bindings.runner.wake_scheduler()
 
     return {
         "clone_of": src_label,
@@ -1792,14 +1790,14 @@ async def cancel_experiment(exp_ref: str):
     """
     exp = _resolve_exp(exp_ref)
     try:
-        result = await runner.cancel(exp["id"])
+        result = await bindings.runner.cancel(exp["id"])
     except Exception:
         result = None
     # If runner.cancel returned None or raised, re-fetch the experiment.
     # The cancel side effect may still have succeeded (process killed,
     # status updated by the watch task) — only return 404 if the
     # experiment really isn't in the store.
-    latest = result if result is not None else store.get_experiment(exp["id"])
+    latest = result if result is not None else bindings.store.get_experiment(exp["id"])
     if latest is None:
         raise HTTPException(404, "experiment not found")
 
@@ -1851,7 +1849,7 @@ def get_experiment_log(
     # still need the complete file.
     want_full = bool(grep) or full or head is not None or not tail
     _published_file_path(exp["script"].replace(".sh", ".log"))
-    raw = runner.get_log(exp["id"], tail=None if want_full else tail)
+    raw = bindings.runner.get_log(exp["id"], tail=None if want_full else tail)
     if raw is None:
         raise HTTPException(404, "experiment log not found")
     raw = redact_text(raw)
@@ -1907,14 +1905,14 @@ def _resolve_output_path(script_relpath: str | None):
     if not script_relpath:
         return None, None
     _published_file_path(script_relpath)
-    script_path = REPO_DIR / script_relpath
+    script_path = bindings.repo_dir / script_relpath
     html_path = script_path.parent / (script_path.stem + ".output.html")
     if html_path.exists():
-        _published_file_path(html_path.relative_to(REPO_DIR).as_posix())
+        _published_file_path(html_path.relative_to(bindings.repo_dir).as_posix())
         return html_path, "html"
     md_path = script_path.parent / (script_path.stem + ".output.md")
     if md_path.exists():
-        _published_file_path(md_path.relative_to(REPO_DIR).as_posix())
+        _published_file_path(md_path.relative_to(bindings.repo_dir).as_posix())
         return md_path, "md"
     return None, None
 
@@ -1939,7 +1937,7 @@ def get_experiment_output(exp_ref: str, request: Request):
     output_path, fmt = _resolve_output_path(exp.get("script"))
     if output_path is None:
         raise HTTPException(404, "output file not found")
-    base_path = str(output_path.parent.relative_to(REPO_DIR))
+    base_path = str(output_path.parent.relative_to(bindings.repo_dir))
     # Always revalidate — agents append to output files after the experiment
     # completes (e.g. summary/post-mortem), so a stale cached response would
     # hide updates — but let an unchanged file revalidate to a 304 instead of
@@ -1971,7 +1969,7 @@ _HEARTBEAT_KEEP = 500  # bound the sidecar so it can't grow without limit
 
 def _heartbeat_path(script: str):
     """Sidecar file (next to `.progress`) holding one ISO timestamp per beat."""
-    return REPO_DIR / script.replace(".sh", ".heartbeats")
+    return bindings.repo_dir / script.replace(".sh", ".heartbeats")
 
 
 def _record_heartbeat(script: str) -> None:
@@ -2132,10 +2130,10 @@ async def post_experiment_progress(exp_ref: str, request: Request):
     # have a watcher in flight after Slurm has started the replacement.
     callback_job = request.headers.get("X-The-Lab-Slurm-Job-ID", "")
     callback_generation = request.headers.get("X-The-Lab-Restart-Count")
-    async with runner.label_lock(label):
+    async with bindings.runner.label_lock(label):
         # Re-read after the request-body await: a requeue/replacement may have
         # happened while FastAPI was receiving the callback body.
-        exp = store.get_experiment(label)
+        exp = bindings.store.get_experiment(label)
         if not exp or exp.get("status") != "running":
             raise HTTPException(409, "experiment is no longer running")
         meta = dict(exp.get("meta") or {})
@@ -2157,14 +2155,12 @@ async def post_experiment_progress(exp_ref: str, request: Request):
 
         # Keep the lock through the off-loop writes: a monitor cannot pull old
         # output and then overwrite this generation's progress snapshot.
-        progress_path = REPO_DIR / exp["script"].replace(".sh", ".progress")
-        loop = asyncio.get_running_loop()
+        progress_path = bindings.repo_dir / exp["script"].replace(".sh", ".progress")
         try:
-            await loop.run_in_executor(
-                None, lambda: jsonio.write_json(progress_path, body, indent=0))
+            await asyncio.to_thread(jsonio.write_json, progress_path, body, indent=0)
         except OSError as exc:
             raise HTTPException(500, f"could not write progress file: {sanitize_error(exc)}")
-        await loop.run_in_executor(None, _record_heartbeat, exp["script"])
+        await asyncio.to_thread(_record_heartbeat, exp["script"])
 
     # Broadcast immediately — no rsync lag.
     ws_mod.broadcaster.broadcast_soon({
@@ -2187,11 +2183,11 @@ async def pull_experiment_results(exp_ref: str):
     """
     exp = _resolve_exp(exp_ref)
     label = exp.get("label") or str(exp["id"])
-    async with runner.label_lock(label):
-        current = store.get_experiment(label)
+    async with bindings.runner.label_lock(label):
+        current = bindings.store.get_experiment(label)
         if not current or current.get("status") != "running":
             raise HTTPException(409, "experiment is no longer running")
-        ok = await runner.pull_results_for_label(label)
+        ok = await bindings.runner.pull_results_for_label(label)
     return {"ok": ok, "label": label}
 
 
@@ -2211,11 +2207,11 @@ async def reload_experiment(exp_ref: str):
     Example:
         POST /api/v1/experiments/12.3/reload
     """
-    known = store.resolve_experiment(exp_ref)
+    known = bindings.store.resolve_experiment(exp_ref)
     label = known["label"] if known else str(exp_ref).strip()
-    async with runner.label_lock(label):
+    async with bindings.runner.label_lock(label):
         try:
-            exp = store.reload_experiment(label)
+            exp = bindings.store.reload_experiment(label)
         except KeyError:
             raise HTTPException(404, f"no experiment file on disk for '{exp_ref}' (expected a label like '12.3')")
         except ValueError as e:
@@ -2255,7 +2251,7 @@ def get_experiment_timeseries(
     """
     exp = _resolve_exp(exp_ref)
     _published_file_path(Path(exp["script"]).with_suffix(".metrics.jsonl").as_posix())
-    points = store.get_timeseries(exp["id"])
+    points = bindings.store.get_timeseries(exp["id"])
     if points is None:
         raise HTTPException(404, "experiment not found")
     if keys:
@@ -2322,8 +2318,8 @@ async def requeue_experiment(exp_ref: str, req: RequeueRequest | None = None):
     now = datetime.now(timezone.utc).isoformat()
     reason = (req.reason if req else None) or "preempted"
 
-    async with runner.label_lock(label):
-        exp = store.get_experiment(label) or exp
+    async with bindings.runner.label_lock(label):
+        exp = bindings.store.get_experiment(label) or exp
         meta = dict(exp.get("meta") or {})
     # Modern wrappers use Slurm's native REQUEUE and never ask the Lab to
     # submit again.  Treat even an unfenced old callback as an acknowledgement
@@ -2336,20 +2332,20 @@ async def requeue_experiment(exp_ref: str, req: RequeueRequest | None = None):
                 raise HTTPException(409, "stale Slurm requeue callback")
             if req and req.restart_count is not None and req.restart_count != int(meta.get("slurm_restart_count") or 0):
                 raise HTTPException(409, "stale Slurm requeue generation")
-            return store.get_experiment(label) or exp
+            return bindings.store.get_experiment(label) or exp
         slurm_attempts = list(meta.get("slurm_attempts") or [])
         slurm_attempts.append({
             "job_id": meta.get("slurm_job_id"), "reason": reason, "at": now,
         })
         meta["slurm_attempts"] = slurm_attempts
         meta.pop("slurm_job_id", None)
-        updated = store.update_experiment_if(
+        updated = bindings.store.update_experiment_if(
             label, expected_status=("running", "failed"), status="queued",
             queued_at=now, meta=meta, error=None,
         )
         if updated is None:
-            return store.get_experiment(label) or exp
-    runner.wake_scheduler()
+            return bindings.store.get_experiment(label) or exp
+    bindings.runner.wake_scheduler()
 
     try:
         from .. import ws as ws_mod
@@ -2361,7 +2357,7 @@ async def requeue_experiment(exp_ref: str, req: RequeueRequest | None = None):
     except Exception:
         pass
 
-    return updated or store.get_experiment(label) or exp
+    return updated or bindings.store.get_experiment(label) or exp
 
 
 @router.post("/experiments/{exp_ref}/recover-budget-completion")
@@ -2377,13 +2373,13 @@ async def recover_budget_completion(exp_ref: str, dry_run: bool = True):
 
     exp = _resolve_exp(exp_ref)
     label = exp["label"]
-    async with runner.label_lock(label):
+    async with bindings.runner.label_lock(label):
         exp = _resolve_exp(label)
         meta = dict(exp.get("meta") or {})
         if exp.get("status") == "completed" and meta.get("budget_completion_recovery"):
             return {"label": label, "status": "completed", "already_recovered": True,
                     "metrics": exp.get("metrics")}
-        path = REPO_DIR / ".the_lab" / "experiments" / str(exp["idea_id"]) / str(exp["seq"]) / "script.log"
+        path = bindings.repo_dir / ".the_lab" / "experiments" / str(exp["idea_id"]) / str(exp["seq"]) / "script.log"
         try:
             output = await asyncio.to_thread(path.read_text)
             evidence = validate_budget_completion(exp, output)
@@ -2396,7 +2392,7 @@ async def recover_budget_completion(exp_ref: str, dry_run: bool = True):
                  "original_slurm_state": meta.get("slurm_state"),
                  **{k: v for k, v in evidence.items() if k != "metrics"}}
         meta["budget_completion_recovery"] = audit
-        updated = store.update_experiment_if(
+        updated = bindings.store.update_experiment_if(
             exp["id"], expected_status="failed", expected_job_id=meta.get("slurm_job_id"),
             expected_generation=int(meta.get("slurm_restart_count") or 0),
             status="completed", error=None, status_msg="Recovered expected budget completion",
@@ -2404,7 +2400,7 @@ async def recover_budget_completion(exp_ref: str, dry_run: bool = True):
         )
         if updated is None:
             raise HTTPException(409, detail="experiment changed during recovery")
-    store.add_note(exp["idea_id"], f"Recovered {label} as expected budget completion; "
+    bindings.store.add_note(exp["idea_id"], f"Recovered {label} as expected budget completion; "
                    f"original failure preserved in meta.budget_completion_recovery; "
                    f"log SHA256 {evidence['log_sha256']}", level="milestone")
     return {"label": label, "status": "completed", "metrics": evidence["metrics"], "audit": audit}
@@ -2422,13 +2418,13 @@ async def recover_context_budget_completion(exp_ref: str, dry_run: bool = True):
 
     exp = _resolve_exp(exp_ref)
     label = exp["label"]
-    async with runner.label_lock(label):
+    async with bindings.runner.label_lock(label):
         exp = _resolve_exp(label)
         meta = dict(exp.get("meta") or {})
         if exp.get("status") == "completed" and meta.get("context_budget_completion_recovery"):
             return {"label": label, "status": "completed", "already_recovered": True,
                     "metrics": exp.get("metrics")}
-        path = REPO_DIR / ".the_lab" / "experiments" / str(exp["idea_id"]) / str(exp["seq"]) / "script.log"
+        path = bindings.repo_dir / ".the_lab" / "experiments" / str(exp["idea_id"]) / str(exp["seq"]) / "script.log"
         try:
             output = await asyncio.to_thread(path.read_text)
             evidence = validate_context_budget_completion(exp, output)
@@ -2441,7 +2437,7 @@ async def recover_context_budget_completion(exp_ref: str, dry_run: bool = True):
                  "original_slurm_state": meta.get("slurm_state"),
                  **{k: v for k, v in evidence.items() if k != "metrics"}}
         meta["context_budget_completion_recovery"] = audit
-        updated = store.update_experiment_if(
+        updated = bindings.store.update_experiment_if(
             exp["id"], expected_status="failed", expected_job_id=meta.get("slurm_job_id"),
             expected_generation=int(meta.get("slurm_restart_count") or 0),
             status="completed", error=None,
@@ -2450,7 +2446,7 @@ async def recover_context_budget_completion(exp_ref: str, dry_run: bool = True):
         )
         if updated is None:
             raise HTTPException(409, detail="experiment changed during recovery")
-    store.add_note(exp["idea_id"], f"Recovered {label} after strict-context caps; "
+    bindings.store.add_note(exp["idea_id"], f"Recovered {label} after strict-context caps; "
                    f"original failure preserved in meta.context_budget_completion_recovery; "
                    f"log SHA256 {evidence['log_sha256']}", level="milestone")
     return {"label": label, "status": "completed", "metrics": evidence["metrics"], "audit": audit}
@@ -2471,8 +2467,8 @@ async def slurm_done(exp_ref: str, req: SlurmDoneRequest | None = None):
     """
     exp = _resolve_exp(exp_ref)
     label = exp.get("label") or str(exp["id"])
-    async with runner.label_lock(label):
-        exp = store.get_experiment(label) or exp
+    async with bindings.runner.label_lock(label):
+        exp = bindings.store.get_experiment(label) or exp
         meta = dict(exp.get("meta") or {})
         if meta.get("slurm_native_requeue"):
         # Completion callbacks cannot terminalize an attempt: native requeue
@@ -2482,12 +2478,12 @@ async def slurm_done(exp_ref: str, req: SlurmDoneRequest | None = None):
                 raise HTTPException(409, "stale Slurm completion callback")
             if req.restart_count is None or req.restart_count != int(meta.get("slurm_restart_count") or 0):
                 raise HTTPException(409, "stale Slurm completion generation")
-            return store.get_experiment(label) or exp
+            return bindings.store.get_experiment(label) or exp
         exit_code = (req.exit_code if req else None) or 0
         now = datetime.now(timezone.utc).isoformat()
 
         if exit_code != 0:
-            updated = store.update_experiment_if(
+            updated = bindings.store.update_experiment_if(
                 label, expected_status="running", status="failed",
                 error=f"slurm job exited with code {exit_code}", pid=None,
                 finished_at=now,
@@ -2495,7 +2491,7 @@ async def slurm_done(exp_ref: str, req: SlurmDoneRequest | None = None):
         else:
             updated = None
     if exit_code != 0:
-        runner.wake_scheduler()
+        bindings.runner.wake_scheduler()
         try:
             from .. import ws as ws_mod
             ws_mod.broadcaster.broadcast_soon({
@@ -2507,9 +2503,9 @@ async def slurm_done(exp_ref: str, req: SlurmDoneRequest | None = None):
             })
         except Exception:
             pass
-        return updated or store.get_experiment(label) or exp
+        return updated or bindings.store.get_experiment(label) or exp
     # exit_code == 0: monitor handles real completion; just acknowledge
-    return store.get_experiment(label) or exp
+    return bindings.store.get_experiment(label) or exp
 
 
 @router.get("/ideas/{idea_id}/experiments/{exp_ref}/progress")

@@ -17,7 +17,7 @@ from .. import agent_presence, codex_usage
 from .. import agents as agents_mod
 from .. import jsonio
 from .. import messages as messages_mod
-from ..deps import REPO_DIR, sanitize_error, store
+from ..deps import bindings, sanitize_error
 from ..git_ops import get_current_branch
 
 _costs_lock = threading.Lock()
@@ -46,7 +46,7 @@ def _enrich(entry: dict) -> dict:
             m = _IDEA_BRANCH_RE.match(branch or "")
             if m:
                 idea_id = int(m.group(1))
-                idea = store.get_idea(idea_id)
+                idea = bindings.store.get_idea(idea_id)
                 if idea:
                     out["current_idea"] = {
                         "id": idea["id"],
@@ -57,7 +57,7 @@ def _enrich(entry: dict) -> dict:
         pass
     try:
         unread = messages_mod.unread_for(
-            REPO_DIR, agent_id=entry.get("agent_id"), role=entry.get("role"),
+            bindings.repo_dir, agent_id=entry.get("agent_id"), role=entry.get("role"),
             automatic_only=True,
         )
         out["unread_messages"] = len(unread)
@@ -65,14 +65,14 @@ def _enrich(entry: dict) -> dict:
         out["unread_messages"] = 0
     # Is the agent actively waiting on `the-lab messages` right now?
     try:
-        lp = agents_mod.read_listening(REPO_DIR).get(entry.get("agent_id"))
+        lp = agents_mod.read_listening(bindings.repo_dir).get(entry.get("agent_id"))
         out["last_message_poll"] = lp
         out["listening"] = agents_mod.is_listening(lp)
     except Exception:
         out["listening"] = False
     try:
         exact_claude = Path.home() / ".claude" / "projects" / _worktree_project_dir(worktree) if worktree else None
-        out["activity"] = agent_presence.snapshot(REPO_DIR, out, claude_dir=exact_claude)
+        out["activity"] = agent_presence.snapshot(bindings.repo_dir, out, claude_dir=exact_claude)
     except Exception:
         out["activity"] = {"state": "unknown", "working": False, "idle_candidate": False,
                            "reason": "Session telemetry unavailable"}
@@ -127,12 +127,12 @@ def register_agent(req: RegisterAgentRequest, request: Request):
     if req.resume_agent_id:
         _require_own_agent(request, req.resume_agent_id)
     try:
-        live = len(agents_mod.list_agents(REPO_DIR))
+        live = len(agents_mod.list_agents(bindings.repo_dir))
     except Exception:
         live = 0
     already_live = bool(
         req.resume_agent_id
-        and agents_mod.lookup_agent(REPO_DIR, req.resume_agent_id)
+        and agents_mod.lookup_agent(bindings.repo_dir, req.resume_agent_id)
     )
     if live >= MAX_REGISTERED_AGENTS and not already_live:
         raise HTTPException(
@@ -144,7 +144,7 @@ def register_agent(req: RegisterAgentRequest, request: Request):
     try:
         if req.resume_agent_id:
             result = agents_mod.reactivate_agent(
-                REPO_DIR,
+                bindings.repo_dir,
                 req.resume_agent_id,
                 role=req.role,
                 pid=req.pid,
@@ -152,7 +152,7 @@ def register_agent(req: RegisterAgentRequest, request: Request):
             )
         else:
             result = agents_mod.register_agent(
-                REPO_DIR, store, role=req.role, pid=req.pid, host=req.host,
+                bindings.repo_dir, bindings.store, role=req.role, pid=req.pid, host=req.host,
             )
     except (KeyError, FileNotFoundError) as e:
         raise HTTPException(404, str(e))
@@ -169,14 +169,14 @@ def register_agent(req: RegisterAgentRequest, request: Request):
     except Exception:
         pass
     # Registry entries are shared dicts: never attach response-only keys.
-    return {**result, **messages_mod.threads_digest(REPO_DIR, agent_id=result.get("agent_id"), role=result.get("role"))}
+    return {**result, **messages_mod.threads_digest(bindings.repo_dir, agent_id=result.get("agent_id"), role=result.get("role"))}
 
 
 @router.get("/api/v1/agents")
 def list_registered_agents():
     """List all currently registered agents, each enriched with the branch /
     idea they're currently checked out on plus an unread-message count."""
-    return [_enrich(e) for e in agents_mod.list_agents(REPO_DIR)]
+    return [_enrich(e) for e in agents_mod.list_agents(bindings.repo_dir)]
 
 
 @router.get("/api/v1/agents/past")
@@ -190,7 +190,7 @@ def list_past_agents_endpoint(
     page_size: int = Query(default=10, description="Items per page when paginating."),
 ):
     """Return the 200 most recently completed agents."""
-    past = agents_mod.list_past_agents(REPO_DIR)
+    past = agents_mod.list_past_agents(bindings.repo_dir)
     # Pager feedback (OPT-IN): page is None -> unchanged bare list. list_past_agents
     # is already newest-first; sort by completed_at desc to be explicit before slicing.
     if page is not None:
@@ -239,7 +239,7 @@ def get_agent_costs():
     """
     from datetime import datetime, timezone
 
-    cache_path = REPO_DIR / ".the_lab" / "agent_costs.json"
+    cache_path = bindings.repo_dir / ".the_lab" / "agent_costs.json"
 
     with _costs_lock:
         try:
@@ -247,8 +247,8 @@ def get_agent_costs():
         except Exception:
             cache = {}
 
-    live_agents = agents_mod.list_agents(REPO_DIR)
-    past_agents = agents_mod.list_past_agents(REPO_DIR)
+    live_agents = agents_mod.list_agents(bindings.repo_dir)
+    past_agents = agents_mod.list_past_agents(bindings.repo_dir)
     live_ids = {a["agent_id"] for a in live_agents}
 
     to_compute: list[dict] = []
@@ -399,7 +399,7 @@ def _require_own_agent(request: Request, agent_id: str) -> None:
 def get_agent(agent_id: str, request: Request):
     """Return a single agent's registry entry (enriched), or 404."""
     _require_own_agent(request, agent_id)
-    entry = agents_mod.lookup_agent(REPO_DIR, agent_id)
+    entry = agents_mod.lookup_agent(bindings.repo_dir, agent_id)
     if not entry:
         raise HTTPException(404, f"agent '{agent_id}' not registered")
     return _enrich(entry)
@@ -418,7 +418,7 @@ def unregister_agent(
     """
     _require_own_agent(request, agent_id)
     if not agents_mod.unregister_agent(
-        REPO_DIR,
+        bindings.repo_dir,
         agent_id,
         keep_branch=keep_branch,
         keep_worktree=keep_worktree,
@@ -456,7 +456,7 @@ def get_agent_output(
         GET /api/v1/agents/mkn23/output?tail=100
     """
     _require_own_agent(request, agent_id)
-    entry = agents_mod.lookup_agent(REPO_DIR, agent_id)
+    entry = agents_mod.lookup_agent(bindings.repo_dir, agent_id)
     if not entry:
         raise HTTPException(404, f"agent '{agent_id}' not registered")
     worktree = entry.get("worktree")
@@ -724,9 +724,9 @@ def get_agent_history(agent_id: str, request: Request):
     """
     _require_own_agent(request, agent_id)
     # Try live registry first, then fall back to completed-agent history
-    entry = agents_mod.lookup_agent(REPO_DIR, agent_id)
+    entry = agents_mod.lookup_agent(bindings.repo_dir, agent_id)
     if not entry:
-        past = agents_mod.list_past_agents(REPO_DIR)
+        past = agents_mod.list_past_agents(bindings.repo_dir)
         entry = next((a for a in past if a.get("agent_id") == agent_id), None)
     if not entry:
         raise HTTPException(404, f"agent '{agent_id}' not found in registry or history")
@@ -767,7 +767,7 @@ def get_agent_history(agent_id: str, request: Request):
             f"expected ~/.claude/projects/{_worktree_project_dir(worktree)}/",
         )
 
-    is_live = agents_mod.lookup_agent(REPO_DIR, agent_id) is not None
+    is_live = agents_mod.lookup_agent(bindings.repo_dir, agent_id) is not None
     is_fallback = project_dir != exact_dir
 
     if is_fallback and not is_live:

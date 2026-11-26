@@ -1,5 +1,7 @@
 import os
 import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 import gzip
 from pathlib import Path
@@ -7,7 +9,7 @@ from unittest.mock import patch
 
 from starlette.requests import Request
 
-from the_lab import deps
+from the_lab.app_services import bindings
 from the_lab.routes import git_http
 
 
@@ -57,10 +59,12 @@ class GitHttpTests(unittest.IsolatedAsyncioTestCase):
         if not shutil.which("git"):
             self.skipTest("git is not installed")
         request = _request(query=b"service=git-upload-pack")
-        repo = Path(__file__).resolve().parents[1]
-        with patch.object(deps, "REPO_DIR", repo):
-            response = await git_http.serve_git(request, "info/refs")
-            body = b"".join([chunk async for chunk in response.body_iterator])
+        with TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            subprocess.run(['git', 'init', '--bare', '-q', str(repo / '.git')], check=True)
+            with bindings.override(repo_dir=repo):
+                response = await git_http.serve_git(request, "info/refs")
+                body = b"".join([chunk async for chunk in response.body_iterator])
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(

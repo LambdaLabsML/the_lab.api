@@ -1,4 +1,5 @@
 """Named human identities: user:<name> addressing, as_user posting, humans listing."""
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,6 +7,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab import messages
 from the_lab.routes import messages as routes
 
@@ -43,8 +45,10 @@ class HumanRouteTests(unittest.TestCase):
 
         app.include_router(routes.router); self.client = TestClient(app)
         lookup = lambda _repo, aid: {"agent_id": aid, "role": "worker"}
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
         self.patches = [
-            patch.object(routes, "REPO_DIR", self.repo),
             patch.object(routes.agents_mod, "lookup_agent", side_effect=lookup),
             patch.object(routes.agents_mod, "list_agents", return_value=[]),
             patch.object(routes.agents_mod, "read_listening", return_value={}),

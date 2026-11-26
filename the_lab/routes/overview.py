@@ -16,14 +16,12 @@ from starlette.concurrency import run_in_threadpool
 from ..cache import cached_response
 from ..response_views import FIELDS_HELP, field_names, select, key_catalog, conditional_json
 from ..deps import (
+    bindings,
     experiment_selection,
     FILTER_QUERY_DOC,
     WHERE_QUERY_DOC,
     with_progress_views,
     with_run_pct,
-    store,
-    runner,
-    REPO_DIR,
     metric_direction,
     _read_metric_directions,
     _idea_context,
@@ -70,8 +68,8 @@ def _build_leaderboard_response(
 ) -> dict:
     """Shared implementation for /leaderboard and /digest endpoints.
     ``selection``: a predicate from experiment_selection (filter / where)."""
-    all_ideas = store.list_ideas()
-    all_exps = store.list_all_experiments()
+    all_ideas = bindings.store.list_ideas()
+    all_exps = bindings.store.list_all_experiments()
     if selection is not None:
         all_exps = [e for e in all_exps if selection(e)]
 
@@ -198,7 +196,7 @@ def _build_leaderboard_response(
         best_exp = by_value[0]
         idea = idea_by_id.get(best_exp["idea_id"])
         if idea:
-            insights = [_insight_excerpt(n["text"], idea["id"]) for n in store.get_notes(idea["id"], levels={"insight"})]
+            insights = [_insight_excerpt(n["text"], idea["id"]) for n in bindings.store.get_notes(idea["id"], levels={"insight"})]
             best_idea = {
                 "id": idea["id"],
                 "description": _description_short(idea["description"]),
@@ -237,7 +235,7 @@ def _build_leaderboard_response(
 
     key_insights = []
     for idea in all_ideas:
-        for note in store.get_notes(idea["id"], levels={"insight"}):
+        for note in bindings.store.get_notes(idea["id"], levels={"insight"}):
             key_insights.append({
                 **_insight_excerpt(note["text"], idea["id"]),
                 "idea_id": idea["id"],
@@ -391,7 +389,7 @@ def leaderboard_with_search(
     if q.strip():
         keywords = [k.strip() for k in q.split(",") if k.strip()]
         searched_keywords = {k.lower() for k in keywords}
-        search_results = store.search_ideas_by_keywords(
+        search_results = bindings.store.search_ideas_by_keywords(
             keywords,
             include_experiments=search_experiments,
             notes_limit=search_notes_limit,
@@ -497,7 +495,7 @@ def _resolve_selector(selector: str, metric: str) -> tuple[list[float], list[dic
     resolve_metric.
     """
     all_exps = [
-        e for e in store.list_all_experiments()
+        e for e in bindings.store.list_all_experiments()
         if e.get("status") == "completed"
         and isinstance(resolve_metric(e.get("metrics"), metric), (int, float))
     ]
@@ -557,7 +555,7 @@ def leaderboard_aggregate(
 
     tag_filter = [t.strip() for t in (tags or "").split(",") if t.strip()]
     completed = [
-        e for e in store.list_all_experiments()
+        e for e in bindings.store.list_all_experiments()
         if e.get("status") == "completed"
         and isinstance(resolve_metric(e.get("metrics"), metric), (int, float))
         and (not tag_filter or all(t in (e.get("tags") or []) for t in tag_filter))
@@ -719,7 +717,7 @@ async def wait_for_experiment(
     resolved_exp_id = None
     if experiment_id is not None:
         try:
-            exp = store.resolve_experiment(str(experiment_id))
+            exp = bindings.store.resolve_experiment(str(experiment_id))
         except ValueError as e:
             raise HTTPException(400, str(e))
         if exp:
@@ -732,10 +730,10 @@ async def wait_for_experiment(
     _agent_id = getattr(request.state, "agent_id", None)
     _agent_role = None
     if _agent_id:
-        _entry = _agents_mod.lookup_agent(REPO_DIR, _agent_id) or {}
+        _entry = _agents_mod.lookup_agent(bindings.repo_dir, _agent_id) or {}
         _agent_role = _entry.get("role")
 
-    result = await runner.wait_any(
+    result = await bindings.runner.wait_any(
         timeout=timeout,
         experiment_id=resolved_exp_id,
         idea_id=idea_id,
@@ -744,7 +742,7 @@ async def wait_for_experiment(
     )
     # This handler is async: git subprocesses (and NFS writes) here would run
     # on the event loop and stall every other request, so push them off-loop.
-    result["current_branch"] = await run_in_threadpool(get_current_branch, cwd=REPO_DIR)
+    result["current_branch"] = await run_in_threadpool(get_current_branch, cwd=bindings.repo_dir)
     exp = result.get("experiment")
     if exp:
         result.update(_idea_context(exp.get("idea_id")))
@@ -767,8 +765,8 @@ async def wait_for_experiment(
         best_exp_label = None
         if compare and current_score is not None:
             best_exp_id = None
-            for idea in store.list_ideas():
-                for e in store.list_experiments(idea["id"]):
+            for idea in bindings.store.list_ideas():
+                for e in bindings.store.list_experiments(idea["id"]):
                     if e["id"] == exp.get("id"):
                         continue
                     em = e.get("metrics") or {}
@@ -808,17 +806,17 @@ async def wait_for_experiment(
                 note_text += f"score={current_score}"
             else:
                 note_text += "completed (no score metric)"
-            await run_in_threadpool(store.add_note, idea_id_val, note_text, level="observation")
+            await run_in_threadpool(bindings.store.add_note, idea_id_val, note_text, level="observation")
             # Second note: comparison analysis
             if current_score is not None and best_score is not None:
                 if current_score > best_score:
                     comparison = f"Experiment {exp_label} achieved NEW BEST score (+{current_score - best_score:.4f} over previous best {best_score})"
                 else:
                     comparison = f"Experiment {exp_label} scored {current_score} vs best {best_score} (delta={current_score - best_score:.4f}) — consider a different approach"
-                await run_in_threadpool(store.add_note, idea_id_val, comparison, level="observation")
+                await run_in_threadpool(bindings.store.add_note, idea_id_val, comparison, level="observation")
             elif exp.get("status") == "failed":
                 await run_in_threadpool(
-                    store.add_note, idea_id_val,
+                    bindings.store.add_note, idea_id_val,
                     f"Experiment {exp_label} needs debugging — check logs with GET /experiments/log",
                     level="debug")
     return result
@@ -849,8 +847,8 @@ def get_backlog(
             "suggested_ideas": [{"id": 5, "description": "...", "priority": "high", ...}]}
     """
     caller_agent_id = getattr(request.state, "agent_id", None)
-    current = get_current_branch(cwd=REPO_DIR)
-    ideas = store.list_ideas(status="active")
+    current = get_current_branch(cwd=bindings.repo_dir)
+    ideas = bindings.store.list_ideas(status="active")
     # Agent -> branch map built ONCE (one HEAD read per agent); the per-idea
     # lookup below is then a dict hit instead of agents × git forks.
     claims_by_branch = _agents_by_branch(exclude_agent_id=caller_agent_id)
@@ -858,7 +856,7 @@ def get_backlog(
     total_running = 0
     total_pending = 0
     for idea in ideas:
-        exps = store.list_experiments(idea["id"])
+        exps = bindings.store.list_experiments(idea["id"])
         pending = sum(1 for e in exps if e["status"] == "pending")
         running = sum(1 for e in exps if e["status"] == "running")
         completed = sum(1 for e in exps if e["status"] == "completed")
@@ -878,7 +876,7 @@ def get_backlog(
         if claimed:
             entry["claimed_by"] = claimed
         result.append(entry)
-    suggested = store.list_ideas(status="suggested")
+    suggested = bindings.store.list_ideas(status="suggested")
     suggested_items = [
         {"id": s["id"], "description": s["description"],
          "priority": s.get("priority", "normal"), "resources": s.get("resources", [])}
@@ -931,9 +929,9 @@ def _orient_data(
         exp_tags = set(exp.get("tags") or [])
         return tag_filter.issubset(exp_tags)
 
-    current = get_current_branch(cwd=REPO_DIR)
-    all_ideas = store.list_ideas(status="active")
-    all_ideas_any = store.list_ideas()  # all statuses for leaderboard
+    current = get_current_branch(cwd=bindings.repo_dir)
+    all_ideas = bindings.store.list_ideas(status="active")
+    all_ideas_any = bindings.store.list_ideas()  # all statuses for leaderboard
 
     # Always collect ALL running/pending (unfiltered)
     all_running = []
@@ -951,7 +949,7 @@ def _orient_data(
     all_completed_with_score = []
 
     for idea in all_ideas_any:
-        exps = store.list_experiments(idea["id"])
+        exps = bindings.store.list_experiments(idea["id"])
         idea_has_matching = False
         for e in exps:
             # Running/pending: collected from active ideas only
@@ -1049,7 +1047,7 @@ def _orient_data(
         resp["next_step"] = "GET /api/v1/leaderboard/search?metric=score"
 
     # Suggested ideas: always shown (unfiltered)
-    suggested = store.list_ideas(status="suggested")
+    suggested = bindings.store.list_ideas(status="suggested")
     if suggested and (include_fields is None or "suggested_ideas" in include_fields):
         resp["suggested_ideas"] = [
             {"id": s["id"], "description": s["description"], "priority": s.get("priority", "normal")}
@@ -1057,7 +1055,7 @@ def _orient_data(
         ]
 
     # Tag health: only when duplicate/messy tags exist (targeted at T8-like fixtures)
-    all_exps_orient = store.list_all_experiments()
+    all_exps_orient = bindings.store.list_all_experiments()
     tag_counts: dict[str, int] = {}
     for exp in all_exps_orient:
         for tag in exp.get("tags") or []:
@@ -1107,8 +1105,8 @@ def _orient_data(
     if agent_id and (include_fields is None or include_fields & {"active_threads", "active_threads_total", "active_threads_hint"}):
         from .. import agents as agents_mod
         from .. import messages as messages_mod
-        role = (agents_mod.lookup_agent(REPO_DIR, agent_id) or {}).get("role")
-        resp.update(messages_mod.threads_digest(REPO_DIR, agent_id=agent_id, role=role, limit=3))
+        role = (agents_mod.lookup_agent(bindings.repo_dir, agent_id) or {}).get("role")
+        resp.update(messages_mod.threads_digest(bindings.repo_dir, agent_id=agent_id, role=role, limit=3))
 
     return resp
 
@@ -1163,8 +1161,8 @@ def get_reference_index():
         "nodes": [{"id": idea["id"], "description": (idea.get("description") or "")[:160],
                    "status": idea["status"], "parent_ids": idea.get("parent_ids", []),
                    "created_at": idea.get("created_at"), "source": idea.get("source", "agent")}
-                  for idea in store.list_ideas()],
-        "labels": [exp.get("label") or str(exp["id"]) for exp in store.list_all_experiments()],
+                  for idea in bindings.store.list_ideas()],
+        "labels": [exp.get("label") or str(exp["id"]) for exp in bindings.store.list_all_experiments()],
     }
 
 
@@ -1185,10 +1183,10 @@ def get_graph():
                         "parent_ids": [], "has_running": true, ...}],
             "edges": [{"from": 1, "to": 3}]}
     """
-    ideas = store.list_ideas()
+    ideas = bindings.store.list_ideas()
     nodes = []
     for i in ideas:
-        exps = store.list_experiments(i["id"])
+        exps = bindings.store.list_experiments(i["id"])
         has_running = any(e["status"] == "running" for e in exps)
         has_queued = any(e["status"] in ("queued", "pending") for e in exps)
         # Time range: earliest start -> latest finish (for timeline view)
@@ -1224,7 +1222,7 @@ _progress_read_cache: dict[str, tuple[int, dict | None]] = {}
 def _read_progress_cached(path) -> dict | None:
     from .experiments import _published_file_path
     try:
-        path, _ = _published_file_path(path.relative_to(REPO_DIR).as_posix(), repo_dir=REPO_DIR)
+        path, _ = _published_file_path(path.relative_to(bindings.repo_dir).as_posix(), repo_dir=bindings.repo_dir)
         mtime = path.stat().st_mtime_ns
     except (HTTPException, OSError, ValueError):
         return None
@@ -1257,15 +1255,15 @@ def _chart_data_etag() -> str:
     """
     # store.version restarts at 0 with the process: the per-process nonce keeps
     # a browser's pre-restart ETag from matching a different post-restart state.
-    parts = [_ETAG_PROCESS_NONCE, str(store.version)]
-    for exp in store.list_experiments_by_status("running"):
+    parts = [_ETAG_PROCESS_NONCE, bindings.identity, str(bindings.store.version)]
+    for exp in bindings.store.list_experiments_by_status("running"):
         try:
-            m = (REPO_DIR / exp["script"].replace(".sh", ".progress")).stat().st_mtime_ns
+            m = (bindings.repo_dir / exp["script"].replace(".sh", ".progress")).stat().st_mtime_ns
         except (OSError, KeyError):
             m = 0
         parts.append(f"{exp.get('label')}:{m}")
     try:
-        parts.append(str((REPO_DIR / ".the_lab" / "metric_directions.json").stat().st_mtime_ns))
+        parts.append(str((bindings.repo_dir / ".the_lab" / "metric_directions.json").stat().st_mtime_ns))
     except OSError:
         parts.append("-")
     return 'W/"' + hashlib.blake2b("|".join(parts).encode(), digest_size=12).hexdigest() + '"'
@@ -1369,7 +1367,7 @@ def _build_chart_data():
             "running": [{"id": 6, "metrics": {...}, "_running": true, "idea_description": "...", ...}],
             "metric_directions": {"score": "minimize"}}
     """
-    all_exps = store.list_all_experiments()
+    all_exps = bindings.store.list_all_experiments()
     completed_exps = []
     running_progress = []
     # Build idea lookup once
@@ -1406,7 +1404,7 @@ def _build_chart_data():
     for exp in all_exps:
         idea_id = exp["idea_id"]
         if idea_id not in idea_cache:
-            idea = store.get_idea(idea_id)
+            idea = bindings.store.get_idea(idea_id)
             idea_cache[idea_id] = idea
         idea = idea_cache[idea_id]
         if not idea:
@@ -1418,7 +1416,7 @@ def _build_chart_data():
             base["metrics"] = _numeric_metrics(exp["metrics"])
             completed_exps.append(base)
         elif exp.get("status") == "running":
-            progress_path = REPO_DIR / exp["script"].replace(".sh", ".progress")
+            progress_path = bindings.repo_dir / exp["script"].replace(".sh", ".progress")
             progress = _read_progress_cached(progress_path)
             base["metrics"] = (_numeric_metrics(with_progress_views(progress, exp.get("meta")))
                                if isinstance(progress, dict) else {})

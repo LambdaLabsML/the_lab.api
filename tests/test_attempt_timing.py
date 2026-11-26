@@ -3,6 +3,7 @@ computed fields (Store._enrich_experiment), and started_at keeps its old
 dispatch-time semantics for backwards compatibility."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from the_lab import deps
+from the_lab.app_services import bindings
 from the_lab.routes import experiments, overview
 from the_lab.store import Store
 from the_lab import ws as ws_mod
@@ -87,10 +88,9 @@ class AttemptFieldExposureTests(unittest.TestCase):
         progress_path = self.repo / exp["script"].replace(".sh", ".progress")
         progress_path.parent.mkdir(parents=True, exist_ok=True)
         progress_path.write_text('{"step": 1}')
-        for p in (patch.object(experiments, "store", self.store), patch.object(experiments, "REPO_DIR", self.repo),
-                  patch.object(deps, "store", self.store), patch.object(deps, "REPO_DIR", self.repo),
-                  patch.object(overview, "store", self.store), patch.object(overview, "REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.repo))
         overview._chart_data_last = None
         app = FastAPI(); app.include_router(experiments.router); app.include_router(overview.router)
         self.client = TestClient(app)

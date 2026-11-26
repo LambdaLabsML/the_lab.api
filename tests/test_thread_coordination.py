@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab import messages
 from the_lab.routes import messages as routes
 
@@ -17,7 +18,6 @@ class ThreadCoordinationTests(TestCase):
         messages.flush(); messages._cache = messages._cache_path = None
         self.addCleanup(self.reset)
         roster = [{'agent_id': name, 'role': 'worker'} for name in ('alpha', 'beta', 'gamma')]
-        p=patch.object(routes,'REPO_DIR',self.repo);p.start();self.addCleanup(p.stop)
         for name, value in (('list_agents',roster),('read_listening',{})):
             p=patch.object(routes.agents_mod,name,return_value=value);p.start();self.addCleanup(p.stop)
         p=patch.object(routes.agents_mod,'lookup_agent',side_effect=lambda repo,aid:next((a for a in roster if a['agent_id']==aid),None));p.start();self.addCleanup(p.stop)
@@ -27,7 +27,8 @@ class ThreadCoordinationTests(TestCase):
         async def identity(request,call_next):
             request.state.agent_id=request.headers.get('X-Agent-Id')
             request.state.auth_tier='admin'
-            return await call_next(request)
+            with bindings.override(repo_dir=self.repo):
+                return await call_next(request)
         app.include_router(routes.router)
         self.client=TestClient(app)
 

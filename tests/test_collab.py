@@ -2,6 +2,7 @@
 manager's transform/apply/merge lifecycle, and the WebSocket wire protocol."""
 from __future__ import annotations
 
+from contextlib import AsyncExitStack, ExitStack
 import json
 import random
 import tempfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from the_lab.app_services import bindings
 from the_lab import collab
 
 
@@ -216,20 +218,19 @@ class ExternalEditMergeTests(unittest.IsolatedAsyncioTestCase):
     unflushed edits in the in-memory doc: both must survive."""
 
     def setUp(self):
-        # ``collab.docs`` is a module-level registry keyed by path; clear it
+        # ``collab.docs`` is a module-level registry keyed by canonical target; clear it
         # so an earlier test's "doc.md" entry can't leak into this one.
         collab.docs.clear()
         self.addCleanup(collab.docs.clear)
 
     async def test_disk_change_merges_with_unflushed_user_edit(self):
-        from the_lab.routes import experiments
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
             root = repo / ".the_lab" / "artifacts"
             root.mkdir(parents=True)
             target = root / "doc.md"
             target.write_text("hello world")
-            with patch.object(experiments, "REPO_DIR", repo), patch("the_lab.deps.REPO_DIR", repo):
+            with bindings.override(repo_dir=repo):
                 doc = await collab.get_doc("doc.md", target)
                 # User edit, left unflushed (flushed_text/version stay at the
                 # on-disk baseline).
@@ -254,14 +255,13 @@ class ExternalEditMergeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(doc.flushed_text, doc.text)
 
     async def test_deleted_file_is_reported_and_doc_is_dropped(self):
-        from the_lab.routes import experiments
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
             root = repo / ".the_lab" / "artifacts"
             root.mkdir(parents=True)
             target = root / "doc.md"
             target.write_text("hello")
-            with patch.object(experiments, "REPO_DIR", repo), patch("the_lab.deps.REPO_DIR", repo):
+            with bindings.override(repo_dir=repo):
                 doc = await collab.get_doc("doc.md", target)
                 target.unlink()
                 result = await collab.check_and_merge_external(doc)
@@ -275,7 +275,6 @@ class ExternalEditMergeTests(unittest.IsolatedAsyncioTestCase):
 class CollabWebSocketTests(unittest.TestCase):
     def setUp(self):
         from the_lab import app as app_mod
-        from the_lab.routes import experiments
         self.app_mod = app_mod
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name).resolve()
@@ -283,10 +282,10 @@ class CollabWebSocketTests(unittest.TestCase):
         self.file = self.repo / ".the_lab" / "artifacts" / "doc.md"
         self.file.write_text("hello world")
 
-        for p in (patch.object(experiments, "REPO_DIR", self.repo),
-                  patch("the_lab.deps.REPO_DIR", self.repo),
-                  patch.object(app_mod, "_AUTH_ENABLED", False)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
+        contexts.enter_context(patch.object(app_mod, "_AUTH_ENABLED", False))
 
         collab.docs.clear()
         self.addCleanup(collab.docs.clear)
@@ -382,20 +381,20 @@ class FlushRaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         from the_lab import collab
-        from the_lab.routes import experiments
         self.collab = collab
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name).resolve()
         (self.repo / ".the_lab" / "artifacts").mkdir(parents=True)
         self.file = self.repo / ".the_lab" / "artifacts" / "race.md"
         self.file.write_text("abc")
-        for p in (patch.object(experiments, "REPO_DIR", self.repo), patch("the_lab.deps.REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = AsyncExitStack()
+        self.addAsyncCleanup(contexts.aclose)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
 
     async def test_op_during_write_is_flushed_later(self):
         collab = self.collab
         doc = await collab.get_doc("race.md", self.file)
-        self.addCleanup(lambda: collab.docs.pop("race.md", None))
+        self.addCleanup(lambda: collab.docs.pop(self.file.resolve(), None))
         collab.submit_op(doc, "a", "A", "#58a6ff", 0, [{"p": 3, "i": "1"}])
         real_to_thread = collab.asyncio.to_thread
         calls = {"n": 0}

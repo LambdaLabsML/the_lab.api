@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab import messages
 from the_lab.routes import messages as routes
 
@@ -258,7 +259,7 @@ class DashboardInboxTests(unittest.TestCase):
             request.state.auth_tier = request.headers.get("X-Test-Tier", "admin")
             return await call_next(request)
         app.include_router(routes.router)
-        with patch.object(routes, "REPO_DIR", self.repo), TestClient(app) as client:
+        with bindings.override(repo_dir=self.repo), TestClient(app) as client:
             source = {"X-The-Lab-Source": "dashboard"}
             endpoint = "/api/v1/dashboard/message-notifications"
             self.assertEqual(client.post(endpoint, json={}).status_code, 403)
@@ -326,7 +327,7 @@ class DashboardInboxTests(unittest.TestCase):
             request.state.auth_tier = request.headers.get('X-Test-Tier', 'admin')
             return await call_next(request)
         app.include_router(routes.router)
-        with patch.object(routes, 'REPO_DIR', self.repo), TestClient(app) as client:
+        with bindings.override(repo_dir=self.repo), TestClient(app) as client:
             endpoint = '/api/v1/dashboard/message-read-scope'
             source = {'X-The-Lab-Source': 'dashboard'}
             self.assertEqual(client.post(endpoint, json={}).status_code, 403)

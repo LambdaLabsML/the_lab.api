@@ -1,5 +1,6 @@
 """Hot-endpoint performance fixes: HEAD-file branch reads, incremental cost
 parsing, and conditional GET for /chart-data."""
+from contextlib import ExitStack
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from the_lab.app_services import bindings
 from the_lab import git_ops
 from the_lab.routes import agents as agent_routes
 from the_lab.routes import overview
@@ -90,9 +92,9 @@ class ChartDataConditionalGetTests(unittest.TestCase):
         idea = self.store.create_idea("x", [], "main"); self.store.save_idea(idea)
         self.label = self.store.create_experiment(idea["id"], "run")["label"]
         self.store.update_experiment(self.label, status="completed", metrics={"score": 1.0})
-        for p in (patch.object(overview, "store", self.store), patch.object(overview, "REPO_DIR", self.repo),
-                  patch("the_lab.deps.REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.repo))
         overview._chart_data_last = None
         app = FastAPI(); app.include_router(overview.router)
         self.client = TestClient(app)
@@ -126,8 +128,9 @@ class FileRevalidationTests(unittest.TestCase):
         (self.repo / ".the_lab/artifacts/data").mkdir(parents=True)
         self.file = self.repo / ".the_lab/artifacts/data" / "history.json"
         self.file.write_text('{"a": 1}')
-        for p in (patch.object(experiments, "REPO_DIR", self.repo), patch("the_lab.deps.REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
         app = FastAPI(); app.include_router(experiments.router)
         self.client = TestClient(app)
 

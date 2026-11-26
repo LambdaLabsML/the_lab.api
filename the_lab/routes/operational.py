@@ -16,9 +16,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from .. import jsonio
 from ..response_views import conditional_json
 from ..deps import (
-    store,
-    api_stats,
-    REPO_DIR,
+    bindings,
     _INTERNAL_META_KEYS,
     _read_task,
     _write_task,
@@ -88,12 +86,12 @@ def get_instructions(role: str | None = None, include_api: bool = True, section:
         except InvalidRoleError:
             resolved = DEFAULT_ROLE
 
-    content = read_prompt(REPO_DIR, resolved)
+    content = read_prompt(bindings.repo_dir, resolved)
     fell_back = False
     if content is None and resolved != DEFAULT_ROLE:
         fell_back = True
         resolved = DEFAULT_ROLE
-        content = read_prompt(REPO_DIR, DEFAULT_ROLE)
+        content = read_prompt(bindings.repo_dir, DEFAULT_ROLE)
 
     parts = []
     if content and section != "api":
@@ -110,7 +108,7 @@ def get_instructions(role: str | None = None, include_api: bool = True, section:
     # Hint back which roles exist if the caller asked for something unknown
     # and we actually have more than just the default configured.
     if fell_back:
-        roles = [r["role"] for r in list_roles(REPO_DIR)]
+        roles = [r["role"] for r in list_roles(bindings.repo_dir)]
         if len(roles) > 1:
             response["requested_role"] = requested
             response["available_roles"] = roles
@@ -144,12 +142,12 @@ def set_task(req: TaskRequest):
         PUT /api/v1/task {"text": "Explore cascade strategies with swarm_size=7"}
         -> {"text": "Explore cascade strategies...", "updated_at": "..."}
     """
-    task_path = REPO_DIR / ".the_lab" / "task.json"
+    task_path = bindings.repo_dir / ".the_lab" / "task.json"
     if not req.text.strip():
         if task_path.exists():
             task_path.unlink()
             # Invalidate caches that embed the task (list_ideas, backlog).
-            store._version += 1
+            bindings.store._version += 1
         return None
     return _write_task(req.text.strip())
 
@@ -172,7 +170,7 @@ def get_dashboard_config():
         {"tagFilters": ["held-out"], "selectedMetric": "accuracy_per_mtoken"}
     """
     from ..deps import DEMO_MODE
-    config_path = REPO_DIR / ".the_lab" / "dashboard.json"
+    config_path = bindings.repo_dir / ".the_lab" / "dashboard.json"
     out: dict = {}
     if config_path.exists():
         try:
@@ -216,7 +214,7 @@ def set_metric_directions(directions: dict):
     for k, v in directions.items():
         if v not in ("minimize", "maximize"):
             raise HTTPException(400, f"Invalid direction '{v}' for key '{k}': must be 'minimize' or 'maximize'")
-    path = REPO_DIR / ".the_lab" / "metric_directions.json"
+    path = bindings.repo_dir / ".the_lab" / "metric_directions.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     jsonio.write_json(path, directions)
     return directions
@@ -241,7 +239,7 @@ def reload_from_disk():
             "kept_active_missing_on_disk": []}
     """
     try:
-        result = store.reload_all()
+        result = bindings.store.reload_all()
     except ValueError as e:
         raise HTTPException(422, str(e))
     try:
@@ -256,9 +254,9 @@ def reload_from_disk():
 
 @router.get("/api/v1/sandbox")
 def get_sandbox_state():
-    config = load_sandbox_config(REPO_DIR)
+    config = load_sandbox_config(bindings.repo_dir)
     capabilities = sandbox_capabilities()
-    observed = list_observed_accesses(REPO_DIR)
+    observed = list_observed_accesses(bindings.repo_dir)
     return {
         **config,
         "capabilities": capabilities,
@@ -270,7 +268,7 @@ def get_sandbox_state():
 def update_sandbox_state(req: SandboxConfigRequest):
     try:
         config = save_sandbox_config(
-            REPO_DIR,
+            bindings.repo_dir,
             {
                 "enabled": req.enabled,
                 "allowlist": req.allowlist,
@@ -287,7 +285,7 @@ def update_sandbox_state(req: SandboxConfigRequest):
         # Rejected by the bind denylist (mounting /, a home dir, a system root).
         raise HTTPException(400, str(exc))
     capabilities = sandbox_capabilities()
-    observed = list_observed_accesses(REPO_DIR)
+    observed = list_observed_accesses(bindings.repo_dir)
     return {
         **config,
         "capabilities": capabilities,
@@ -407,13 +405,13 @@ def get_api_stats(
     """
     if source not in {None, "agent", "mcp", "dashboard", "internal"}:
         raise HTTPException(400, "source must be agent, mcp, dashboard or internal")
-    result = api_stats.get_stats(pattern_length=pattern_length, since_hours=since_hours, source=source)
+    result = bindings.stats.get_stats(pattern_length=pattern_length, since_hours=since_hours, source=source)
     # Older telemetry includes arbitrary request payloads. Apply the current
     # publication policy to these records too.
     from ..api_telemetry import safe_query
     result["history"] = [
         {**row, "body": "", "query": safe_query(str(row.get("query") or "").encode())}
-        for row in api_stats.get_history(limit=100)
+        for row in bindings.stats.get_history(limit=100)
     ]
     return result
 
@@ -425,14 +423,14 @@ def import_api_stats(data: dict):
     Accepts ``{"calls": {...}, "patterns": {...}, "patterns_by_n": {"2": {...}, "3": {...}}}``
     and merges them into the current running stats.
     """
-    api_stats.merge(
+    bindings.stats.merge(
         data.get("calls", {}),
         data.get("patterns", {}),
         patterns_by_n=data.get("patterns_by_n"),
         reset=bool(data.get("reset")),
     )
-    api_stats.flush()
-    return {"status": "ok", "total_calls": api_stats.get_stats()["total_calls"]}
+    bindings.stats.flush()
+    return {"status": "ok", "total_calls": bindings.stats.get_stats()["total_calls"]}
 
 
 # --- Debug chart test page ---
@@ -486,8 +484,8 @@ highlight config differences, and be precise with numbers.\
 
 def _build_chat_context() -> str:
     """Serialize the full project state into structured text for an LLM."""
-    all_ideas = client_data(store.list_ideas())
-    all_exps = client_data(store.list_all_experiments())
+    all_ideas = client_data(bindings.store.list_ideas())
+    all_exps = client_data(bindings.store.list_all_experiments())
     exps_by_idea: dict[int, list[dict]] = {}
     for exp in all_exps:
         exps_by_idea.setdefault(exp["idea_id"], []).append(exp)
@@ -500,7 +498,7 @@ def _build_chat_context() -> str:
         lines.append(f"  Parents: {parents}")
         if idea.get("conclusion"):
             lines.append(f"  Conclusion: \"{idea['conclusion']}\"")
-        for note in store.get_notes(iid, levels=Store.ALL_LEVELS):
+        for note in bindings.store.get_notes(iid, levels=Store.ALL_LEVELS):
             lines.append(f"  [{note.get('level', 'observation')}] \"{note['text']}\"")
         for exp in sorted(exps_by_idea.get(iid, []), key=lambda e: e.get("created_at", "")):
             line = f"  #{exp['id']} [{exp.get('status')}] \"{exp.get('description', '')}\""

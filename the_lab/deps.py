@@ -13,16 +13,13 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from . import jsonio
+from .app_services import ApplicationServices, CacheNamespace, bindings as bindings
 from .git_ops import branch_diff
 from .store import Store
 from .runner import ExperimentRunner
 from .stats import ApiStats
 
-# --- Module-level globals (set by init()) ---
-store: Store = None  # type: ignore[assignment]
-runner: ExperimentRunner = None  # type: ignore[assignment]
-api_stats: ApiStats = None  # type: ignore[assignment]
-REPO_DIR: Path = None  # type: ignore[assignment]
+# Route modules import the stable binding, never copies of concrete services.
 
 
 def agent_cwd(request) -> Path:
@@ -42,7 +39,7 @@ def agent_cwd(request) -> Path:
     # No matching worktree — check whether the caller even provided a header.
     if not getattr(request.state, "agent_id", None):
         request.state.git_no_agent_warning = True
-    return REPO_DIR
+    return bindings.repo_dir
 
 
 def init(
@@ -50,13 +47,21 @@ def init(
     _runner: ExperimentRunner,
     _api_stats: ApiStats,
     _repo_dir: Path,
-) -> None:
-    """Initialise module-level globals so route modules can import them."""
-    global store, runner, api_stats, REPO_DIR
-    store = _store
-    runner = _runner
-    api_stats = _api_stats
-    REPO_DIR = _repo_dir
+) -> ApplicationServices:
+    """Configure private services before requests; route imports remain inert."""
+    services = ApplicationServices(_store, _runner, _api_stats, _repo_dir)
+    bindings.configure(services)
+    from .cache import clear
+    clear()
+    return services
+
+
+def application_services() -> ApplicationServices:
+    return bindings.services()
+
+
+def cache_namespace() -> CacheNamespace:
+    return bindings.cache_namespace()
 
 
 # --- Constants ---
@@ -232,7 +237,7 @@ def sanitize_error(exc: BaseException | str) -> str:
     """
     text = str(exc)
     try:
-        repo = str(REPO_DIR)
+        repo = str(bindings.repo_dir)
         if repo and repo != "/":
             text = text.replace(repo, "<repo>")
         home = str(Path.home())
@@ -344,7 +349,7 @@ def _wrap_script(content: str) -> str:
 def _resolve_exp(exp_ref) -> dict:
     """Resolve experiment by label ('1.2') or legacy global ID. Raises 404/400."""
     try:
-        exp = store.resolve_experiment(str(exp_ref))
+        exp = bindings.store.resolve_experiment(str(exp_ref))
     except ValueError as e:
         raise HTTPException(400, str(e))
     if not exp:
@@ -358,7 +363,7 @@ def _resolve_exp(exp_ref) -> dict:
 
 def _idea_context(idea_id: int) -> dict:
     """Build a compact context dict for an idea."""
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea:
         return {"idea_id": idea_id}
     return {
@@ -380,7 +385,7 @@ def _agents_by_branch(exclude_agent_id: str | None = None) -> dict[str, list[dic
     from . import agents as _agents_mod
     from .git_ops import get_current_branch, read_head_branch
     out: dict[str, list[dict]] = {}
-    for entry in _agents_mod.list_agents(REPO_DIR):
+    for entry in _agents_mod.list_agents(bindings.repo_dir):
         aid = entry.get("agent_id")
         if exclude_agent_id and aid == exclude_agent_id:
             continue
@@ -422,17 +427,17 @@ def _branch_diff_summary(idea_id: int) -> dict | None:
     Returns which files changed and by how many lines (+/-), not the full patch.
     Shape: {"base_branch": str, "changes": [{"file": str, "added": int, "removed": int}, ...]}
     """
-    idea = store.get_idea(idea_id)
+    idea = bindings.store.get_idea(idea_id)
     if not idea or not idea.get("branch"):
         return None
     parent_ids = idea.get("parent_ids", [])
     if parent_ids:
-        parent = store.get_idea(parent_ids[0])
+        parent = bindings.store.get_idea(parent_ids[0])
         base = parent["branch"] if parent and parent.get("branch") else "main"
     else:
         base = "main"
     try:
-        diff_info = branch_diff(idea["branch"], base, cwd=REPO_DIR)
+        diff_info = branch_diff(idea["branch"], base, cwd=bindings.repo_dir)
     except Exception:
         return None
     if "error" in diff_info:
@@ -464,7 +469,7 @@ def _branch_diff_summary(idea_id: int) -> dict | None:
 
 def _read_metric_directions() -> dict:
     """Read custom metric direction overrides from .the_lab/metric_directions.json."""
-    path = REPO_DIR / ".the_lab" / "metric_directions.json"
+    path = bindings.repo_dir / ".the_lab" / "metric_directions.json"
     if path.exists():
         try:
             return json.loads(path.read_text())
@@ -489,7 +494,7 @@ def metric_direction(key: str) -> str:
 
 
 def _read_task() -> dict | None:
-    task_path = REPO_DIR / ".the_lab" / "task.json"
+    task_path = bindings.repo_dir / ".the_lab" / "task.json"
     if task_path.exists():
         try:
             return json.loads(task_path.read_text())
@@ -500,17 +505,18 @@ def _read_task() -> dict | None:
 
 def _write_task(text: str) -> dict:
     from .store import _now
-    task_path = REPO_DIR / ".the_lab" / "task.json"
+    task_path = bindings.repo_dir / ".the_lab" / "task.json"
     task = {"text": text, "updated_at": _now()}
     jsonio.write_json(task_path, task)
     # Bump store version so /ideas and /backlog caches (which embed the task
     # via _read_task) get invalidated on task changes.
-    if store is not None:
-        store._version += 1
+    current = bindings.optional_store
+    if current is not None:
+        current._version += 1
     return task
 
 
-_LIVE_BASELINES: tuple[float, dict] = (0.0, {})
+_LIVE_BASELINES: tuple[str, int, float, dict[str, list[int]]] | None = None
 
 
 def live_baselines(max_age_s: float = 600.0) -> dict:
@@ -520,14 +526,22 @@ def live_baselines(max_age_s: float = 600.0) -> dict:
     import time as _time
     from .live_score import baselines_from_scorecard
 
-    at, cached = _LIVE_BASELINES
-    if cached and _time.time() - at < max_age_s:
-        return cached
-    done = [e for e in (store.list_all_experiments() if store is not None else []) if e.get("status") == "completed"]
+    current = bindings.optional_store
+    if current is None:
+        return {}
+    identity, version = bindings.identity, current.version
+    cached: dict[str, list[int]] = {}
+    if _LIVE_BASELINES is not None:
+        owner, revision, at, previous = _LIVE_BASELINES
+        if owner == identity and revision == version:
+            cached = previous
+            if cached and _time.time() - at < max_age_s:
+                return cached
+    done = [e for e in current.list_all_experiments() if e.get("status") == "completed"]
     for exp in sorted(done, key=lambda e: str(e.get("finished_at") or ""), reverse=True):
         found = baselines_from_scorecard((exp.get("meta") or {}).get("scorecard"))
         if len(found) >= 25:
-            _LIVE_BASELINES = (_time.time(), found)
+            _LIVE_BASELINES = (identity, version, _time.time(), found)
             return found
     return cached
 
@@ -584,13 +598,13 @@ def experiment_selection(filter: str | None = None, where: str | None = None):
     if not (filter or "").strip() and not (where or "").strip():
         return None
     ctx = filters_mod.Context(
-        children=filters_mod.idea_children(store.list_ideas()),
-        saved=lambda ref: filters_mod.get_filter(REPO_DIR, ref),
+        children=filters_mod.idea_children(bindings.store.list_ideas()),
+        saved=lambda ref: filters_mod.get_filter(bindings.repo_dir, ref),
     )
     preds = []
     try:
         if (filter or "").strip():
-            rec = filters_mod.get_filter(REPO_DIR, filter)
+            rec = filters_mod.get_filter(bindings.repo_dir, filter)
             if rec is None:
                 raise HTTPException(404, f"no saved filter {filter!r} (GET /api/v1/filters lists them)")
             preds.append(filters_mod.compile_expr(rec.get("expr") or "", ctx, exclude=rec.get("exclude"),

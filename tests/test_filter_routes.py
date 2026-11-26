@@ -1,14 +1,14 @@
 """Saved filters API and filter= / where= on the read endpoints."""
+from contextlib import ExitStack
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from the_lab import deps
+from the_lab.app_services import bindings
 from the_lab.routes import experiments, filters as filter_routes, overview
 from the_lab.store import Store
 
@@ -34,10 +34,9 @@ class FilterRoutesTests(unittest.TestCase):
             self.store.update_experiment(exp["id"], status="completed", metrics={"score": score},
                                          finished_at="2026-10-16T00:00:00+00:00")
             self.labels[name] = self.store.get_experiment(exp["id"])["label"]
-        for mod in (deps, overview, experiments, filter_routes):
-            for attr, val in (("store", self.store), ("REPO_DIR", self.repo)):
-                if hasattr(mod, attr):
-                    p = patch.object(mod, attr, val); p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.repo))
         app = FastAPI()
         for r in (filter_routes.router, overview.router, experiments.router):
             app.include_router(r)

@@ -1,10 +1,12 @@
 """Bounded experiment browsing, traversal boundaries, and local secret isolation."""
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab.routes import experiments
 
 
@@ -22,8 +24,13 @@ class ExperimentFileTests(TestCase):
         (self.repo/'.env').write_text('THE_LAB_PASSWORD=secret')
         (self.folder/'credentials.txt').symlink_to(self.repo/'.the_lab/env')
         (self.folder/'other').symlink_to(self.repo)
-        for p in (patch.object(experiments,'REPO_DIR',self.repo), patch.object(experiments,'_resolve_exp',return_value={'script':'.the_lab/experiments/1/1/script.sh'}), patch.object(experiments,'_shared_job_roots',return_value=[])):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
+        contexts.enter_context(patch.object(experiments, '_resolve_exp', return_value={
+            'script': '.the_lab/experiments/1/1/script.sh',
+        }))
+        contexts.enter_context(patch.object(experiments, '_shared_job_roots', return_value=[]))
         app = FastAPI(); app.include_router(experiments.router); self.client = TestClient(app)
 
     def test_default_folder_and_nested_files(self):

@@ -34,6 +34,8 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .app_services import bindings
 from typing import Any
 
 
@@ -261,6 +263,8 @@ class CollabDoc:
 
     def __init__(self, path: str, text: str, version: int = 0):
         self.path = path
+        self.repo_dir: Path | None = None
+        self.registry_key: Path | None = None
         self.text = text
         self.version = version
         # One entry per applied op; history[0] was applied at version - len(history).
@@ -281,14 +285,13 @@ class CollabDoc:
         return [c.as_dict() for c in self.clients.values()]
 
 
-# Keyed by path relative to the artifacts root (posix form).
-docs: dict[str, CollabDoc] = {}
+# Canonical file identity keeps equal relative names in different labs separate.
+docs: dict[Path, CollabDoc] = {}
 
 
 def _repo_experiments():
-    # Imported at call time (not module scope) so tests can patch
-    # ``the_lab.routes.experiments.REPO_DIR`` (and/or ``the_lab.deps.REPO_DIR``,
-    # which it was bound from at import) after this module is already loaded.
+    # Imported at call time to share the artifact validation helpers without
+    # creating a route import cycle. Their services resolve through bindings.
     from .routes import experiments
     return experiments
 
@@ -330,11 +333,27 @@ def _resolve_artifact(rel_path: str) -> Path:
     return target
 
 
+def _doc_target(doc: CollabDoc) -> Path:
+    """Revalidate writes against the document's owning publication root."""
+    experiments = _repo_experiments()
+    if doc.repo_dir is None:
+        return experiments._artifact_target(doc.path)
+    with bindings.override(repo_dir=doc.repo_dir):
+        return experiments._artifact_target(doc.path)
+
+
+def _forget_doc(doc: CollabDoc) -> None:
+    key = doc.registry_key
+    if key is not None and docs.get(key) is doc:
+        del docs[key]
+
+
 async def get_doc(rel_path: str, target: Path) -> CollabDoc:
     """Return the in-memory doc for *rel_path*, loading it from disk the
     first time anyone joins. Cancels a pending unload (a rejoin during the
     grace period reuses the same in-memory doc, e.g. a page reload)."""
-    doc = docs.get(rel_path)
+    key = target.resolve()
+    doc = docs.get(key)
     if doc is not None:
         if doc.unload_task is not None:
             doc.unload_task.cancel()
@@ -348,10 +367,19 @@ async def get_doc(rel_path: str, target: Path) -> CollabDoc:
 
     data, stat_key = await asyncio.to_thread(_read)
     text = to_u16(data.decode("utf-8"))
+    # Another join may have populated the registry during the threaded read.
+    existing = docs.get(key)
+    if existing is not None:
+        if existing.unload_task is not None:
+            existing.unload_task.cancel()
+            existing.unload_task = None
+        return existing
     doc = CollabDoc(rel_path, text)
+    doc.repo_dir = bindings.repo_dir
+    doc.registry_key = key
     doc.disk_hash = hashlib.sha256(data).hexdigest()
     doc.disk_stat = stat_key
-    docs[rel_path] = doc
+    docs[key] = doc
     return doc
 
 
@@ -471,7 +499,7 @@ async def _flush_locked(doc: CollabDoc) -> dict | None:
     if doc.text == doc.flushed_text:
         return None
     experiments = _repo_experiments()
-    target = experiments._artifact_target(doc.path)
+    target = _doc_target(doc)
     # Snapshot before the (threaded) write: ops applied while it runs are not
     # on disk yet, so they must not be recorded as flushed.
     snapshot_text = doc.text
@@ -499,7 +527,7 @@ async def _flush_locked(doc: CollabDoc) -> dict | None:
 
     def _log() -> None:
         try:
-            with open(experiments.REPO_DIR / ".the_lab" / "artifact_edits.jsonl", "a") as f:
+            with open((doc.repo_dir or bindings.repo_dir) / ".the_lab" / "artifact_edits.jsonl", "a") as f:
                 f.write(json.dumps({
                     "ts": at, "user": "user", "path": doc.path, "version": flushed_version,
                     "bytes": len(data), "collab": True, "names": names,
@@ -533,7 +561,7 @@ async def check_and_merge_external(doc: CollabDoc) -> dict | None:
 
 async def _check_and_merge_locked(doc: CollabDoc) -> dict | None:
     experiments = _repo_experiments()
-    target = experiments._artifact_target(doc.path)
+    target = _doc_target(doc)
 
     def _stat_and_maybe_read():
         try:
@@ -629,7 +657,7 @@ async def _handle_deleted_file(doc: CollabDoc) -> None:
         except Exception:
             pass
     doc.clients.clear()
-    docs.pop(doc.path, None)
+    _forget_doc(doc)
 
 
 def start_polling(doc: CollabDoc) -> None:
@@ -678,7 +706,7 @@ def schedule_unload(doc: CollabDoc) -> None:
         if doc.clients:
             return
         await flush_doc(doc)
-        docs.pop(doc.path, None)
+        _forget_doc(doc)
 
     doc.unload_task = asyncio.create_task(_unload())
 

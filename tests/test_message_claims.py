@@ -1,4 +1,5 @@
 """Message claims serialize concurrent owners without restricting discussion."""
+from contextlib import ExitStack
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab import message_claims, messages
 from the_lab.routes import messages as routes
 
@@ -58,8 +60,11 @@ class MessageClaimRouteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
-        for p in (patch.object(routes, 'REPO_DIR', self.repo), patch.object(routes.agents_mod, 'lookup_agent', side_effect=lambda repo, aid: {'role':'worker'} if aid in ('a','b') else None)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
+        contexts.enter_context(patch.object(routes.agents_mod, 'lookup_agent',
+            side_effect=lambda repo, aid: {'role':'worker'} if aid in ('a','b') else None))
         app = FastAPI()
         @app.middleware('http')
         async def identity(request: Request, call_next):

@@ -48,6 +48,7 @@ from .store import Store
 from .runner import ExperimentRunner
 from .stats import ApiStats
 from . import deps
+from .app_services import bind_services, bindings
 from .client_views import send_client_json
 from . import jsonio
 from . import perf_log
@@ -66,8 +67,8 @@ runner = ExperimentRunner(store, read_only=_DEMO)
 api_stats = ApiStats(REPO_DIR / ".the_lab" / "api_stats.json")
 api_stats.read_only = _DEMO
 
-# Initialise shared state so route modules can import from deps
-deps.init(store, runner, api_stats, REPO_DIR)
+# Configure the stable typed binding before mounting private routes.
+services = deps.init(store, runner, api_stats, REPO_DIR)
 
 # Module start time — used by the /health endpoint to report uptime.
 _START_TIME = _time_mod.monotonic()
@@ -192,7 +193,7 @@ _notif_seen_cache: dict | None = None  # in-memory authority; loaded once
 
 
 def _notif_seen_path() -> Path:
-    p = REPO_DIR / ".the_lab" / "agents"
+    p = bindings.repo_dir / ".the_lab" / "agents"
     p.mkdir(parents=True, exist_ok=True)
     return p / "notif_seen.json"
 
@@ -508,7 +509,7 @@ async def resolve_agent(request, call_next):
     request.state.agent_cwd = None
     request.state.agent_unknown = False
     if agent_id:
-        entry = _agents_mod.lookup_agent(REPO_DIR, agent_id)
+        entry = _agents_mod.lookup_agent(bindings.repo_dir, agent_id)
         if entry:
             from pathlib import Path as _P
             wt = _P(entry["worktree"])
@@ -560,7 +561,7 @@ def build_notifications(request) -> list[dict]:
     # Suggestion queue — gives any caller a quick scan over pending ideas.
     # Keyed per idea (suggestion:<idea_id>) so each suggestion fires once.
     try:
-        suggested = store.list_ideas(status="suggested")
+        suggested = bindings.store.list_ideas(status="suggested")
         for idea in suggested:
             p = idea.get("priority", "normal")
             desc = (idea.get("description") or "").split("\n")[0][:120]
@@ -583,7 +584,7 @@ def build_notifications(request) -> list[dict]:
     # a given failure is delivered to a given agent exactly once, instead of the
     # old "N experiment(s) failed" banner re-sent on every response.
     try:
-        failed = store.list_experiments_by_status("failed")
+        failed = bindings.store.list_experiments_by_status("failed")
         for e in reversed(failed):
             exp_id = e["id"]
             label = e.get("label", str(exp_id))
@@ -616,7 +617,7 @@ def build_notifications(request) -> list[dict]:
         return (datetime.now(timezone.utc) - t).total_seconds() <= _LIFECYCLE_WINDOW_SEC
 
     try:
-        for a in agents_mod.list_agents(REPO_DIR):
+        for a in agents_mod.list_agents(bindings.repo_dir):
             aid = a.get("agent_id")
             if not aid:
                 continue
@@ -632,7 +633,7 @@ def build_notifications(request) -> list[dict]:
     except Exception:
         pass
     try:
-        for a in agents_mod.list_past_agents(REPO_DIR):
+        for a in agents_mod.list_past_agents(bindings.repo_dir):
             aid = a.get("agent_id")
             if not aid:
                 continue
@@ -654,10 +655,10 @@ def build_notifications(request) -> list[dict]:
     # Per-agent inbox: unread directed messages.
     if agent_id:
         try:
-            entry = agents_mod.lookup_agent(REPO_DIR, agent_id) or {}
+            entry = agents_mod.lookup_agent(bindings.repo_dir, agent_id) or {}
             role = entry.get("role")
             unread = messages_mod.claim_notifications_for(
-                REPO_DIR, agent_id=agent_id, role=role, limit=_NOTIF_MESSAGE_LIMIT,
+                bindings.repo_dir, agent_id=agent_id, role=role, limit=_NOTIF_MESSAGE_LIMIT,
             )
             for idx, m in enumerate(unread):
                 origin = str(m.get("from_agent") or "system")[:64]
@@ -756,7 +757,7 @@ async def inject_notifications(request, call_next):
     agent_id = getattr(request.state, "agent_id", None)
     if agent_id and not getattr(request.state, "agent_unknown", False) and _should_emit_api_call(request.method, path, response.status_code) and path != "/api/v1/wait":
         from .agent_presence import note_work
-        note_work(REPO_DIR, agent_id)
+        note_work(bindings.repo_dir, agent_id)
     _want_call_emit = bool(
         agent_id
         and not getattr(request.state, "agent_unknown", False)
@@ -866,7 +867,7 @@ def health():
     """Return live agent count and uptime to authorized monitors."""
     try:
         from . import agents as agents_mod
-        agent_count = len(agents_mod.list_agents(REPO_DIR))
+        agent_count = len(agents_mod.list_agents(bindings.repo_dir))
     except Exception:
         agent_count = 0
     return {
@@ -915,10 +916,10 @@ async def startup():
     # and ?since= replay survive deploys).
     try:
         _ws_mod.broadcaster.attach_journal(
-            REPO_DIR / ".the_lab" / "events.jsonl", read_only=_DEMO)
+            bindings.repo_dir / ".the_lab" / "events.jsonl", read_only=_DEMO)
     except Exception as e:  # pragma: no cover
         logger.warning("event journal unavailable: %s", e)
-    await runner.reattach_running()
+    await bindings.runner.reattach_running()
     if _DEMO:
         logger.info("DEMO MODE: read-only — mutations blocked, scheduler off, no disk writes")
         return  # no agent pruning either — it rewrites the registry
@@ -927,7 +928,7 @@ async def startup():
     # resume. Safe to skip on errors.
     try:
         from . import agents as _agents_mod
-        removed = _agents_mod.prune_dead_agents(REPO_DIR)
+        removed = _agents_mod.prune_dead_agents(bindings.repo_dir)
         if removed:
             logger.info(
                 "Retired %d stale agent(s), preserving worktrees: %s",
@@ -939,13 +940,13 @@ async def startup():
     # dir; a restart mid-pull orphans them (100+ dirs, up to ~350 MB each on
     # the arc3 lab). No pull can be running yet, so all of them are garbage.
     # Removed on a background thread: rmtree on NFS can take a while.
-    threading.Thread(target=_remove_orphan_pull_staging, daemon=True,
+    threading.Thread(target=_remove_orphan_pull_staging, args=(bindings.repo_dir,), daemon=True,
                      name="pull-staging-cleanup").start()
 
 
-def _remove_orphan_pull_staging() -> None:
+def _remove_orphan_pull_staging(repo_dir: Path) -> None:
     import shutil
-    root = REPO_DIR / ".the_lab" / "experiments"
+    root = repo_dir / ".the_lab" / "experiments"
     removed = 0
     try:
         for staging in root.glob("*/.thelab-pull-*"):
@@ -960,7 +961,7 @@ def _remove_orphan_pull_staging() -> None:
 
 @app.on_event("shutdown")
 async def shutdown():
-    api_stats.flush()
+    bindings.stats.flush()
     from . import messages as _messages_mod
     _messages_mod.flush()  # write-behind: persist pending message state
 
@@ -1294,7 +1295,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
     from . import messages as messages_mod
     from . import agents as agents_mod
 
-    entry = agents_mod.lookup_agent(REPO_DIR, agent_id) or {}
+    entry = agents_mod.lookup_agent(bindings.repo_dir, agent_id) or {}
     role = entry.get("role")
     shim = _NotifRequestShim(agent_id)
 
@@ -1314,15 +1315,15 @@ async def messages_ws_endpoint(websocket: WebSocket):
         try:
             if acknowledged_delivery:
                 msgs = messages_mod.undelivered_for(
-                    REPO_DIR, agent_id=agent_id, role=role, limit=50, since=cursor,
+                    bindings.repo_dir, agent_id=agent_id, role=role, limit=50, since=cursor,
                 )
             elif peek:
                 msgs = messages_mod.unread_for(
-                    REPO_DIR, agent_id=agent_id, role=role, limit=50, since=cursor,
+                    bindings.repo_dir, agent_id=agent_id, role=role, limit=50, since=cursor,
                 )
             else:
                 msgs = messages_mod.claim_unread_for(
-                    REPO_DIR, agent_id=agent_id, role=role, limit=50, since=cursor,
+                    bindings.repo_dir, agent_id=agent_id, role=role, limit=50, since=cursor,
                 )
         except Exception:
             return []
@@ -1334,7 +1335,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
     # (agents.is_listening) lights up immediately, without waiting for a GET.
     # (N1: no listening-registry suppression anymore — dedup is claim-based.)
     try:
-        agents_mod.note_message_poll(REPO_DIR, agent_id)
+        agents_mod.note_message_poll(bindings.repo_dir, agent_id)
     except Exception:
         pass
 
@@ -1353,7 +1354,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
         backlog = None
         if cursor is None:
             init_unread, older, new_cursor = await _asyncio.to_thread(
-                messages_mod.connect_snapshot_for, REPO_DIR, agent_id=agent_id,
+                messages_mod.connect_snapshot_for, bindings.repo_dir, agent_id=agent_id,
                 role=role, recent_limit=messages_mod._RECENT_BACKLOG_LIMIT,
                 # ack=1 defers claiming to the client's explicit POST
                 # .../delivered after it prints the frame (same contract as
@@ -1443,7 +1444,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
             while True:
                 await websocket.receive_text()
                 try:
-                    agents_mod.note_message_poll(REPO_DIR, agent_id)
+                    agents_mod.note_message_poll(bindings.repo_dir, agent_id)
                 except Exception:
                     pass
 
@@ -1461,7 +1462,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
                             "type": "message", "messages": [agent_message(m) for m in pending_messages],
                         })
                 try:
-                    agents_mod.note_message_poll(REPO_DIR, agent_id)
+                    agents_mod.note_message_poll(bindings.repo_dir, agent_id)
                 except Exception:
                     pass
 
@@ -1503,3 +1504,7 @@ def spa_fallback(path: str):
         html = (_STATIC_DIR / "index.html").read_text()
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
     return HTMLResponse(_load_dashboard(), headers={"Cache-Control": "no-store"})
+
+
+# Install last so authentication, notifications and lifespan all share the app scope.
+bind_services(app, services)

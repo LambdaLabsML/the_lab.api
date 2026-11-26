@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from ..client_views import ClientViewRoute
 
 from .. import queue as queue_mod
-from ..deps import REPO_DIR, runner, store
+from ..deps import bindings
 from ..schemas import PriorityRequest, QueueConfigRequest, ResourceRequest
 
 router = APIRouter(route_class=ClientViewRoute)
@@ -40,8 +40,8 @@ def get_queue(
       - ``resources``: per-resource utilization (capacity, in_use, free, holders).
       - ``config``: paused, dispatch_interval_s.
     """
-    resources, qc = queue_mod.load_config(REPO_DIR)
-    all_exps = store.list_all_experiments()
+    resources, qc = queue_mod.load_config(bindings.repo_dir)
+    all_exps = bindings.store.list_all_experiments()
 
     def _qmeta(e: dict) -> dict:
         return e.get("meta") or {}
@@ -104,7 +104,7 @@ def get_queue(
         "queued": queued,
         "running": running,
         "recent": recent,
-        "resources": [{**r.to_dict(), "utilization": runner._allocator.utilization(r)} for r in resources],
+        "resources": [{**r.to_dict(), "utilization": bindings.runner._allocator.utilization(r)} for r in resources],
         "config": asdict(qc),
     }
 
@@ -112,41 +112,41 @@ def get_queue(
 @router.get("/api/v1/queue/config")
 def get_queue_config():
     """Read queue knobs: paused flag and dispatch interval."""
-    _, qc = queue_mod.load_config(REPO_DIR)
+    _, qc = queue_mod.load_config(bindings.repo_dir)
     return asdict(qc)
 
 
 @router.put("/api/v1/queue/config")
 def put_queue_config(req: QueueConfigRequest):
     """Update queue knobs. Either field may be omitted to leave it unchanged."""
-    resources, qc = queue_mod.load_config(REPO_DIR)
+    resources, qc = queue_mod.load_config(bindings.repo_dir)
     if req.paused is not None:
         qc.paused = bool(req.paused)
     if req.dispatch_interval_s is not None:
         if req.dispatch_interval_s <= 0:
             raise HTTPException(400, "dispatch_interval_s must be > 0")
         qc.dispatch_interval_s = float(req.dispatch_interval_s)
-    queue_mod.save_config(REPO_DIR, resources, qc)
-    runner.wake_scheduler()
+    queue_mod.save_config(bindings.repo_dir, resources, qc)
+    bindings.runner.wake_scheduler()
     return asdict(qc)
 
 
 @router.post("/api/v1/queue/pause")
 def pause_queue():
     """Pause new starts. Already-running experiments are unaffected."""
-    resources, qc = queue_mod.load_config(REPO_DIR)
+    resources, qc = queue_mod.load_config(bindings.repo_dir)
     qc.paused = True
-    queue_mod.save_config(REPO_DIR, resources, qc)
+    queue_mod.save_config(bindings.repo_dir, resources, qc)
     return asdict(qc)
 
 
 @router.post("/api/v1/queue/resume")
 def resume_queue():
     """Resume the queue and immediately attempt to dispatch."""
-    resources, qc = queue_mod.load_config(REPO_DIR)
+    resources, qc = queue_mod.load_config(bindings.repo_dir)
     qc.paused = False
-    queue_mod.save_config(REPO_DIR, resources, qc)
-    runner.wake_scheduler()
+    queue_mod.save_config(bindings.repo_dir, resources, qc)
+    bindings.runner.wake_scheduler()
     return asdict(qc)
 
 
@@ -157,9 +157,9 @@ def resume_queue():
 @router.get("/api/v1/resources")
 def list_resources():
     """List all configured resources with derived caps + live utilization."""
-    resources, _ = queue_mod.load_config(REPO_DIR)
+    resources, _ = queue_mod.load_config(bindings.repo_dir)
     return [
-        {**r.to_dict(), "utilization": runner._allocator.utilization(r)}
+        {**r.to_dict(), "utilization": bindings.runner._allocator.utilization(r)}
         for r in resources
     ]
 
@@ -167,11 +167,11 @@ def list_resources():
 @router.get("/api/v1/resources/{name}")
 def get_resource(name: str):
     """Get one resource's config + derived caps + utilization."""
-    resources, _ = queue_mod.load_config(REPO_DIR)
+    resources, _ = queue_mod.load_config(bindings.repo_dir)
     res = next((r for r in resources if r.name == name), None)
     if res is None:
         raise HTTPException(404, f"resource '{name}' not found")
-    return {**res.to_dict(), "utilization": runner._allocator.utilization(res)}
+    return {**res.to_dict(), "utilization": bindings.runner._allocator.utilization(res)}
 
 
 @router.put("/api/v1/resources/{name}")
@@ -181,19 +181,19 @@ def put_resource(name: str, req: ResourceRequest):
     payload["name"] = name
     try:
         resource = queue_mod.Resource(**payload)
-        queue_mod.upsert_resource(REPO_DIR, resource)
+        queue_mod.upsert_resource(bindings.repo_dir, resource)
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
-    runner.wake_scheduler()
+    bindings.runner.wake_scheduler()
     return resource.to_dict()
 
 
 @router.delete("/api/v1/resources/{name}")
 def delete_resource(name: str):
     """Remove a resource. Won't stop already-running experiments holding it."""
-    if not queue_mod.remove_resource(REPO_DIR, name):
+    if not queue_mod.remove_resource(bindings.repo_dir, name):
         raise HTTPException(404, f"resource '{name}' not found")
-    runner.wake_scheduler()
+    bindings.runner.wake_scheduler()
     return {"status": "deleted", "name": name}
 
 
@@ -207,11 +207,11 @@ def set_priority(exp_ref: str, req: PriorityRequest):
 
     Has no effect on already-running experiments.
     """
-    exp = store.get_experiment(exp_ref)
+    exp = bindings.store.get_experiment(exp_ref)
     if not exp:
         raise HTTPException(404, "experiment not found")
     new_meta = {**(exp.get("meta") or {}), "priority": int(req.priority)}
     label = exp.get("label") or str(exp["id"])
-    updated = store.update_experiment(label, meta=new_meta)
-    runner.wake_scheduler()
+    updated = bindings.store.update_experiment(label, meta=new_meta)
+    bindings.runner.wake_scheduler()
     return updated

@@ -1,4 +1,5 @@
 """Threads as shared spaces: discovery, joining, delivery, search, suggestions."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from the_lab.app_services import bindings
 from the_lab import messages
 from the_lab.routes import agents as agent_routes
 from the_lab.routes import ideas as idea_routes
@@ -39,9 +41,10 @@ class ThreadRouteTests(unittest.TestCase):
         self.client = TestClient(app)
         self.registered = {"a", "b", "c"}
         lookup = lambda _repo, aid: {"agent_id": aid, "role": "worker"} if aid in self.registered else None
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.repo))
         for p in [
-            patch.object(routes, "REPO_DIR", self.repo), patch.object(routes, "store", self.store),
-            patch.object(idea_routes, "REPO_DIR", self.repo), patch.object(idea_routes, "store", self.store),
             patch.object(routes.agents_mod, "lookup_agent", side_effect=lookup),
             patch.object(routes.agents_mod, "list_agents", return_value=[]),
             patch.object(routes.agents_mod, "read_listening", return_value={}),

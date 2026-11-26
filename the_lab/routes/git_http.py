@@ -134,7 +134,7 @@ async def serve_git(request: Request, git_path: str):
     elif content_encoding not in ("", "identity"):
         return PlainTextResponse("Unsupported Content-Encoding", status_code=415)
 
-    repo_dir = Path(deps.REPO_DIR).resolve()
+    repo_dir = Path(deps.bindings.repo_dir).resolve()
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "GIT_CONFIG_NOSYSTEM": "1",

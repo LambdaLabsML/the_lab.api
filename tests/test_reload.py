@@ -3,12 +3,13 @@ import asyncio
 import json
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
 
+from the_lab.app_services import bindings
 from the_lab import app as app_mod
 from the_lab.routes import experiments, operational
 from the_lab.store import Store
@@ -32,11 +33,11 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
         self.label = exp["label"]
         self.store.update_experiment(self.label, status="completed", metrics={"score": 1.0})
         self.path = self.store._exp_json_path(self.idea_id, exp["seq"])
-        patches = ExitStack()
-        self.addCleanup(patches.close)
-        patches.enter_context(patch.object(experiments, "store", self.store))
-        patches.enter_context(patch.object(experiments, "runner", _Runner()))
-        patches.enter_context(patch.object(operational, "store", self.store))
+
+    async def asyncSetUp(self):
+        patches = AsyncExitStack()
+        self.addAsyncCleanup(patches.aclose)
+        patches.enter_context(bindings.override(store=self.store, runner=_Runner(), repo_dir=self.root))
 
     def _edit(self, **fields):
         data = json.loads(self.path.read_text())

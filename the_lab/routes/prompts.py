@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..deps import REPO_DIR, store
+from ..deps import bindings
 from ..prompts import (
     DEFAULT_ROLE,
     InvalidRoleError,
@@ -37,7 +37,7 @@ def list_prompts():
         -> [{"role": "default", "size": 312, "updated_at": "..."},
             {"role": "instructor", "size": 920, "updated_at": "..."}]
     """
-    return list_roles(REPO_DIR)
+    return list_roles(bindings.repo_dir)
 
 
 @router.get("/api/v1/prompts/{role}")
@@ -55,7 +55,7 @@ def get_prompt(role: str):
             validate_role(role)
         except InvalidRoleError as e:
             raise HTTPException(400, str(e))
-    content = read_prompt(REPO_DIR, role)
+    content = read_prompt(bindings.repo_dir, role)
     if content is None:
         raise HTTPException(404, f"prompt role '{role}' not found")
     return {"role": role, "content": content}
@@ -78,9 +78,9 @@ def put_prompt(role: str, req: PromptContent):
             validate_role(role)
         except InvalidRoleError as e:
             raise HTTPException(400, str(e))
-    path = write_prompt(REPO_DIR, role, req.content)
-    if store is not None:
-        store._version += 1
+    path = write_prompt(bindings.repo_dir, role, req.content)
+    if bindings.store is not None:
+        bindings.store._version += 1
     st = path.stat()
     return {
         "role": role,
@@ -98,9 +98,9 @@ def delete_prompt_role(role: str):
         validate_role(role)
     except InvalidRoleError as e:
         raise HTTPException(400, str(e))
-    deleted = delete_prompt(REPO_DIR, role)
+    deleted = delete_prompt(bindings.repo_dir, role)
     if not deleted:
         raise HTTPException(404, f"prompt role '{role}' not found")
-    if store is not None:
-        store._version += 1
+    if bindings.store is not None:
+        bindings.store._version += 1
     return {"status": "deleted", "role": role}

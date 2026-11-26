@@ -320,19 +320,19 @@ def _enrich(event: dict) -> dict:
     try:
         if etype in _EXP_EVENT_TYPES and "experiment" not in event:
             from . import deps
-            store = getattr(deps, "store", None)
+            store = deps.bindings.optional_store
             exp = store.get_experiment(event.get("label")) if store else None
             if exp:
                 event = {**event, "experiment": experiment_payload(exp)}
         elif etype == "idea_changed" and "idea" not in event:
             from . import deps
-            store = getattr(deps, "store", None)
+            store = deps.bindings.optional_store
             idea = store.get_idea(event.get("idea_id")) if store else None
             if idea:
                 event = {**event, "idea": idea_payload(idea)}
         elif etype == "queue_changed" and "queued" not in event:
             from . import deps
-            store = getattr(deps, "store", None)
+            store = deps.bindings.optional_store
             if store:
                 event = {
                     **event,

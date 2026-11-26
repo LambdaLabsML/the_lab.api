@@ -1,4 +1,5 @@
 """Field discovery/projections, small message contracts, and streaming telemetry."""
+from contextlib import ExitStack
 import asyncio
 import importlib.util
 import json
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.middleware.gzip import GZipMiddleware
+from the_lab.app_services import bindings
 from the_lab import cache, messages
 from the_lab.api_telemetry import ApiBodySizeMiddleware, ApiTelemetryMiddleware
 from the_lab.response_views import project
@@ -31,12 +33,9 @@ class EfficiencyRouteTests(TestCase):
         self.store.update_experiment(self.label,status='completed',metrics={'score':.9,'context':{'peak':42},'literal.dot':17})
         suggested = self.store.create_idea('suggestion '*1000, [], 'suggested'); self.store.save_idea(suggested)
         self.store.update_idea(suggested['id'],status='suggested')
-        for target in (experiments, overview, message_routes, operational):
-            for name,value in (('REPO_DIR',self.repo),('store',self.store)):
-                if hasattr(target,name):
-                    p=patch.object(target,name,value);p.start();self.addCleanup(p.stop)
-        for name,value in (('store',self.store),('REPO_DIR',self.repo)):
-            p=patch('the_lab.deps.'+name,value);p.start();self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.repo))
         p=patch.object(overview,'get_current_branch',return_value='main');p.start();self.addCleanup(p.stop)
         p=patch('the_lab.agents.lookup_agent',return_value={'role':'worker'});p.start();self.addCleanup(p.stop)
         cache.clear(); messages._cache=messages._cache_path=None

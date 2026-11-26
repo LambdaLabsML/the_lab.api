@@ -657,7 +657,7 @@ class Store:
                 old_meta, new_meta = cur.get("meta") or {}, fields["meta"] or {}
                 renderable_changed = renderable_changed or any(
                     old_meta.get(key) != new_meta.get(key) for key in
-                    ("slurm_job_id", "slurm_state", "slurm_restart_count", "slurm_last_restart_at", "slurm_started_at", "slurm_first_started_at", "slurm_finished_at")
+                    ("slurm_job_id", "slurm_state", "slurm_restart_count", "slurm_last_restart_at", "slurm_started_at", "slurm_first_started_at", "slurm_finished_at", "scorecard")
                 )
             exp = _enrich_experiment({**cur, **fields})
             json_path = self._exp_json_path(exp["idea_id"], exp["seq"])
@@ -707,7 +707,7 @@ class Store:
                 old_meta, new_meta = cur.get("meta") or {}, fields["meta"] or {}
                 renderable_changed = renderable_changed or any(
                     old_meta.get(key) != new_meta.get(key) for key in
-                    ("slurm_job_id", "slurm_state", "slurm_restart_count", "slurm_last_restart_at", "slurm_started_at", "slurm_first_started_at", "slurm_finished_at")
+                    ("slurm_job_id", "slurm_state", "slurm_restart_count", "slurm_last_restart_at", "slurm_started_at", "slurm_first_started_at", "slurm_finished_at", "scorecard")
                 )
             exp = _enrich_experiment({**cur, **fields})
             json_path = self._exp_json_path(exp["idea_id"], exp["seq"])

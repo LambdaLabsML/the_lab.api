@@ -1,4 +1,5 @@
 """Focused compatibility and HTTP coverage for message acknowledgement state."""
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from the_lab.app_services import bindings
 from the_lab import messages
 from the_lab.routes import messages as routes
 
@@ -73,7 +75,10 @@ class MessageRouteTests(unittest.TestCase):
             return await call_next(request)
         app.include_router(routes.router); self.client = TestClient(app)
         lookup = lambda _repo, aid: {"agent_id": aid, "role": "worker"}
-        self.patches = [patch.object(routes, "REPO_DIR", self.repo), patch.object(routes.agents_mod, "lookup_agent", side_effect=lookup), patch.object(routes.agents_mod, "list_agents", return_value=[]), patch.object(routes.agents_mod, "read_listening", return_value={}), patch.object(routes.agents_mod, "note_message_poll")]
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(repo_dir=self.repo))
+        self.patches = [patch.object(routes.agents_mod, "lookup_agent", side_effect=lookup), patch.object(routes.agents_mod, "list_agents", return_value=[]), patch.object(routes.agents_mod, "read_listening", return_value={}), patch.object(routes.agents_mod, "note_message_poll")]
         for p in self.patches: p.start(); self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup); self.addCleanup(reset_cache)
 

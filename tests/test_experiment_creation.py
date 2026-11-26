@@ -3,16 +3,17 @@ and the pre-dispatch EXPECTED_COMMIT check (see docs/feedback on cloning
 experiments and ~85-key manual copy/strip dance)."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from the_lab import deps, git_ops
+from the_lab.app_services import bindings
+from the_lab import git_ops
 from the_lab.routes import experiments, ideas
 from the_lab.runner import _expected_commit_conflict
 from the_lab.store import Store
@@ -38,12 +39,9 @@ class ExperimentCreationValidationTests(unittest.TestCase):
         self.store = Store(self.repo)
         idea = self.store.create_idea("widget", [], "main"); self.store.save_idea(idea)
         self.idea_id = idea["id"]
-        for p in (patch.object(experiments, "store", self.store),
-                  patch.object(experiments, "REPO_DIR", self.repo),
-                  patch.object(experiments, "runner", _Runner()),
-                  patch.object(deps, "store", self.store),
-                  patch.object(deps, "REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, runner=_Runner(), repo_dir=self.repo))
         app = FastAPI(); app.include_router(experiments.router)
         self.client = TestClient(app)
 
@@ -169,12 +167,9 @@ class CloneExperimentTests(unittest.TestCase):
         script_path.parent.mkdir(parents=True, exist_ok=True)
         script_path.write_text("#!/bin/bash\necho parent\n")
         self.source = self.store.get_experiment(self.source["label"])
-        for p in (patch.object(experiments, "store", self.store),
-                  patch.object(experiments, "REPO_DIR", self.repo),
-                  patch.object(experiments, "runner", _Runner()),
-                  patch.object(deps, "store", self.store),
-                  patch.object(deps, "REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, runner=_Runner(), repo_dir=self.repo))
         app = FastAPI(); app.include_router(experiments.router)
         self.client = TestClient(app)
 
@@ -286,9 +281,9 @@ class CreateIdeaCommitPinningTests(unittest.TestCase):
         self.old_commit = subprocess.run(["git", "rev-parse", "HEAD~1"], cwd=self.repo,
                                          check=True, capture_output=True, text=True).stdout.strip()
         self.store = Store(self.repo)
-        for p in (patch.object(ideas, "store", self.store), patch.object(ideas, "REPO_DIR", self.repo),
-                  patch.object(deps, "store", self.store), patch.object(deps, "REPO_DIR", self.repo)):
-            p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, repo_dir=self.repo))
         app = FastAPI(); app.include_router(ideas.router)
         self.client = TestClient(app)
 

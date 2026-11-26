@@ -1,4 +1,5 @@
 """Synthetic coverage for published files and credential-free client views."""
+from contextlib import ExitStack
 import asyncio
 import json
 from pathlib import Path
@@ -10,7 +11,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse, StreamingResponse
 
-from the_lab import cache, deps, ws
+from the_lab.app_services import bindings
+from the_lab import cache, ws
 from the_lab.client_views import ClientViewRoute, client_data, json_file_contains_credentials, redact_text, send_client_json
 from the_lab.routes import agents, experiments, filters, ideas, operational, overview, queue
 from the_lab.store import Store
@@ -33,13 +35,12 @@ class ClientBoundaryTests(TestCase):
         self.folder.mkdir(parents=True, exist_ok=True)
         (self.folder / 'script.sh').write_text('echo safe\n')
         self.label = self.exp['label']
-        for module in (experiments, filters, ideas, operational, overview, queue, deps):
-            for name, value in (('store', self.store), ('REPO_DIR', self.repo)):
-                p = patch.object(module, name, value); p.start(); self.addCleanup(p.stop)
         p = patch.object(experiments, '_shared_job_roots', return_value=[]); p.start(); self.addCleanup(p.stop)
         self.runner = Mock()
         self.runner.get_log.return_value = 'CMD --api-key synthetic-cli-credential --model test\nTHE_LAB_TOKEN=synthetic-env-credential\naccuracy=.9'
-        p = patch.object(experiments, 'runner', self.runner); p.start(); self.addCleanup(p.stop)
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(bindings.override(store=self.store, runner=self.runner, repo_dir=self.repo))
         cache.clear(); self.addCleanup(cache.clear)
         filters._vocab_cache.clear()
         app = FastAPI()
@@ -132,8 +133,7 @@ class ClientBoundaryTests(TestCase):
         self.assertEqual(self.client.get('/api/v1/dashboard/research-data', headers={'If-None-Match': response.headers['etag']}).status_code, 304)
 
     def test_queue_priority_and_summary_context_do_not_publish_private_fields(self):
-        with patch.object(queue, 'runner', self.runner):
-            response = self.client.post(f'/api/v1/experiments/{self.label}/priority', json={'priority': 2})
+        response = self.client.post(f'/api/v1/experiments/{self.label}/priority', json={'priority': 2})
         self.assertEqual(response.status_code, 200)
         for credential in ('synthetic-run-credential', 'synthetic-api-credential', 'synthetic-nested-credential'):
             self.assertNotIn(credential, response.text)
