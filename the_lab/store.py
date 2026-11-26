@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import threading
 from datetime import datetime, timezone
@@ -170,7 +171,7 @@ class Store:
         artifacts_dir = self.repo_dir / ".the_lab" / "artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-    def _load_all(self):
+    def _load_all(self) -> None:
         """Scan filesystem once on startup to populate all caches."""
         ideas, notes, experiments, exp_by_idea, max_idea = self._scan()
         self._ideas, self._notes = ideas, notes
@@ -181,7 +182,10 @@ class Store:
     def _load_experiment_file(path: Path, idea_id: int, seq: int, subfolder: bool) -> dict:
         """Read one experiment JSON and stamp the identity fields derived from
         its location (the path, not the file's contents, is authoritative)."""
-        data = _read_json(path)
+        # Callers already know the candidate's location. Reading directly
+        # avoids an extra stat for every record during a complete scan, and a
+        # disappearing file must not become an empty experiment record.
+        data = json.loads(path.read_text())
         if not isinstance(data, dict):
             raise ValueError(f"{path}: expected a JSON object, got {type(data).__name__}")
         exp = _enrich_experiment(data)
@@ -193,7 +197,7 @@ class Store:
         exp["script"] = Store._exp_script_rel(idea_id, seq, subfolder=subfolder)
         return exp
 
-    def _scan(self) -> tuple[dict, dict, dict, dict, int]:
+    def _scan(self) -> tuple[dict[int, dict], dict[int, list[dict]], dict[str, dict], dict[int, set[str]], int]:
         """Read every idea, note list and experiment from disk into fresh dicts.
 
         Experiments are identified by label "{idea_id}.{file_stem}".
@@ -206,47 +210,57 @@ class Store:
         experiments: dict[str, dict] = {}
         exp_by_idea: dict[int, set[str]] = {}
         max_idea = 0
-        if not self.lab_dir.exists():
+        try:
+            directories = os.scandir(self.lab_dir)
+        except FileNotFoundError:
             return ideas, notes, experiments, exp_by_idea, max_idea
-        for d in self.lab_dir.iterdir():
-            if not d.is_dir():
-                continue
-            try:
-                idea_id = int(d.name)
-            except ValueError:
-                continue
-            max_idea = max(max_idea, idea_id)
+        with directories:
+            for entry in directories:
+                if not entry.is_dir():
+                    continue
+                try:
+                    idea_id = int(entry.name)
+                except ValueError:
+                    continue
+                max_idea = max(max_idea, idea_id)
+                directory = Path(entry.path)
 
-            # Load idea
-            idea_path = d / "idea.json"
-            if idea_path.exists():
-                ideas[idea_id] = json.loads(idea_path.read_text())
+                for name, destination in (("idea.json", ideas), ("notes.json", notes)):
+                    try:
+                        destination[idea_id] = json.loads((directory / name).read_text())
+                    except FileNotFoundError:
+                        pass
 
-            # Load notes
-            notes_path = d / "notes.json"
-            if notes_path.exists():
-                notes[idea_id] = json.loads(notes_path.read_text())
+                # DirEntry uses directory metadata already returned by the
+                # filesystem. One pass collects both layouts without a stat
+                # for each directory entry or a second glob traversal.
+                folders, flat = [], []
+                with os.scandir(directory) as children:
+                    for child in children:
+                        if child.name.isdigit() and child.is_dir():
+                            folders.append(child)
+                        elif child.name.endswith(".json") and child.name[:-5].isdigit():
+                            flat.append(child)
 
-            # Load experiments — supports both old flat layout and new subfolder layout
-            exp_labels: set[str] = set()
-            # New layout: {seq}/experiment.json (subfolder per experiment)
-            for sub in d.iterdir():
-                if sub.is_dir() and sub.name.isdigit():
-                    exp_json = sub / "experiment.json"
-                    if exp_json.exists():
-                        exp = self._load_experiment_file(exp_json, idea_id, int(sub.name), subfolder=True)
-                        experiments[exp["label"]] = exp
-                        exp_labels.add(exp["label"])
-            # Old layout: {seq}.json (flat files in idea dir)
-            for f in d.glob("*.json"):
-                if f.stem.isdigit():
-                    label = f"{idea_id}.{int(f.stem)}"
-                    if label in exp_labels:
-                        continue  # already loaded from subfolder
-                    exp = self._load_experiment_file(f, idea_id, int(f.stem), subfolder=False)
-                    experiments[label] = exp
-                    exp_labels.add(label)
-            exp_by_idea[idea_id] = exp_labels
+                # Preserve subfolder-over-flat precedence and insertion order
+                # even when the directory lists a legacy file first.
+                exp_labels: set[str] = set()
+                for candidates, subfolder in ((folders, True), (flat, False)):
+                    for candidate in candidates:
+                        seq = int(candidate.name if subfolder else candidate.name[:-5])
+                        label = f"{idea_id}.{seq}"
+                        if not subfolder and label in exp_labels:
+                            continue
+                        path = Path(candidate.path)
+                        if subfolder:
+                            path /= "experiment.json"
+                        try:
+                            exp = self._load_experiment_file(path, idea_id, seq, subfolder=subfolder)
+                        except FileNotFoundError:
+                            continue
+                        experiments[label] = exp
+                        exp_labels.add(label)
+                exp_by_idea[idea_id] = exp_labels
         return ideas, notes, experiments, exp_by_idea, max_idea
 
     # --- Reload (pick up files edited on disk while the server runs) ---
@@ -466,7 +480,7 @@ class Store:
     ) -> dict:
         if level not in self.ALL_LEVELS:
             raise ValueError(f"invalid note level: {level}, must be one of {self.ALL_LEVELS}")
-        note = {"text": text, "level": level, "created_at": _now()}
+        note: dict = {"text": text, "level": level, "created_at": _now()}
         if resources:
             note["resources"] = resources
         notes_path = self._idea_dir(idea_id) / "notes.json"
@@ -828,9 +842,9 @@ class Store:
                                 "status": idea["status"], "overlap": round(overlap, 2)})
         return similar
 
-    def get_timeseries(self, exp_id: int) -> list[dict] | None:
+    def get_timeseries(self, exp_id: str | int) -> list[dict] | None:
         """Read the .metrics.jsonl file for an experiment."""
-        exp = self._experiments.get(exp_id)
+        exp = self._experiments.get(str(exp_id))
         if not exp:
             return None
         ts_path = (self.repo_dir / exp["script"]).with_suffix(".metrics.jsonl")
