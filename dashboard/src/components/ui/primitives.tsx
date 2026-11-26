@@ -88,15 +88,14 @@ export function IconButton({
   active?: boolean;
   outlined?: boolean;
   title?: string;
-  onClick?: (e: MouseEvent) => void;
   children: ComponentChildren;
   class?: string;
-} & Omit<JSX.HTMLAttributes<HTMLButtonElement>, "class" | "onClick">) {
+} & Omit<JSX.ButtonHTMLAttributes<HTMLButtonElement>, "class">) {
   return (
     <button
       type="button"
       title={title}
-      onClick={onClick as any}
+      onClick={onClick}
       class={`ui-btn${active ? " is-active" : ""}${outlined ? " ui-btn--outlined" : ""} ${cls}`}
       {...rest}
     >
