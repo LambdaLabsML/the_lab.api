@@ -10,6 +10,8 @@ import re
 import secrets
 import threading
 import time as _time_mod
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -300,8 +302,18 @@ class SafeJSONResponse(HTMLResponse):
             return _json.dumps(_sanitize_floats(content)).encode("utf-8")
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Retain the named lifecycle hooks and their original execution order."""
+    await startup()
+    try:
+        yield
+    finally:
+        await shutdown()
+
+
 app = FastAPI(title="The Lab", version="0.1.0", default_response_class=SafeJSONResponse,
-              docs_url=None, redoc_url=None)
+              docs_url=None, redoc_url=None, lifespan=lifespan)
 from .schema_cache import install_schema_cache
 install_schema_cache(app)
 
@@ -906,8 +918,7 @@ install_browser_security(app)
 
 # --- Lifecycle ---
 
-@app.on_event("startup")
-async def startup():
+async def startup() -> None:
     # Capture the event loop for broadcast_soon() immediately — otherwise
     # events emitted from sync threads before the FIRST WebSocket subscriber
     # arrives are silently dropped (breaks /api/v1/events-only clients).
@@ -959,8 +970,7 @@ def _remove_orphan_pull_staging(repo_dir: Path) -> None:
         logger.info("Removed %d orphaned Slurm pull staging dir(s)", removed)
 
 
-@app.on_event("shutdown")
-async def shutdown():
+async def shutdown() -> None:
     bindings.stats.flush()
     from . import messages as _messages_mod
     _messages_mod.flush()  # write-behind: persist pending message state
