@@ -17,7 +17,9 @@ class LocalAgentSetupTests(TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
-        env = patch.dict(os.environ, {}, clear=True); env.start(); self.addCleanup(env.stop)
+        env = patch.dict(os.environ, {"HOME": str(self.repo / "home"),
+                                      "XDG_CONFIG_HOME": str(self.repo / "config")}, clear=True)
+        env.start(); self.addCleanup(env.stop)
 
     def test_private_credentials_round_trip_without_expansion_or_shell_execution(self):
         password = 'a$HOME ${HOME} "quote" \\ slash\nnext'

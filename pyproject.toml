@@ -44,3 +44,6 @@ dev = [
 [project.scripts]
 the-lab = "the_lab.cli:main"
 the-lab-agent = "the_lab.agent_cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
