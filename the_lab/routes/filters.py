@@ -2,6 +2,8 @@
 by humans (the dashboard) only. See the_lab/filters.py for the language."""
 from __future__ import annotations
 
+from typing import TypedDict
+
 from ..client_views import ClientViewRoute, client_data
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -108,6 +110,12 @@ def check_filter(
             "sample": [e.get("label") or str(e.get("id")) for e in selected[:sample]]}
 
 
+
+class _VocabularyEntry(TypedDict):
+    key: str
+    count: int
+    values: list[str]
+
 _vocab_cache: dict = {}
 
 
@@ -144,7 +152,7 @@ def filter_vocabulary(values_per_key: int = Query(12, ge=0, le=50)):
             tags.update(e.get("tags") or [])
             if e.get("status"):
                 statuses[e["status"]] += 1
-        meta = []
+        meta: list[_VocabularyEntry] = []
         for k, c in meta_vals.items():
             n = c.pop("\0count", 0)
             c.pop("", None)

@@ -175,12 +175,15 @@ async def serve_git(request: Request, git_path: str):
             await process.wait()
         return PlainTextResponse(f"Git backend unavailable: {exc}", status_code=502)
 
+    output_stream = process.stdout
+    assert output_stream is not None  # subprocess was created with stdout=PIPE
+
     async def response_body():
         try:
             if initial_body:
                 yield initial_body
             while True:
-                chunk = await process.stdout.read(64 * 1024)
+                chunk = await output_stream.read(64 * 1024)
                 if not chunk:
                     break
                 yield chunk

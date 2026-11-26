@@ -7,6 +7,10 @@ import logging
 import os
 import time as _time
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from anthropic.types import MessageParam
 
 from ..client_views import client_data, redact_text
 
@@ -53,7 +57,7 @@ _PROMPT_API_PATH = Path(__file__).parent.parent / "PROMPT_api.md"
 
 
 @router.get("/api/v1/instructions")
-def get_instructions(role: str | None = None, include_api: bool = True, section: str | None = None, request: Request = None):
+def get_instructions(request: Request, role: str | None = None, include_api: bool = True, section: str | None = None):
     """Return the combined project instructions (PROMPT<.role>.md + PROMPT_api.md).
 
     Role-specific prompts live in ``.the_lab/`` — ``PROMPT.md`` for the
@@ -518,6 +522,24 @@ def chat_status():
     return {"available": bool(os.environ.get("ANTHROPIC_API_KEY"))}
 
 
+def _chat_message_params(messages: list[dict]) -> list[MessageParam]:
+    """Narrow provider-required fields while preserving supported rich content."""
+    result: list[MessageParam] = []
+    for message in messages:
+        role = message.get("role")
+        if role == "user":
+            provider_role: Literal["user", "assistant"] = "user"
+        elif role == "assistant":
+            provider_role = "assistant"
+        else:
+            raise HTTPException(422, "chat messages require a user/assistant role and content")
+        content = message.get("content")
+        if not isinstance(content, (str, list)):
+            raise HTTPException(422, "chat messages require text or content blocks")
+        result.append({"role": provider_role, "content": content})
+    return result
+
+
 @router.post("/api/v1/chat")
 async def chat(req: ChatRequest):
     """Ask a question about the research project using Claude. Streams SSE."""
@@ -528,6 +550,7 @@ async def chat(req: ChatRequest):
         import anthropic
     except ImportError:
         raise HTTPException(501, "anthropic package not installed")
+    provider_messages = _chat_message_params(req.messages)
     context = _build_chat_context()
     system = _CHAT_SYSTEM_PROMPT + "\n---\n\n" + context
     client = anthropic.Anthropic(api_key=api_key)
@@ -536,7 +559,7 @@ async def chat(req: ChatRequest):
         try:
             with client.messages.stream(
                 model="claude-sonnet-4-20250514", max_tokens=4096,
-                system=system, messages=req.messages,
+                system=system, messages=provider_messages,
             ) as stream:
                 for text in stream.text_stream:
                     yield f"data: {json.dumps({'type': 'text', 'text': text})}\n\n"

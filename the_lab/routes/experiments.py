@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -127,7 +127,7 @@ def _paginate(exps: list[dict[str, object]], page: int, page_size: int) -> dict[
     }
 
 
-def _list_row(exp: dict, idea_cache: dict[int, dict], metric: str | None,
+def _list_row(exp: dict, idea_cache: dict[int, dict | None], metric: str | None,
               tag_list: list[str]) -> dict:
     """One trimmed listing row: short idea/description, metrics, soft error."""
     label = exp.get("label", str(exp["id"]))
@@ -247,7 +247,7 @@ async def create_experiment(idea_id: int, req: NewExperimentRequest):
 
     # Build the queue-related fields into meta so they survive the existing
     # store API (no schema migration needed).
-    extra_meta = {}
+    extra_meta: dict[str, object] = {}
     if req.priority:
         extra_meta["priority"] = req.priority
     if req.requirements is not None:
@@ -472,7 +472,7 @@ def list_all_experiments(
             return _list_row(exp, idea_cache, metric, tag_list)
         return select({**exp, "meta": _visible_meta(exp)}, fields, known=_EXPERIMENT_FIELDS)
     all_exps = select_experiments(bindings.store.list_all_experiments(), filter, where)
-    idea_cache: dict[int, dict] = {}
+    idea_cache: dict[int, dict | None] = {}
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 
@@ -827,13 +827,13 @@ async def analyze_experiments(req: AnalyzeRequest):
             })
 
         # Parse JSON from stdout (last non-empty line or full output)
-        output = stdout.decode(errors="replace").strip()
+        stdout_text = stdout.decode(errors="replace").strip()
         result = None
-        if output:
+        if stdout_text:
             # Try full output first, then last line
-            for candidate in [output, output.split("\n")[-1]]:
+            for json_candidate in [stdout_text, stdout_text.split("\n")[-1]]:
                 try:
-                    result = json.loads(candidate)
+                    result = json.loads(json_candidate)
                     break
                 except json.JSONDecodeError:
                     continue
@@ -841,7 +841,7 @@ async def analyze_experiments(req: AnalyzeRequest):
         if result is None:
             raise HTTPException(500, {
                 "error": "script produced no valid JSON output",
-                "stdout": output[-2000:],
+                "stdout": stdout_text[-2000:],
                 "stderr": stderr.decode(errors="replace")[-2000:],
             })
 
@@ -961,6 +961,17 @@ def _not_modified(request: Request, etag: str) -> bool:
 ARTIFACTS_LIST_MAX = 2000
 
 
+class _OptionalFileEntry(TypedDict, total=False):
+    external: bool
+
+
+class _FileEntry(_OptionalFileEntry):
+    name: str
+    kind: Literal["dir", "file"]
+    size: int | None
+    mtime: str | None
+
+
 _PUBLISHED_ROOTS = (Path(".the_lab/experiments"), Path(".the_lab/artifacts"), Path(".the_lab/scripts"))
 _PRIVATE_RESULT_NAMES = frozenset({"worktree", "venv", "experiment.json", "credentials", "secret.key", "id_rsa", "id_ed25519"})
 
@@ -1035,7 +1046,7 @@ def list_experiment_files(exp_ref: str, path: str = ""):
     root, target, base = _experiment_file_path(exp_ref, path)
     if not target.is_dir():
         raise HTTPException(404, "directory not found")
-    entries = []
+    entries: list[_FileEntry] = []
     with os.scandir(target) as listing:
         for entry in listing:
             try:
@@ -1051,10 +1062,14 @@ def list_experiment_files(exp_ref: str, path: str = ""):
                 stat = entry.stat() if allowed else None
             except OSError:
                 continue
-            entries.append({"name": entry.name, "kind": "dir" if is_dir else "file",
-                            "size": stat.st_size if stat and not is_dir else None,
-                            "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat() if stat else None,
-                            **({"external": True} if not allowed else {})})
+            row: _FileEntry = {
+                "name": entry.name, "kind": "dir" if is_dir else "file",
+                "size": stat.st_size if stat and not is_dir else None,
+                "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat() if stat else None,
+            }
+            if not allowed:
+                row["external"] = True
+            entries.append(row)
     entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].lower()))
     return {"path": Path(path).as_posix() if path else "", "base": base,
             "entries": entries[:ARTIFACTS_LIST_MAX], "truncated": len(entries) > ARTIFACTS_LIST_MAX}
@@ -1093,7 +1108,7 @@ def list_artifacts(path: str = Query(default="", description="Directory under .t
         raise HTTPException(403, "access denied")
     if not target.is_dir():
         raise HTTPException(404, "directory not found")
-    entries = []
+    entries: list[_FileEntry] = []
     with os.scandir(target) as it:
         for entry in it:
             try:
@@ -1105,13 +1120,15 @@ def list_artifacts(path: str = Query(default="", description="Directory under .t
                 st = entry.stat() if inside else None
             except OSError:
                 continue
-            entries.append({
+            row: _FileEntry = {
                 "name": entry.name,
                 "kind": "dir" if is_dir else "file",
                 "size": None if is_dir or st is None else st.st_size,
                 "mtime": None if st is None else datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
-                **({"external": True} if not inside else {}),
-            })
+            }
+            if not inside:
+                row["external"] = True
+            entries.append(row)
     entries.sort(key=lambda e: (e["kind"] != "dir", e["name"].lower()))
     rel = "" if target == root else target.relative_to(root).as_posix()
     return {"path": rel, "base": ".the_lab/artifacts", "entries": entries[:ARTIFACTS_LIST_MAX],
@@ -1232,7 +1249,11 @@ async def write_artifact_file(request: Request, path: str = Query(...)):
 
 
 @router.api_route("/files/{file_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-def serve_repo_file(file_path: str, request: Request = None):
+def _serve_repo_file_http(file_path: str, request: Request):
+    return serve_repo_file(file_path, request)
+
+
+def serve_repo_file(file_path: str, request: Request | None = None):
     """Serve published experiment results, legacy scripts and shared artifacts.
 
     Used by the dashboard to load images embedded in output.md files, and by
@@ -1347,8 +1368,8 @@ def list_one_experiment_keys(exp_ref: str, prefix: str = ""):
 @router.get("/experiments/{exp_ref}")
 def get_experiment(
     exp_ref: str,
+    request: Request,
     metric: str | None = Query(default=None, description="Surface this metric as `selected_score` at the top level."),
-    request: Request = None,
     fields: Annotated[str | None, Query(description=FIELDS_HELP)] = None,
     view: Literal["full", "summary", "status", "result"] = "full",
 ):
@@ -2019,12 +2040,19 @@ def _record_heartbeat(script: str) -> None:
         pass  # heartbeat tracking is best-effort
 
 
-def _heartbeat_summary(script: str) -> dict:
+class _HeartbeatSummary(TypedDict):
+    last_at: str | None
+    avg_interval_sec: float | None
+    since_last_sec: float | None
+    count: int
+
+
+def _heartbeat_summary(script: str) -> _HeartbeatSummary:
     """Summarise recorded heartbeats: last_at, avg interval, age, count.
 
     avg_interval_sec is null when there are fewer than 2 heartbeats.
     """
-    summary = {"last_at": None, "avg_interval_sec": None, "since_last_sec": None, "count": 0}
+    summary: _HeartbeatSummary = {"last_at": None, "avg_interval_sec": None, "since_last_sec": None, "count": 0}
     try:
         path = _heartbeat_path(script)
         if not path.exists():
@@ -2099,7 +2127,7 @@ def list_progress_keys(exp_ref: str, prefix: str = ""):
 
 @router.get("/experiments/{exp_ref}/progress")
 def get_experiment_progress(
-    exp_ref: str, request: Request = None,
+    exp_ref: str, request: Request,
     fields: Annotated[str | None, Query(description=FIELDS_HELP + " Progress keys may omit the progress. prefix.")] = None,
     view: Literal["full", "summary"] = "full",
 ):
@@ -2157,9 +2185,10 @@ async def post_experiment_progress(exp_ref: str, request: Request):
     async with bindings.runner.label_lock(label):
         # Re-read after the request-body await: a requeue/replacement may have
         # happened while FastAPI was receiving the callback body.
-        exp = bindings.store.get_experiment(label)
-        if not exp or exp.get("status") != "running":
+        current = bindings.store.get_experiment(label)
+        if not current or current.get("status") != "running":
             raise HTTPException(409, "experiment is no longer running")
+        exp = current
         meta = dict(exp.get("meta") or {})
         if meta.get("slurm_native_requeue"):
             if not callback_job or callback_generation is None:
@@ -2533,7 +2562,7 @@ async def slurm_done(exp_ref: str, req: SlurmDoneRequest | None = None):
 
 
 @router.get("/ideas/{idea_id}/experiments/{exp_ref}/progress")
-def get_experiment_progress_via_idea(idea_id: int, exp_ref: str, request: Request = None,
+def get_experiment_progress_via_idea(idea_id: int, exp_ref: str, request: Request,
                                    fields: Annotated[str | None, Query(description=FIELDS_HELP)] = None,
                                    view: Literal["full", "summary"] = "full"):
     """Convenience alias — redirects to GET /experiments/{exp_ref}/progress."""

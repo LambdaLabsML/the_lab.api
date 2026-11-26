@@ -562,9 +562,13 @@ def with_run_pct(progress: dict, meta: dict | None) -> dict:
     Returns a copy; the input (often a cached dict) is never modified."""
     if not isinstance(progress, dict):
         return progress
+    remaining_value = progress.get("budget_remaining_s")
+    total_value = (meta or {}).get("MAX_WALL_SECONDS")
+    if remaining_value is None or total_value is None:
+        return progress
     try:
-        remaining = float(progress.get("budget_remaining_s"))
-        total = float((meta or {}).get("MAX_WALL_SECONDS"))
+        remaining = float(remaining_value)
+        total = float(total_value)
     except (TypeError, ValueError):
         return progress
     if not (total > 0) or remaining != remaining:   # NaN guard
@@ -603,13 +607,13 @@ def experiment_selection(filter: str | None = None, where: str | None = None):
     )
     preds = []
     try:
-        if (filter or "").strip():
+        if filter is not None and filter.strip():
             rec = filters_mod.get_filter(bindings.repo_dir, filter)
             if rec is None:
                 raise HTTPException(404, f"no saved filter {filter!r} (GET /api/v1/filters lists them)")
             preds.append(filters_mod.compile_expr(rec.get("expr") or "", ctx, exclude=rec.get("exclude"),
                                                   _seen=(rec["id"],)))
-        if (where or "").strip():
+        if where is not None and where.strip():
             preds.append(filters_mod.compile_expr(where, ctx))
     except filters_mod.FilterError as e:
         raise HTTPException(400, f"filter: {e}")

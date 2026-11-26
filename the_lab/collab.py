@@ -185,7 +185,7 @@ def transform_x(left_op: list[dict], right_op: list[dict]) -> tuple[list[dict], 
         new_left: list[dict] = []
         k = 0
         this_rc: dict | None = rc
-        while k < len(left_op):
+        while k < len(left_op) and this_rc is not None:
             next_c: list[dict] = []
             transform_component(new_left, left_op[k], this_rc, "left")
             transform_component(next_c, this_rc, left_op[k], "right")

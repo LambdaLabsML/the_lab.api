@@ -766,7 +766,7 @@ async def inject_notifications(request, call_next):
 
     def _emit_call(resp_bytes=None, resp_keys=None):
         nonlocal _want_call_emit
-        if not _want_call_emit:
+        if not _want_call_emit or not isinstance(agent_id, str):
             return
         _want_call_emit = False
         _emit_agent_api_call(
@@ -972,6 +972,7 @@ _DEV_MODE = os.environ.get("THE_LAB_DEV") == "1"
 _STATIC_DIR = Path(__file__).parent / "static"
 
 # Serve Vite build output if it exists, otherwise fall back to legacy dashboard.html
+_SPA_HTML: str | None
 if _STATIC_DIR.exists() and (_STATIC_DIR / "index.html").exists():
     _SPA_HTML = (_STATIC_DIR / "index.html").read_text()
     _ASSETS_DIR = _STATIC_DIR / "assets"
@@ -1379,7 +1380,7 @@ async def messages_ws_endpoint(websocket: WebSocket):
             init_notifs = await _asyncio.to_thread(build_notifications, shim)
         except Exception:
             init_notifs = []
-        init_frame = {
+        init_frame: dict[str, object] = {
             "type": "init",
             "messages": [agent_message(m) for m in init_unread],
             "notifications": init_notifs,

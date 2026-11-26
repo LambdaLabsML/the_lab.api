@@ -327,7 +327,8 @@ def _enrich(event: dict) -> dict:
         elif etype == "idea_changed" and "idea" not in event:
             from . import deps
             store = deps.bindings.optional_store
-            idea = store.get_idea(event.get("idea_id")) if store else None
+            idea_id = event.get("idea_id")
+            idea = store.get_idea(idea_id) if store and isinstance(idea_id, int) else None
             if idea:
                 event = {**event, "idea": idea_payload(idea)}
         elif etype == "queue_changed" and "queued" not in event:
