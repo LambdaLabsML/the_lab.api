@@ -3,6 +3,7 @@ import { getApiStats, getAgentCosts } from "../state/api";
 import type { ApiStatsResponse } from "../state/api";
 import { useSelection, useDisclosure } from "../lib/hooks";
 import { Stat, Toggle, IconButton, EmptyState } from "../components/ui";
+import { costInWindow } from "../lib/agent-costs";
 
 interface HistoryEntry {
   t: string;
@@ -61,29 +62,6 @@ const PERIODS: { id: string; label: string; hours: number | null }[] = [
   { id: "7d", label: "7d", hours: 168 },
   { id: "all", label: "all", hours: null },
 ];
-
-/** Cost spent within the window per agent: live agents diff their readings
- *  series; completed agents count fully when they finished inside it. */
-function costInWindow(
-  rec: { cost?: number; ts?: string; live?: boolean; readings?: { ts: string; cost: number }[] },
-  sinceMs: number | null,
-): number {
-  if (rec.readings && rec.readings.length > 0) {
-    const last = rec.readings[rec.readings.length - 1].cost;
-    if (sinceMs == null) return last;
-    let before = 0;
-    for (const r of rec.readings) {
-      if (Date.parse(r.ts) < sinceMs) before = r.cost;
-      else break;
-    }
-    return Math.max(0, last - before);
-  }
-  if (typeof rec.cost === "number") {
-    if (sinceMs == null) return rec.cost;
-    return rec.ts && Date.parse(rec.ts) >= sinceMs ? rec.cost : 0;
-  }
-  return 0;
-}
 
 export function StatsView() {
   const [stats, setStats] = useState<StatsData | null>(null);
