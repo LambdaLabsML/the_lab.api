@@ -21,8 +21,8 @@ The session bootstrap in `tests/conftest.py` creates a disposable project, state
 
 ## Type checks
 
-Mypy checks the shipped Python modules under `the_lab`, including bodies of functions with unannotated signatures. The application service and response cache contracts, browser security, local access, client data publication, JSON persistence, schema cache and public demo also require fully typed signatures and stricter checks. The module list and flags live in `pyproject.toml`.
+Mypy checks the shipped Python modules under `the_lab`, including bodies of functions with unannotated signatures. Stricter checks apply to application services, caching, browser security, local access, client data publication and projection, JSON persistence, and the public demo. The module list and flags live in `pyproject.toml`.
 
 At JSON boundaries, validate incoming values before treating them as application records. Use a concrete type such as a `TypedDict` when a producer and its callers share a known schema.
 
-TypeScript runs in strict mode for the dashboard. CI also builds the dashboard, packages it into the Python distribution and smoke-tests an installation from the wheel.
+TypeScript runs in strict mode for the dashboard. CI packages the built dashboard into the Python distribution and tests both CLI entry points from a clean wheel installation. The wheel ships a `py.typed` marker. A separate consumer imports the installed package and type-checks against its annotations.

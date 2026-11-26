@@ -66,6 +66,7 @@ module = [
     "the_lab.browser_security",
     "the_lab.local_access",
     "the_lab.client_views",
+    "the_lab.response_views",
     "the_lab.jsonio",
     "the_lab.schema_cache",
     "the_lab.public_demo",
