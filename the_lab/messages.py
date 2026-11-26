@@ -54,6 +54,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from . import jsonio
+from .client_views import redact_text, redacted_excerpt
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -105,6 +106,11 @@ def clamp_tldr(tldr: str, limit: int = TLDR_MAX_LENGTH) -> tuple[str, bool]:
     (or check the returned flag) and surface a warning.
     """
     tldr = tldr or ""
+    if len(tldr) <= limit:
+        return tldr, False
+    # A cut can remove a credential's closing quote or URL host separator.
+    # Keep full bodies intact; only sanitize a summary when shortening it.
+    tldr = redact_text(tldr)
     if len(tldr) <= limit:
         return tldr, False
     cut = tldr[: limit - 1]
@@ -407,7 +413,7 @@ def _after_add(msg: dict) -> None:
             "to": msg["to"],
             "thread_id": msg.get("thread_id") or msg["id"],
             "from_agent": msg.get("from_agent"),
-            "text": (msg.get("tldr") or msg["text"])[:80],
+            "text": redacted_excerpt(msg.get("tldr") or msg["text"], 80),
         })
     except Exception:  # noqa: BLE001
         pass
@@ -972,15 +978,17 @@ def _find_locked(data: dict, msg_id: int) -> dict | None:
 
 def _preview(msg: dict, n: int = 160) -> str:
     text = (msg.get("tldr") or msg.get("text") or "").strip()
-    first = text.splitlines()[0] if text else ""
+    safe = redacted_excerpt(text, n + 1)
+    first = safe.splitlines()[0] if safe else ""
     return first if len(first) <= n else first[: n - 1].rstrip() + "…"
 
 
-def _derive_thread(root: dict, group: list[dict] | None = None) -> dict:
+def _derive_thread(root: dict, group: list[dict] | None = None, *, include_title: bool = True) -> dict:
     """Metadata for a thread that predates stored metadata.
 
     Public when anything in it was broadcast to ``all`` (it was conducted in
     the open); members are the root's addressee plus everyone who posted.
+    The dashboard can defer title excerpts until paging when not searching.
     """
     group = group or [root]
     to = root.get("to") or ""
@@ -998,7 +1006,7 @@ def _derive_thread(root: dict, group: list[dict] | None = None) -> dict:
     public = any((m.get("to") or "") == "all" for m in group)
     return {
         "id": root["id"],
-        "title": _preview(root, TITLE_MAX_LENGTH),
+        "title": _preview(root, TITLE_MAX_LENGTH) if include_title else "",
         "visibility": "public" if public else "private",
         "status": "open",
         "kind": "discussion",
@@ -1338,7 +1346,8 @@ def dashboard_notifications(repo_dir: Path, *, viewer: str | None, aliases: list
     recent = {m["id"]: m for m in [*ordered[:200], *personal]}
     def compact(m):
         preview = _preview(m, 240)
-        return {**_compact_entry(m), "text": preview, "tldr": None,
+        compact_preview = preview if len(preview) <= 160 else preview[:159].rstrip() + "…"
+        return {**_compact_entry(m, preview=compact_preview), "text": preview, "tldr": None,
                 "thread_id": thread_key(m), "in_reply_to": m.get("in_reply_to"),
                 "read_by": [], "addressed_to_me": m["id"] in personal_ids}
     return {"messages": [compact(m) for m in recent.values()],
@@ -1385,13 +1394,19 @@ def dashboard_inbox(
     by_id = {m["id"]: m for m in messages}
     mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids)
 
+    previews: dict[int, dict] = {}
+
     def preview(m: dict | None) -> dict | None:
         if m is None:
             return None
-        body = " ".join((m.get("text") or m.get("tldr") or "").split())
+        if id(m) in previews:
+            return dict(previews[id(m)])
+        body = " ".join(redact_text(m.get("text") or m.get("tldr") or "").split())
         excerpt = body if len(body) <= 200 else body[:197].rsplit(" ", 1)[0] + "…"
-        return {**_compact_entry(m), "preview": excerpt, "mine": m["id"] in mine,
-                "thread_id": thread_key(m), "in_reply_to": m.get("in_reply_to")}
+        result = {**_compact_entry(m, preview=excerpt), "mine": m["id"] in mine,
+                  "thread_id": thread_key(m), "in_reply_to": m.get("in_reply_to")}
+        previews[id(m)] = result
+        return result
 
     from .message_coordination import request_view
     from .message_claims import list_claims
@@ -1403,13 +1418,19 @@ def dashboard_inbox(
     terms = q.lower().split()
     rows = []
     titles: dict[int, str] = {}
+    derived_roots: dict[int, dict] = {}
     personal_messages: set[int] = set()
     for tid, group in groups.items():
         group = sorted(group, key=lambda m: m["id"])
         # Include one-off direct questions too: they must not disappear until
         # somebody replies or explicitly creates thread metadata.
         root = by_id.get(tid) or group[0]
-        meta = metadata.get(str(tid)) or _derive_thread(root, group)
+        meta = metadata.get(str(tid))
+        if not meta:
+            # Search needs every title; ordinary pages only publish a handful.
+            # Defer their safe excerpts rather than scanning unused bodies.
+            meta = _derive_thread(root, group, include_title=bool(terms))
+            derived_roots[tid] = root
         own = [m for m in group if m["id"] in mine]
         personal = [m for m in group if addressed(m)]
         unread = [m for m in personal if m["id"] not in read_ids]
@@ -1485,8 +1506,11 @@ def dashboard_inbox(
         items = []
         for m in page:
             parent = by_id.get(m.get("in_reply_to"))
+            tid = thread_key(m)
+            if not terms and tid in derived_roots:
+                titles[tid] = _preview(derived_roots.pop(tid), TITLE_MAX_LENGTH)
             items.append({**(preview(m) or {}), "read": m["id"] in read_ids,
-                          "thread_title": titles.get(thread_key(m), ""),
+                          "thread_title": titles.get(tid, ""),
                           "question": preview(parent) if parent and parent["id"] in mine else None})
         return {"threads": [], "replies": items, "total": total, "counts": counts,
                 "next_before_id": page[-1]["id"] if len(personal) > limit and page else None}
@@ -1500,6 +1524,8 @@ def dashboard_inbox(
     for item in page:
         group = sorted(groups[item["id"]], key=lambda m: m["id"])
         meta = item.pop("_meta")
+        if not terms and item["id"] in derived_roots:
+            meta["title"] = _preview(derived_roots[item["id"]], TITLE_MAX_LENGTH)
         own, unread = item.pop("_own"), item.pop("_unread")
         focus, question, is_saved = item.pop("_focus"), item.pop("_question"), item.pop("_saved")
         last = group[-1]
@@ -1567,14 +1593,15 @@ def dashboard_read_scope(repo_dir: Path, *, viewer=None, aliases=(), sent_ids=()
     return {'ids': [m['id'] for m in selected if through_id is None or m['id'] <= through_id]}
 
 
-def _compact_entry(m: dict) -> dict:
+def _compact_entry(m: dict, *, preview: str | None = None) -> dict:
     """Skim-friendly message shape: no full text, just enough to triage.
 
     Fetch one in full via ``GET /api/v1/messages/{id}``.
     """
     return {
         "id": m["id"], "from_agent": m.get("from_agent"), "from_role": m.get("from_role"),
-        "to": m.get("to"), "created_at": m.get("created_at"), "preview": _preview(m),
+        "to": m.get("to"), "created_at": m.get("created_at"),
+        "preview": _preview(m) if preview is None else preview,
         **{key: m[key] for key in ('request', 'notify', 'answers', 'in_reply_to', 'references', 'thread_id') if key in m},
     }
 
@@ -1759,7 +1786,8 @@ def search_messages(
         hits.append((m, body, low))
     page = []
     for m, body, low in hits[offset: offset + limit]:
-        at = low.find(terms[0]) if terms else 0
+        body = redact_text(body)
+        at = body.lower().find(terms[0]) if terms else 0
         start = max(at - 60, 0)
         snippet = body[start: start + 200].replace("\n", " ").strip()
         page.append({

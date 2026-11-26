@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
+from .client_views import redact_text, redacted_excerpt
+
 _Message = dict[str, Any]
 
 
@@ -12,8 +14,8 @@ def contexts(window: Sequence[_Message], all_messages: Sequence[_Message]) -> di
     result = {}
     for message in window:
         parent = by_id.get(message.get('in_reply_to') or message.get('answers'))
-        if parent:
-            text = ' '.join((parent.get('tldr') or parent.get('text') or '').split())
+        if parent and str(parent['id']) not in result:
+            text = ' '.join(redact_text(parent.get('tldr') or parent.get('text') or '').split())
             result[str(parent['id'])] = {'id': parent['id'], 'from_agent': parent.get('from_agent'),
                 'preview': text[:180] + ('…' if len(text) > 180 else '')}
     return result
@@ -85,7 +87,7 @@ def page(
                 last = replies[-1]
                 text = last.get('text') or ''
                 latest = {key: value for key, value in last.items() if key not in {'read_by', 'delivered_by', 'notified_by'}}
-                latest.update(text=text[:1200], body_truncated=len(text) > 1200, addressed_to_me=addressed(last))
+                latest.update(text=redacted_excerpt(text, 1200), body_truncated=len(text) > 1200, addressed_to_me=addressed(last))
                 latest_rows.append(last)
             summaries[str(ident)] = {'total': len(replies), 'unread_ids': unread,
                 'participants': sorted({message['from_agent'] for message in replies if message.get('from_agent')}),
