@@ -110,6 +110,19 @@ jobs:
           assert p.exists(), f'dashboard missing from installed package: {p}'
           print('installed dashboard OK:', p)
           "
+          cat > wheel_consumer.py <<'PY'
+          from pathlib import Path
+          from the_lab.app_services import ApplicationServices
+          from the_lab.message_refs import message_id
+
+          def repository(services: ApplicationServices) -> Path:
+              return services.repo_dir
+
+          def reference(handle: str) -> tuple[int, int | None]:
+              return message_id(handle)
+          PY
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -m mypy --strict \
+            --python-executable /tmp/venv/bin/python wheel_consumer.py
 
       # Standalone dashboard bundle, so an existing install can be topped up
       # with `the-lab fetch-dashboard` instead of reinstalling.
