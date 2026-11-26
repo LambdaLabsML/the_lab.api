@@ -14,6 +14,7 @@ from fastapi import HTTPException
 
 from . import jsonio
 from .app_services import ApplicationServices, CacheNamespace, bindings as bindings
+from .client_views import redact_text
 from .git_ops import branch_diff
 from .store import Store
 from .runner import ExperimentRunner
@@ -258,7 +259,7 @@ def _description_short(desc: str | None, limit: int = 120) -> str:
     """
     if not desc:
         return ""
-    line = desc.splitlines()[0].strip()
+    line = redact_text(desc).splitlines()[0].strip()
     if len(line) <= limit:
         return line
     return line[: limit - 1].rstrip() + "…"

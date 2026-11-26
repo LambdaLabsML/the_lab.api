@@ -9,7 +9,7 @@ import threading
 from dataclasses import dataclass
 from typing import Annotated, Literal, get_args
 
-from ..client_views import ClientViewRoute, client_data
+from ..client_views import ClientViewRoute, client_data, redact_text, redacted_excerpt
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
@@ -47,7 +47,7 @@ _INSIGHT_EXCERPT_CHARS = 200
 
 
 def _insight_excerpt(text: str | None, idea_id: int) -> dict:
-    full = (text or "").strip()
+    full = redact_text(text or "").strip()
     if len(full) <= _INSIGHT_EXCERPT_CHARS:
         return {"text": full}
     head = full[:_INSIGHT_EXCERPT_CHARS]
@@ -1163,11 +1163,11 @@ def orient(
         suggestions = data.get("suggested_ideas", [])
         if suggestions:
             data["suggested_count"] = len(suggestions)
-            data["suggested_ideas"] = [{**idea, "description": idea["description"][:200]} for idea in suggestions[:3]]
+            data["suggested_ideas"] = [{**idea, "description": redacted_excerpt(idea["description"], 200)} for idea in suggestions[:3]]
         if "running_experiment_labels" in data:
             data["running_experiment_labels"] = data["running_experiment_labels"][:10]
         if "active_threads" in data:
-            data["active_threads"] = [{**thread, "summary": (thread.get("summary") or "")[:200]} for thread in data["active_threads"]]
+            data["active_threads"] = [{**thread, "summary": redacted_excerpt(thread.get("summary") or "", 200)} for thread in data["active_threads"]]
         data["_more"] = "GET /api/v1/orient?fields=all; GET /api/v1/experiments/list?prefix=metrics"
     return conditional_json(request, data)
 
@@ -1177,7 +1177,7 @@ def orient(
 def get_reference_index():
     """Small entity labels for messages and the monitor, without chart metrics."""
     return {
-        "nodes": [{"id": idea["id"], "description": (idea.get("description") or "")[:160],
+        "nodes": [{"id": idea["id"], "description": redacted_excerpt(idea.get("description") or "", 160),
                    "status": idea["status"], "parent_ids": idea.get("parent_ids", []),
                    "created_at": idea.get("created_at"), "source": idea.get("source", "agent")}
                   for idea in bindings.store.list_ideas()],

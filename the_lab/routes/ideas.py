@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..client_views import ClientViewRoute
+from ..client_views import ClientViewRoute, redact_text
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -394,7 +394,7 @@ def _open_suggestion_thread(idea: dict, request: Request) -> int | None:
     from .. import messages as messages_mod
     sender, role = _caller_identity(request)
     desc = (idea.get("description") or "").strip()
-    first = desc.splitlines()[0] if desc else f"idea {idea['id']}"
+    first = redact_text(desc).splitlines()[0] if desc else f"idea {idea['id']}"
     head = first if len(first) <= 180 else first[:179].rstrip() + "…"
     lines = [desc, ""]
     if idea.get("priority") == "high":

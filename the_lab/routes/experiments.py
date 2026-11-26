@@ -14,7 +14,7 @@ import mimetypes
 
 import math
 
-from ..client_views import ClientViewRoute, client_data, redact_text, is_credential_key, json_file_contains_credentials
+from ..client_views import ClientViewRoute, client_data, redact_text, redacted_excerpt, is_credential_key, json_file_contains_credentials
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -72,7 +72,7 @@ def _truncate_soft(text: str | None, limit: int = 240) -> str | None:
     """
     if not text:
         return text
-    text = text.strip()
+    text = redact_text(text).strip()
     if len(text) <= limit:
         return text
     window = text[:limit]
@@ -1406,7 +1406,7 @@ def get_experiment(
         if metric:
             exp["selected_score"] = {"metric": metric, "value": (exp.get("metrics") or {}).get(metric)}
         if fields is None and view == "summary":
-            exp["description"] = (exp.get("description") or "")[:240]
+            exp["description"] = redacted_excerpt(exp.get("description") or "", 240)
             metrics = exp.get("metrics") or {}
             if metric:
                 exp["metrics"] = {metric: metrics.get(metric)}
@@ -2144,7 +2144,7 @@ def get_experiment_progress(
     elif view == "summary" and fields is None:
         preferred = ["_final", "pct_complete", "score", "step", "epoch", "loss", "accuracy", "msg"]
         keys = list(dict.fromkeys([*preferred, *payload]))
-        compact = {key: (payload[key][:300] if isinstance(payload[key], str) else payload[key]) for key in keys
+        compact = {key: (redacted_excerpt(payload[key], 300) if isinstance(payload[key], str) else payload[key]) for key in keys
                    if key in payload and isinstance(payload[key], (str, int, float, bool, type(None)))}
         data = {**data, "progress": dict(list(compact.items())[:24]),
                 "_more": f"GET /api/v1/experiments/{exp_ref}/progress?fields=all"}
