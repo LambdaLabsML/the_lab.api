@@ -300,26 +300,44 @@ def _read_json(path: Path, default):
         return default
 
 
+_PASSWORD_FORMAT = "pbkdf2-sha256"
+_PASSWORD_ROUNDS = 600_000
+
+
 def _hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PASSWORD_ROUNDS)
+    return f"{_PASSWORD_FORMAT}${_PASSWORD_ROUNDS}${salt.hex()}${digest.hex()}"
 
 
-def get_disable_password_hash(repo_dir: Path) -> str | None:
-    stored = _read_json(sandbox_config_path(repo_dir), {})
-    return stored.get("disable_password_hash") or None
+def _matches_password(password: str, stored: str) -> bool:
+    if not isinstance(stored, str) or not password:
+        return False
+    if len(stored) == 64 and all(c in "0123456789abcdef" for c in stored):
+        # Upgrade old verifiers on the next authenticated save.
+        return hmac.compare_digest(stored, hashlib.sha256(password.encode()).hexdigest())
+    try:
+        algorithm, rounds, salt, digest = stored.split("$")
+        if algorithm != _PASSWORD_FORMAT or rounds != str(_PASSWORD_ROUNDS):
+            return False
+        if len(salt) != 32 or len(digest) != 64:
+            return False
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), _PASSWORD_ROUNDS)
+        return hmac.compare_digest(actual, bytes.fromhex(digest))
+    except ValueError:
+        return False
 
 
-def set_disable_password(repo_dir: Path, password: str) -> None:
-    stored = _read_json(sandbox_config_path(repo_dir), {})
-    stored["disable_password_hash"] = _hash_password(password)
-    _write_json(sandbox_config_path(repo_dir), stored)
-
-
-def verify_disable_password(repo_dir: Path, password: str) -> bool:
-    pw_hash = get_disable_password_hash(repo_dir)
-    if not pw_hash:
-        return True  # no password set — allow freely
-    return hmac.compare_digest(pw_hash, _hash_password(password))
+def _stored_policy(repo_dir: Path) -> dict:
+    # A corrupt or unreadable policy must never be interpreted as an unlocked one.
+    path = sandbox_config_path(repo_dir)
+    try:
+        policy = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(policy, dict):
+        raise ValueError("Invalid sandbox policy")
+    return policy
 
 
 def _normalize_rule(rule: str) -> str:
@@ -534,7 +552,7 @@ def _to_relative(path: str, base: str) -> str:
 
 
 def load_sandbox_config(repo_dir: Path) -> dict:
-    stored = _read_json(sandbox_config_path(repo_dir), {})
+    stored = _stored_policy(repo_dir)
     config = default_sandbox_config(repo_dir)
     config["enabled"] = bool(stored.get("enabled", False))
     config["allowlist"] = normalize_rules(stored.get("allowlist", []))
@@ -580,7 +598,7 @@ def _reject_dangerous_binds(abs_paths: list[str], field: str) -> None:
             )
 
 
-def save_sandbox_config(repo_dir: Path, payload: dict) -> dict:
+def save_sandbox_config(repo_dir: Path, payload: dict, *, password: str = "", new_password: str | None = None) -> dict:
     base = str(repo_dir)
     # Normalize to absolute first (resolves any relative inputs), then convert
     # back to relative so config.json stores portable paths that work in
@@ -596,8 +614,24 @@ def save_sandbox_config(repo_dir: Path, payload: dict) -> dict:
         "file_rw": [_to_relative(p, base) for p in abs_rw],
         "file_ro": [_to_relative(p, base) for p in abs_ro],
     }
-    _write_json(sandbox_config_path(repo_dir), stored)
-    return load_sandbox_config(repo_dir)
+    import fcntl
+    path = sandbox_config_path(repo_dir)
+    # Authorize and replace the whole policy under the same lock, including
+    # its verifier, so concurrent edits cannot drop or replace a password.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = _stored_policy(repo_dir)
+        if "disable_password_hash" in previous:
+            verifier = previous["disable_password_hash"]
+            if not _matches_password(password, verifier):
+                raise PermissionError("Sandbox password required to change this policy")
+            if new_password or not verifier.startswith(_PASSWORD_FORMAT + "$"):
+                verifier = _hash_password(new_password or password)
+            stored["disable_password_hash"] = verifier
+        elif new_password or password:
+            stored["disable_password_hash"] = _hash_password(new_password or password)
+        jsonio.write_json(path, stored, mode=0o600)
+        return load_sandbox_config(repo_dir)
 
 
 def _matches_rule(rule: str, host: str | None, ip: str | None) -> bool:

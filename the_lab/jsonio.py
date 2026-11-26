@@ -29,7 +29,7 @@ def read_json(path: Path, default=None):
 
 
 def write_json(path: Path, data, *, indent: int | None = 2, sort_keys: bool = False,
-               fsync: bool = False) -> None:
+               fsync: bool = False, mode: int = 0o644) -> None:
     """Atomically write *data* as JSON to *path* (temp file + os.replace).
 
     ``indent=None`` writes compact JSON. Prefer it for large, machine-only
@@ -40,10 +40,10 @@ def write_json(path: Path, data, *, indent: int | None = 2, sort_keys: bool = Fa
         text = json.dumps(data, separators=(",", ":"), sort_keys=sort_keys) + "\n"
     else:
         text = json.dumps(data, indent=indent, sort_keys=sort_keys) + "\n"
-    write_text_atomic(path, text, fsync=fsync)
+    write_text_atomic(path, text, fsync=fsync, mode=mode)
 
 
-def write_text_atomic(path: Path, text: str, *, fsync: bool = False) -> None:
+def write_text_atomic(path: Path, text: str, *, fsync: bool = False, mode: int = 0o644) -> None:
     """Atomically replace *path* with *text* (temp file + os.replace)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,7 +58,7 @@ def write_text_atomic(path: Path, text: str, *, fsync: bool = False) -> None:
                 os.fsync(fh.fileno())
         # mkstemp creates 0600; match the 0644 that write_text produced so
         # sibling processes sharing .the_lab/ keep read access.
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:

@@ -111,6 +111,8 @@ export function SandboxView() {
   const [savedSnapshot, setSavedSnapshot] = useState("");
   // Inline toggle form state
   const [togglePw, setTogglePw] = useState("");
+  const [editingPassword, setEditingPassword] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
   const [toggleError, setToggleError] = useState<string | null>(null);
   const [toggleBusy, setToggleBusy] = useState(false);
   const togglePwRef = useRef<HTMLInputElement>(null);
@@ -197,9 +199,10 @@ export function SandboxView() {
     () => snapshot(enabled, allowText, denyText, rwText, roText),
     [enabled, allowText, denyText, rwText, roText],
   );
+  const savingRules = hasDisablePassword && currentSnapshot !== savedSnapshot;
 
   useEffect(() => {
-    if (!loaded || currentSnapshot === savedSnapshot) return;
+    if (!loaded || hasDisablePassword || currentSnapshot === savedSnapshot) return;
     const timer = window.setTimeout(async () => {
       setSaveState("saving");
       setError(null);
@@ -221,28 +224,30 @@ export function SandboxView() {
       }
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [loaded, currentSnapshot, savedSnapshot, enabled, allowText, denyText, rwText, roText]);
+  }, [loaded, hasDisablePassword, currentSnapshot, savedSnapshot, enabled, allowText, denyText, rwText, roText]);
 
-  async function handleToggle(e: Event) {
+  async function savePolicy(e: Event, nextEnabled: boolean) {
     e.preventDefault();
     setToggleBusy(true);
     setToggleError(null);
-    const enabling = !enabled;
     try {
       const state = await updateSandboxState({
-        enabled: enabling,
+        enabled: nextEnabled,
         allowlist: splitRules(allowText),
         denylist: splitRules(denyText),
         file_rw: splitRules(rwText),
         file_ro: splitRules(roText),
         disable_password: togglePw || undefined,
+        new_disable_password: editingPassword ? newPassword : undefined,
       });
       applyState(state, false);
-      setEnabled(enabling);
-      setSavedSnapshot(snapshot(enabling, allowText, denyText, rwText, roText));
+      setEnabled(nextEnabled);
+      setSavedSnapshot(snapshot(nextEnabled, allowText, denyText, rwText, roText));
       setSaveState("saved");
       window.setTimeout(() => setSaveState((p) => (p === "saved" ? "idle" : p)), 1500);
       setTogglePw("");
+      setNewPassword("");
+      setEditingPassword(false);
     } catch (err) {
       setToggleError(err instanceof Error ? err.message : String(err));
       togglePwRef.current?.focus();
@@ -263,26 +268,38 @@ export function SandboxView() {
           </p>
         </div>
         <div class="sandbox-status-wrap">
-          <form class="sandbox-toggle-form" onSubmit={handleToggle}>
+          <form class="sandbox-toggle-form" onSubmit={(e) => savePolicy(e, editingPassword || savingRules ? enabled : !enabled)}>
             <span class={`ui-badge ${enabled ? "ui-badge--good" : "ui-badge--neutral"} sandbox-status-badge`}>
               {enabled ? "On" : "Off"}
             </span>
-            <input
+            {(hasDisablePassword || (!enabled && !editingPassword)) && <input
               ref={togglePwRef}
               type="password"
               class="sandbox-toggle-pw"
-              placeholder={enabled ? "Password to disable" : "Set disable password"}
+              aria-label="Sandbox policy password"
+              placeholder={hasDisablePassword ? "Sandbox password" : "Set sandbox password"}
+              autoComplete={hasDisablePassword ? "current-password" : "new-password"}
               value={togglePw}
               onInput={(e) => { setTogglePw((e.target as HTMLInputElement).value); setToggleError(null); }}
               disabled={toggleBusy}
-            />
+            />}
+            {editingPassword && <input type="password" class="sandbox-toggle-pw"
+              aria-label="New sandbox password" placeholder="New sandbox password" autoComplete="new-password"
+              value={newPassword} required disabled={toggleBusy}
+              onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)} />}
             <button
               type="submit"
               class={`ui-btn ui-btn--outlined sandbox-toggle-btn ${enabled ? "sandbox-toggle-btn-off" : "sandbox-toggle-btn-on"}`}
-              disabled={toggleBusy || (!enabled && !togglePw)}
+              disabled={toggleBusy || ((hasDisablePassword || (!enabled && !editingPassword)) && !togglePw) || (editingPassword && !newPassword)}
             >
-              {toggleBusy ? "…" : enabled ? "Disable" : "Enable"}
+              {toggleBusy ? "…" : editingPassword ? "Save password" : savingRules ? "Save rules" : enabled ? "Disable" : "Enable"}
             </button>
+            <button type="button" class="ui-btn ui-btn--outlined" disabled={toggleBusy} onClick={() => {
+              setNewPassword("");
+              setTogglePw("");
+              setToggleError(null);
+              setEditingPassword(!editingPassword);
+            }}>{editingPassword ? "Cancel" : hasDisablePassword ? "Change password" : "Set password"}</button>
           </form>
           {toggleError && <div class="sandbox-toggle-error">{toggleError}</div>}
           <div class={`sandbox-save sandbox-save-${saveState}`}>{saveState === "idle" ? "synced" : saveState}</div>

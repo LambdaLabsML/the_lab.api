@@ -34,8 +34,6 @@ from ..sandbox import (
     load_sandbox_config,
     save_sandbox_config,
     sandbox_capabilities,
-    set_disable_password,
-    verify_disable_password,
 )
 from ..schemas import (
     TaskRequest,
@@ -268,25 +266,6 @@ def get_sandbox_state():
 
 @router.put("/api/v1/sandbox")
 def update_sandbox_state(req: SandboxConfigRequest):
-    current = load_sandbox_config(REPO_DIR)
-    # Turning sandbox OFF requires the correct disable password (if one is set).
-    if current.get("enabled") and not req.enabled:
-        if not verify_disable_password(REPO_DIR, req.disable_password or ""):
-            raise HTTPException(403, "Incorrect disable password")
-    # Widening the FILE rules is the same category of risk as switching the
-    # sandbox off — a new file_rw entry hands agent-authored experiment code
-    # write access outside the repo, and the old code gated only the
-    # enabled->disabled transition. Adding paths therefore needs the same
-    # password. Removing paths (tightening) stays free.
-    if current.get("enabled"):
-        added = (set(req.file_rw or []) - set(current.get("file_rw") or [])) | \
-                (set(req.file_ro or []) - set(current.get("file_ro") or []))
-        if added and not verify_disable_password(REPO_DIR, req.disable_password or ""):
-            raise HTTPException(
-                403,
-                "Adding sandbox file rules requires the disable password "
-                f"(new entries: {sorted(added)}). Removing rules does not.",
-            )
     try:
         config = save_sandbox_config(
             REPO_DIR,
@@ -297,14 +276,14 @@ def update_sandbox_state(req: SandboxConfigRequest):
                 "file_rw": req.file_rw,
                 "file_ro": req.file_ro,
             },
+            password=req.disable_password or "",
+            new_password=req.new_disable_password,
         )
+    except PermissionError as exc:
+        raise HTTPException(403, "Sandbox policy could not be changed with these credentials") from exc
     except ValueError as exc:
         # Rejected by the bind denylist (mounting /, a home dir, a system root).
         raise HTTPException(400, str(exc))
-    # When enabling, store the new disable password (required by convention from the UI).
-    if req.enabled and req.disable_password:
-        set_disable_password(REPO_DIR, req.disable_password)
-        config["has_disable_password"] = True
     capabilities = sandbox_capabilities()
     observed = list_observed_accesses(REPO_DIR)
     return {

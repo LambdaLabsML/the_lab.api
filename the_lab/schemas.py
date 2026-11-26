@@ -202,7 +202,8 @@ class SandboxConfigRequest(BaseModel):
     denylist: list[str] = []
     file_rw: list[str] = []
     file_ro: list[str] = []
-    disable_password: str | None = None
+    disable_password: str | None = Field(default=None, max_length=1024)
+    new_disable_password: str | None = Field(default=None, min_length=1, max_length=1024)
 
 
 class AnalyzeRequest(BaseModel):
