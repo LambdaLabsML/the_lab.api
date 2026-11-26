@@ -8,9 +8,26 @@ from pathlib import Path
 import socket
 import threading
 import time
+from typing import TypedDict
+
 from . import codex_usage
 
-_tail_cache: dict[str, tuple[tuple, dict]] = {}
+
+class Observation(TypedDict):
+    last: float
+    started: float
+    ended: float
+    goal: codex_usage.GoalState | None
+    provider: str
+
+
+class PresenceSnapshot(TypedDict):
+    future: concurrent.futures.Future[dict] | None
+    value: dict | None
+    at: float
+
+
+_tail_cache: dict[str, tuple[tuple[int, int, int], Observation]] = {}
 _lock = threading.Lock()
 _recent_work: dict[tuple[str, str], float] = {}
 IDLE_SECONDS = 300
@@ -29,7 +46,7 @@ def _timestamp(value) -> float:
         return 0.
 
 
-def _tail(path: Path, provider: str) -> dict:
+def _tail(path: Path, provider: str) -> Observation:
     stat = path.stat()
     key = str(path)
     fingerprint = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -44,7 +61,8 @@ def _tail(path: Path, provider: str) -> dict:
         if offset:
             file.readline()
         lines = file.read(262144).splitlines()
-    latest = 0.; started = 0.; ended = 0.; source_goal = None
+    latest = 0.; started = 0.; ended = 0.
+    source_goal: codex_usage.GoalState | None = None
     for line in lines:
         try:
             entry = json.loads(line)
@@ -72,7 +90,7 @@ def _tail(path: Path, provider: str) -> dict:
                         started = max(started, timestamp)
         except (ValueError, TypeError, AttributeError):
             continue
-    result = {"last": latest, "started": started, "ended": ended, "goal": source_goal, "provider": provider}
+    result: Observation = {"last": latest, "started": started, "ended": ended, "goal": source_goal, "provider": provider}
     with _lock:
         if len(_tail_cache) > 512:
             _tail_cache.clear()
@@ -84,10 +102,10 @@ def observe(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None, now:
     now = time.time() if now is None else now
     sessions = codex_usage.sessions_for(entry.get("worktree", ""))
     goals = codex_usage.goal_states([session["id"] for session in sessions])
-    observations = []
+    observations: list[Observation] = []
     for session in sessions:
         try:
-            observation = dict(_tail(Path(session["path"]), "codex"))
+            observation = _tail(Path(session["path"]), "codex").copy()
             observation["goal"] = goals.get(session["id"]) or observation.get("goal")
             observations.append(observation)
         except OSError:
@@ -104,8 +122,9 @@ def observe(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None, now:
     # Prefer a presently working session over an older paused session. A recent
     # completion in a different conversation cannot hide a concurrent turn.
     working = [item for item in observations if item["started"] > item["ended"] and now - max(item["last"], item["started"]) < 900]
-    latest = max(observations, key=lambda item: max(item["last"], (item.get("goal") or {}).get("updated_at", 0)), default={})
-    goal = max([item["goal"] for item in observations if item.get("goal")], key=lambda goal: goal.get("updated_at", 0), default={})
+    latest = max(observations, key=lambda item: max(item["last"], (item["goal"] or {}).get("updated_at", 0)), default=None)
+    observed_goals = [goal for item in observations if (goal := item["goal"])]
+    goal = max(observed_goals, key=lambda goal: goal.get("updated_at", 0), default=codex_usage.GoalState())
     goal_status = goal.get("status")
     state = "unknown"; reason = "No reliable process or session activity evidence"
     pid = entry.get("pid"); host = entry.get("host")
@@ -126,7 +145,7 @@ def observe(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None, now:
             state, reason = "working", "Recent non-polling lab action"
         elif entry.get("listening"):
             state, reason = "waiting", "Listening for messages; no active turn observed"
-        elif observations and not any(item["started"] > item["ended"] for item in observations) and latest.get("ended", 0) >= latest.get("started", 0) and latest.get("ended", 0) > 0:
+        elif observations and not any(item["started"] > item["ended"] for item in observations) and latest is not None and latest["ended"] >= latest["started"] and latest["ended"] > 0:
             if now - max(last, goal.get("updated_at", 0)) >= IDLE_SECONDS:
                 state, reason = "idle", "Turn completed and no work observed for five minutes"
             else:
@@ -142,12 +161,12 @@ def observe(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None, now:
             "idle_since": datetime.fromtimestamp(idle_since, timezone.utc).isoformat() if idle_since else None,
             "idle_seconds": idle_seconds,
             "idle_candidate": candidate, "reason": reason,
-            "source": latest.get("provider", "lab" if api_at else "unknown"),
+            "source": latest["provider"] if latest else "lab" if api_at else "unknown",
             "observed_at": datetime.fromtimestamp(now, timezone.utc).isoformat()}
 
 
 _presence_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-presence")
-_snapshots: dict[tuple, dict] = {}
+_snapshots: dict[tuple, PresenceSnapshot] = {}
 
 
 def snapshot(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None) -> dict:
@@ -164,7 +183,8 @@ def snapshot(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None) -> 
                 pass
             item["future"] = None
         if item["future"] is None and now - item["at"] >= 10:
-            item["future"] = _presence_pool.submit(observe, repo_dir, dict(entry), claude_dir=claude_dir)
+            pending = _presence_pool.submit(observe, repo_dir, dict(entry), claude_dir=claude_dir)
+            item["future"] = pending
             item["at"] = now
             def completed(future):
                 try:
@@ -182,7 +202,7 @@ def snapshot(repo_dir: Path, entry: dict, *, claude_dir: Path | None = None) -> 
                         ws.broadcaster.broadcast_soon({"type": "agent_changed", "agent_id": entry["agent_id"], "change": "activity"})
                     except Exception:
                         pass
-            item["future"].add_done_callback(completed)
+            pending.add_done_callback(completed)
         value = item["value"]
         if value and now - _timestamp(value.get("observed_at")) < 90:
             return value

@@ -15,6 +15,25 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from typing import TypedDict
+
+
+class SessionUsage(TypedDict):
+    inode: int
+    offset: int
+    model: str | None
+    tier: str | None
+    started_at: str | None
+    responses: int
+    totals: dict[str, int]
+    by_model: dict[tuple[str, str, bool], dict[str, int]]
+    seen: set[str]
+    foreign_usage: bool
+
+
+class GoalState(TypedDict, total=False):
+    status: str
+    updated_at: float
 
 # Standard API-equivalent estimates, USD per million (input, cached, output).
 # https://developers.openai.com/api/docs/pricing, checked 2026-10-22.
@@ -23,7 +42,7 @@ PRICES = {"gpt-6.1-sol": (2., .1, 10.), "gpt-6-astra": (10., 1., 50.),
           "gpt-5.3-codex": (1.75, .175, 14.)}
 _FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cache_write_input_tokens")
 _lock = threading.RLock()
-_files: dict[str, dict] = {}
+_files: dict[str, SessionUsage] = {}
 _samples: dict[str, dict] = {}
 _discovery: dict[str, tuple[float, list[dict]]] = {}
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="codex-usage")
@@ -51,7 +70,7 @@ def _snapshot(path: Path):
     private to this user and removed after the read.
     """
     def fingerprint():
-        values = []
+        values: list[tuple[int, int, int] | None] = []
         for source in (path, Path(str(path) + "-wal")):
             try:
                 stat = source.stat()
@@ -123,7 +142,7 @@ def _number(value) -> int:
     return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def parse_session(session: dict) -> dict:
+def parse_session(session: dict) -> SessionUsage:
     """Incremental cumulative-counter deltas avoid native/token_count duplication.
 
     Both event formats describe the same running totals. Repeated counters and
@@ -134,7 +153,7 @@ def parse_session(session: dict) -> dict:
     stat = path.stat()
     previous = _files.get(str(path))
     if not previous or previous["inode"] != stat.st_ino or stat.st_size < previous["offset"]:
-        state = {"inode": stat.st_ino, "offset": 0, "model": session.get("model"), "tier": None,
+        state: SessionUsage = {"inode": stat.st_ino, "offset": 0, "model": session.get("model"), "tier": None,
                  "started_at": None, "responses": 0, "totals": dict.fromkeys(_FIELDS, 0), "by_model": {}, "seen": set(), "foreign_usage": False}
     else:
         state = {**previous, "totals": dict(previous["totals"]),
@@ -260,7 +279,7 @@ def usage_snapshot(worktree: str) -> dict | None:
                                   "input_tokens": 0, "output_tokens": 0, "cost_estimated": True}
 
 
-def goal_states(thread_ids: list[str]) -> dict:
+def goal_states(thread_ids: list[str]) -> dict[str, GoalState]:
     path = _database("goals")
     if not path or not thread_ids:
         return {}
