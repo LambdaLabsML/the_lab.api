@@ -1,7 +1,6 @@
 """CPU-only fake-topology/rendering checks; no Slurm/model/API execution."""
 import copy
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,7 +20,6 @@ from the_lab.queue import _validate_executor_config
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT/'the_lab/artifacts/model_inference/launch_qwen38_flash_sglang.sh'
 CONFIG = {'cpu_profile': 'paired_24', 'cpus_per_task': 48, 'threads_per_core': 2, 'cpu_bind': 'cores'}
-BASE = '97c2ad2722d08285c053906052dbcb4ff6baba64'
 
 class CpuProfileConfigurationTests(unittest.TestCase):
     def test_opt_in_is_required(self):
@@ -59,18 +57,25 @@ class CpuProfileConfigurationTests(unittest.TestCase):
             f.write(wrapper);f.flush();subprocess.run(['bash','-n',f.name],check=True,capture_output=True)
 
     def test_default_wrapper_byte_parity_with_pinned_base(self):
-        # Load only the pinned renderer implementation, never execute a wrapper.
-        source=subprocess.check_output(['git','show',f'{BASE}:the_lab/executors/slurm.py'],cwd=ROOT,text=True)
-        with tempfile.TemporaryDirectory()as tmp:
-            p=Path(tmp)/'baseline.py';p.write_text(source)
-            spec=importlib.util.spec_from_file_location('the_lab.executors._cpu_profile_baseline',p)
-            old=importlib.util.module_from_spec(spec);sys.modules[spec.name]=old;spec.loader.exec_module(old)
-            cases=[{}, {'mem':'160G','time':'10:00:00','qos':'short','base_venv_path':'/shared/venv'}, {'model_server':{'kind':'qwen38_flash_sglang','model_inference_root':'/shared/models'}}]
-            for cfg in cases:
-                args=('7.1','/tmp/jobs/7.1','/tmp/worktree')
-                kw={'env_vars':{'SAFE_TEST':'yes'},'requires_preamble':True,'requires_experiment_json':True,'source_guard':'true'}
-                with self.subTest(config=cfg):
-                    self.assertEqual(old.SlurmExecutor('local',cfg)._build_wrapper(*args,**kw), SlurmExecutor('local',cfg)._build_wrapper(*args,**kw))
+        # Golden UTF-8 wrapper bytes from slurm.py at commit
+        # 97c2ad2722d08285c053906052dbcb4ff6baba64. To regenerate, import that
+        # revision's SlurmExecutor and hash _build_wrapper with the cases and
+        # arguments below; never execute a wrapper. Keeping the hashes here
+        # makes this check work in shallow clones and source distributions.
+        cases = [
+            ({}, '3475c7e8d2e9897b3bf45b775ab41158734b4f95881618d50a11c7284f4122bc'),
+            ({'mem':'160G','time':'10:00:00','qos':'short','base_venv_path':'/shared/venv'},
+             '9c2f4e001c10ac975add4e7b77fb275efab35ccfd79182b993cc38b522868a80'),
+            ({'model_server':{'kind':'qwen38_flash_sglang','model_inference_root':'/shared/models'}},
+             '6e71962344eb2189c5a0b10ed9e693ddd1eafc4b6f15806758687c49f7e9cd13'),
+        ]
+        for cfg, expected_hash in cases:
+            with self.subTest(config=cfg):
+                wrapper = SlurmExecutor('local',cfg)._build_wrapper(
+                    '7.1', '/tmp/jobs/7.1', '/tmp/worktree',
+                    env_vars={'SAFE_TEST':'yes'}, requires_preamble=True,
+                    requires_experiment_json=True, source_guard='true')
+                self.assertEqual(hashlib.sha256(wrapper.encode('utf-8')).hexdigest(), expected_hash)
 
 class FakeTopologyTests(unittest.TestCase):
     def setUp(self):
