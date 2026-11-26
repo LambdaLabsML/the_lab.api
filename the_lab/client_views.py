@@ -49,13 +49,19 @@ _ASSIGNMENT = re.compile(
 _CLI = re.compile(r'''(?P<prefix>--(?P<key>[A-Za-z][A-Za-z0-9_-]*)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;]+)''')
 _AUTH = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9+/_.=~-]+", re.IGNORECASE)
 _URL_LOGIN = re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@", re.IGNORECASE)
+_REDACTION_MARKERS = ("password", "passwd", "secret", "credential", "auth", "cookie", "key", "token", "bearer", "basic", "://")
+
+
+def _has_redaction_marker(value: str) -> bool:
+    # Auth schemes may use any whitespace, including tabs and newlines.
+    lower = value.lower()
+    return any(marker in lower for marker in _REDACTION_MARKERS)
 
 
 def redact_text(value: str) -> str:
     # Most descriptions and result text contain none of these markers. Avoid
     # repeatedly scanning every assignment in large, ordinary result blobs.
-    lower = value.lower()
-    if not any(marker in lower for marker in ("password", "passwd", "secret", "credential", "auth", "cookie", "key", "token", "bearer ", "basic ", "://")):
+    if not _has_redaction_marker(value):
         return value
     value = _AUTH.sub(r"\1 [REDACTED]", value)
     value = _ASSIGNMENT.sub(_secret_assignment, value)
@@ -65,6 +71,12 @@ def redact_text(value: str) -> str:
 
 def redacted_excerpt(value: str, limit: int) -> str:
     """Redact complete patterns before truncation can cut off their delimiters."""
+    if limit >= 0:
+        prefix = value[:limit]
+        # Replacements start after an opening marker. A marker extending past
+        # this prefix cannot change it, so ordinary previews need no full scan.
+        if not prefix or not _has_redaction_marker(prefix):
+            return prefix
     return redact_text(value)[:limit]
 
 
