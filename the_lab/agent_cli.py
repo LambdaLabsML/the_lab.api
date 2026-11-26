@@ -7,6 +7,9 @@ import socket
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
+
+from .agent_sessions import SessionSummary
 
 from .sandbox import build_sandbox_command, load_sandbox_config, sandbox_capabilities
 from . import cli_output as ui
@@ -264,10 +267,10 @@ def _extract_codex_resume_request(args, extra_agent_args: list[str]) -> tuple[st
         # a session named PROMPT.md.
         if args.prompt_file == "PROMPT.md":
             return "", extra_agent_args
-        session_id = args.prompt_file
+        native_session_id = args.prompt_file
         args.command = None
         args.prompt_file = "PROMPT.md"
-        return session_id, extra_agent_args
+        return native_session_id, extra_agent_args
 
     explicit_resume = getattr(args, "resume", None)
     if explicit_resume:
@@ -322,12 +325,12 @@ def _read_codex_session_meta(session_id: str, codex_home: Path | None = None) ->
     return None
 
 
-def _read_session(jsonl: Path) -> dict:
+def _read_session(jsonl: Path) -> SessionSummary:
     """Summarise one session JSONL: id, cwd, agent, activity, turns, tokens."""
     import json as _json
     import re as _re
 
-    info = {
+    info: SessionSummary = {
         "provider": "claude",
         "session_id": jsonl.stem,
         "project_dir": jsonl.parent.name,
@@ -378,8 +381,8 @@ def _read_session(jsonl: Path) -> dict:
                     info["last_at"] = ts
                 msg = entry.get("message")
                 usage = (msg.get("usage") if isinstance(msg, dict) else None) or entry.get("usage") or {}
-                info["input_tokens"] += usage.get("input_tokens", 0) or 0
-                info["output_tokens"] += usage.get("output_tokens", 0) or 0
+                info["input_tokens"] = (info["input_tokens"] or 0) + (usage.get("input_tokens", 0) or 0)
+                info["output_tokens"] = (info["output_tokens"] or 0) + (usage.get("output_tokens", 0) or 0)
                 if entry.get("type") in ("user", "assistant"):
                     info["turns"] += 1
     except OSError:
@@ -394,7 +397,8 @@ def _read_session(jsonl: Path) -> dict:
         m = _re.search(r"the-lab-agents-([A-Za-z0-9]+)$", info["project_dir"])
         if m:
             info["agent_id"] = m.group(1)
-    info["worktree_exists"] = bool(info["cwd"]) and Path(info["cwd"]).exists()
+    cwd = info["cwd"]
+    info["worktree_exists"] = bool(cwd and Path(cwd).exists())
     return info
 
 
@@ -416,7 +420,7 @@ def _find_recent_agent_cwd(value) -> str | None:
     return None
 
 
-def _read_codex_listing_session(jsonl: Path, tail_bytes: int = 2 * 1024 * 1024) -> dict:
+def _read_codex_listing_session(jsonl: Path, tail_bytes: int = 2 * 1024 * 1024) -> SessionSummary:
     """Read enough of a Codex rollout to list it without scanning huge files.
 
     Session metadata is the first line.  The most recently used agent worktree
@@ -426,7 +430,7 @@ def _read_codex_listing_session(jsonl: Path, tail_bytes: int = 2 * 1024 * 1024) 
     import json as _json
     import re as _re
 
-    info = {
+    info: SessionSummary = {
         "provider": "codex",
         "session_id": jsonl.stem,
         "project_dir": str(jsonl.parent),
@@ -497,7 +501,8 @@ def _read_codex_listing_session(jsonl: Path, tail_bytes: int = 2 * 1024 * 1024) 
         match = _re.search(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", jsonl.stem, _re.I)
         if match:
             info["session_id"] = match.group(1)
-    info["worktree_exists"] = bool(info["cwd"]) and Path(info["cwd"]).exists()
+    cwd = info["cwd"]
+    info["worktree_exists"] = bool(cwd and Path(cwd).exists())
     return info
 
 
@@ -525,7 +530,7 @@ def _lab_root(path: "Path | None") -> "Path | None":
     return _lab_of_cwd(str(path)) or path
 
 
-def _resolve_resume_session(agent: str, session_id: str) -> dict | None:
+def _resolve_resume_session(agent: str, session_id: str) -> SessionSummary | None:
     """Locate a resumable session and summarise it (agent id, latest cwd).
 
     Claude transcripts live under ~/.claude/projects/<encoded cwd>/; Codex
@@ -539,7 +544,7 @@ def _resolve_resume_session(agent: str, session_id: str) -> dict | None:
     else:
         found = next(iter(_SESSION_ROOT.glob(f"*/{session_id}.jsonl")), None) if _SESSION_ROOT.is_dir() else None
         row = _read_session(found) if found else None
-    if row is None:
+    if row is None or found is None:
         return None
     row["path"] = found
     return row
@@ -1060,7 +1065,7 @@ def _main(argv=None, *, prog="the-lab-agent"):
                     _resume_id = extra_agent_args[_i + 1]
                     break
 
-        def _resume_fail(msg: str) -> None:
+        def _resume_fail(msg: str) -> NoReturn:
             ui.notice(f"Cannot resume: {msg}", tone="error")
             sys.exit(1)
 
@@ -1085,7 +1090,7 @@ def _main(argv=None, *, prog="the-lab-agent"):
                 # Not started in an agent worktree: adopt it into a new agent.
                 print(f"  session {_resume_id[:8]}… was not started by a lab agent"
                       " — registering a new agent for it", file=sys.stderr)
-                _stale_proj = _session["path"].parent if args.agent == "claude" else None
+                _stale_proj = Path(_session["path"]).parent if args.agent == "claude" else None
             elif _this_lab and _owner_lab.resolve() != _this_lab.resolve():
                 _resume_fail(
                     f"session {_resume_id[:8]}… belongs to agent {_owner} of the lab at "
@@ -1139,6 +1144,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
                         if _attempt == 2:
                             _resume_fail(f"could not reach the lab to resume agent {_owner}: {_e}")
                         time.sleep(2 * (_attempt + 1))
+                if not isinstance(_reactivated, dict):
+                    _resume_fail("the lab returned no registration after retrying")
                 agent_id = _reactivated["agent_id"]
                 agent_worktree = Path(_reactivated["worktree"]).resolve()
                 env["THE_LAB_AGENT_ID"] = agent_id
@@ -1149,7 +1156,7 @@ def _main(argv=None, *, prog="the-lab-agent"):
                 # Claude finds a transcript only under the project directory of
                 # its cwd; move it there if it lives elsewhere.
                 if args.agent == "claude":
-                    _src = _session["path"]
+                    _src = Path(_session["path"])
                     _dst_dir = _projects_root / _re.sub(r"[^a-zA-Z0-9]", "-", str(agent_worktree))
                     _dst = _dst_dir / _src.name
                     if _src.resolve() != _dst.resolve() and not _dst.exists():
@@ -1260,6 +1267,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
 
     if sandbox_mode:
         # Capabilities check deferred to here so it only runs when needed.
+        assert _sandbox_capabilities is not None
+        assert repo_root is not None
         capabilities = _sandbox_capabilities
         if not capabilities.get("available"):
             # details is a multi-line explanation (what each missing program does,
