@@ -7,6 +7,8 @@ import re
 import threading
 from pathlib import Path
 
+from ..client_views import ClientViewRoute
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
@@ -20,7 +22,7 @@ from ..git_ops import get_current_branch
 
 _costs_lock = threading.Lock()
 
-router = APIRouter()
+router = APIRouter(route_class=ClientViewRoute)
 
 
 _IDEA_BRANCH_RE = re.compile(r"^idea/(\d+)$")
@@ -460,7 +462,15 @@ def get_agent_output(
     worktree = entry.get("worktree")
     if not worktree:
         raise HTTPException(404, "agent has no worktree")
-    log_path = Path(worktree) / ".the_lab" / "agents" / agent_id / "output.log"
+    try:
+        if Path(agent_id).name != agent_id or "\\" in agent_id or "\x00" in agent_id:
+            raise ValueError("invalid agent id")
+        root = Path(worktree).resolve() / ".the_lab" / "agents" / agent_id
+        log_path = (root / "output.log").resolve()
+        if root.resolve() != root or root not in log_path.parents:
+            raise ValueError("output leaves agent folder")
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(403, "access denied")
     if not log_path.exists():
         raise HTTPException(404, "output log not found — agent may not have started yet")
     text = log_path.read_text(errors="replace")

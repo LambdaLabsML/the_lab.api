@@ -14,8 +14,10 @@ import mimetypes
 
 import math
 
+from ..client_views import ClientViewRoute, client_data, redact_text, is_credential_key, json_file_contains_credentials
+
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from .. import jsonio
 from ..local_credentials import is_local_credential_file
@@ -52,7 +54,7 @@ from ..schemas import (
     SlurmDoneRequest,
 )
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(route_class=ClientViewRoute, prefix="/api/v1")
 
 _EXPERIMENT_FIELDS = ("id", "label", "idea_id", "description", "status", "status_msg", "metrics", "meta", "tags", "error", "created_at", "started_at", "actual_started_at", "attempt_started_at", "attempt", "scheduler_state", "runtime_seconds", "finished_at", "runtime", "script")
 _EXPERIMENT_VIEWS = {
@@ -507,12 +509,13 @@ def get_all_failed_logs(tail: int = Query(default=30, description="Number of log
     failed = []
     for exp in store.list_all_experiments():
         if exp.get("status") == "failed":
+            _published_file_path(exp["script"].replace(".sh", ".log"))
             log = runner.get_log(exp["id"], tail=tail)
             failed.append({
                 "label": exp.get("label", str(exp["id"])),
                 "idea_id": exp["idea_id"],
                 "error": exp.get("error"),
-                "log": log or "(no log available)",
+                "log": redact_text(log) if log else "(no log available)",
             })
     return {"failed_experiments": failed, "count": len(failed)}
 
@@ -905,7 +908,8 @@ def _in_shared_job_dir(full_path: Path) -> bool:
         except ValueError:
             continue
         # <label>/<entry>/...: the entry must be a published (linkable) one.
-        return len(rel.parts) >= 2 and rel.parts[1] not in _JOB_DIR_PRIVATE
+        return (len(rel.parts) >= 2 and rel.parts[1] not in _JOB_DIR_PRIVATE
+                and not _private_file_parts(rel.parts))
     return False
 
 
@@ -913,7 +917,7 @@ def _in_shared_job_dir(full_path: Path) -> bool:
 # changes whenever the bytes do, so browsers may cache them forever instead
 # of revalidating each one (a viewer playing a run requests hundreds).
 _CONTENT_ADDRESSED_IMAGE = re.compile(r"[0-9a-f]{16,64}\.(?:png|jpe?g|webp|gif)")
-_IMMUTABLE = "public, max-age=31536000, immutable"
+_IMMUTABLE = "private, max-age=31536000, immutable"
 
 
 def _is_content_addressed_image(path: Path) -> bool:
@@ -935,29 +939,70 @@ def _not_modified(request: Request, etag: str) -> bool:
 ARTIFACTS_LIST_MAX = 2000
 
 
+_PUBLISHED_ROOTS = (Path(".the_lab/experiments"), Path(".the_lab/artifacts"), Path(".the_lab/scripts"))
+_PRIVATE_RESULT_NAMES = frozenset({"worktree", "venv", "experiment.json", "credentials", "secret.key", "id_rsa", "id_ed25519"})
+
+
+def _private_file_parts(parts) -> bool:
+    return any(part.startswith(".") or part.lower() in _PRIVATE_RESULT_NAMES
+               or part.lower().endswith((".key", ".pem", ".p12", ".pfx"))
+               or is_credential_key(part) for part in parts)
+
+
+def _published_file_path(file_path: str, *, allow_image: bool = False, repo_dir: Path | None = None) -> tuple[Path, bool]:
+    """Resolve only published result trees; links cannot publish repository internals."""
+    requested = Path(file_path)
+    if (not file_path or requested.is_absolute() or ".." in requested.parts
+            or "\\" in file_path or "\x00" in file_path):
+        raise HTTPException(403, "access denied")
+    try:
+        repo = (REPO_DIR if repo_dir is None else repo_dir).resolve()
+        target = (repo / requested).resolve()
+        for relative_root in _PUBLISHED_ROOTS:
+            try:
+                relative = requested.relative_to(relative_root)
+            except ValueError:
+                continue
+            # The publication root itself must not redirect into another tree.
+            root = repo / relative_root
+            if root.resolve() != root or _private_file_parts(relative.parts):
+                raise HTTPException(403, "access denied")
+            try:
+                resolved_relative = target.relative_to(root)
+            except ValueError:
+                if relative_root == Path(".the_lab/experiments") and _in_shared_job_dir(target):
+                    return target, False
+                break
+            if _private_file_parts(resolved_relative.parts) or is_local_credential_file(repo, target):
+                raise HTTPException(403, "access denied")
+            return target, False
+        if allow_image:
+            configured = os.environ.get("THE_LAB_IMAGE_DB_ROOT", "").strip()
+            if configured:
+                relative = target.relative_to(Path(configured).resolve())
+                if (len(relative.parts) == 2
+                        and re.fullmatch(r"[A-Za-z0-9_-]+", relative.parts[0])
+                        and re.fullmatch(r"[0-9a-f]{16}\.png", relative.parts[1])):
+                    return target, True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise HTTPException(403, "access denied")
+
+
 def _experiment_file_path(exp_ref: str, path: str = "") -> tuple[Path, Path, str]:
     exp = _resolve_exp(exp_ref)
     script = exp.get("script")
     if not script:
         raise HTTPException(404, "experiment folder not found")
     requested = Path(path)
-    if requested.is_absolute() or ".." in requested.parts or "\\" in path:
+    if requested.is_absolute() or ".." in requested.parts or "\\" in path or "\x00" in path:
         raise HTTPException(403, "access denied")
-    script_path = REPO_DIR / script
-    try:
-        base = script_path.parent.relative_to(REPO_DIR).as_posix()
-    except ValueError:
-        raise HTTPException(403, "access denied")
-    if ".." in Path(base).parts:
-        raise HTTPException(403, "access denied")
-    root = script_path.parent.resolve()
-    repo_root = REPO_DIR.resolve()
-    if root != repo_root and repo_root not in root.parents and not _in_shared_job_dir(root):
-        raise HTTPException(403, "access denied")
-    target = (script_path.parent / requested).resolve()
-    if (target != root and root not in target.parents) and not _in_shared_job_dir(target):
-        raise HTTPException(403, "access denied")
-    if is_local_credential_file(REPO_DIR, target):
+    base = Path(script).parent.as_posix()
+    # Validate the stored path as well as caller input, including legacy layouts.
+    _published_file_path(script)
+    root, _ = _published_file_path(base)
+    target, _ = _published_file_path((Path(base) / requested).as_posix())
+    if target != root and root not in target.parents and not _in_shared_job_dir(target):
         raise HTTPException(403, "access denied")
     return root, target, base
 
@@ -973,7 +1018,11 @@ def list_experiment_files(exp_ref: str, path: str = ""):
         for entry in listing:
             try:
                 resolved = Path(entry.path).resolve()
-                allowed = (resolved == root or root in resolved.parents or _in_shared_job_dir(resolved)) and not is_local_credential_file(REPO_DIR, resolved)
+                try:
+                    _published_file_path((Path(base) / Path(path) / entry.name).as_posix())
+                    allowed = resolved == root or root in resolved.parents or _in_shared_job_dir(resolved)
+                except HTTPException:
+                    allowed = False
                 is_dir = entry.is_dir()
                 if not is_dir and not entry.is_file():
                     continue
@@ -995,6 +1044,8 @@ def preview_experiment_file(exp_ref: str, path: str):
     _, target, _ = _experiment_file_path(exp_ref, path)
     if not target.is_file():
         raise HTTPException(404, "file not found")
+    if target.suffix.lower() in {".json", ".jsonl"} and json_file_contains_credentials(target):
+        raise HTTPException(403, "credential-bearing result is not published")
     limit = 512_000
     with target.open("rb") as stream:
         content = stream.read(limit + 1)
@@ -1011,11 +1062,11 @@ def list_artifacts(path: str = Query(default="", description="Directory under .t
     ``external`` (not browsable). File contents are served by
     ``GET /api/v1/files/.the_lab/artifacts/<path>``.
     """
-    root = (REPO_DIR / ".the_lab" / "artifacts").resolve()
+    root, _ = _published_file_path(".the_lab/artifacts")
     requested = Path(path.strip("/")) if path.strip("/") else Path()
     if requested.is_absolute() or ".." in requested.parts or "\\" in path:
         raise HTTPException(403, "access denied")
-    target = (root / requested).resolve()
+    target, _ = _published_file_path((Path(".the_lab/artifacts") / requested).as_posix())
     if target != root and root not in target.parents:
         raise HTTPException(403, "access denied")
     if not target.is_dir():
@@ -1026,6 +1077,8 @@ def list_artifacts(path: str = Query(default="", description="Directory under .t
             try:
                 resolved = Path(entry.path).resolve()
                 inside = resolved == root or root in resolved.parents
+                if inside:
+                    inside = not _private_file_parts(resolved.relative_to(root).parts)
                 is_dir = entry.is_dir()
                 st = entry.stat() if inside else None
             except OSError:
@@ -1053,7 +1106,7 @@ ARTIFACT_EDIT_MAX_BYTES = 2_000_000
 
 
 def _artifacts_root() -> Path:
-    return (REPO_DIR / ".the_lab" / "artifacts").resolve()
+    return _published_file_path(".the_lab/artifacts")[0]
 
 
 def _artifact_target(path: str) -> Path:
@@ -1064,7 +1117,7 @@ def _artifact_target(path: str) -> Path:
             or any(part.startswith(".") for part in requested.parts)):
         raise HTTPException(403, "access denied")
     root = _artifacts_root()
-    target = (root / requested).resolve()
+    target, _ = _published_file_path((Path(".the_lab/artifacts") / requested).as_posix())
     if root not in target.parents:
         raise HTTPException(403, "access denied")
     return target
@@ -1158,11 +1211,11 @@ async def write_artifact_file(request: Request, path: str = Query(...)):
 
 @router.api_route("/files/{file_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_repo_file(file_path: str, request: Request = None):
-    """Serve a file from the repository root directory.
+    """Serve published experiment results, legacy scripts and shared artifacts.
 
     Used by the dashboard to load images embedded in output.md files, and by
-    HTML outputs (the session viewer) to load their data files. Path
-    traversal outside the repo root is rejected with 403.
+    HTML outputs to load their data files. Both the requested name and the
+    resolved target must stay within an approved publication root.
 
     Caching: ``no-cache`` + ETag, so clients always revalidate (agents append
     to these files while a run is live) but an unchanged file costs a 304
@@ -1170,43 +1223,15 @@ def serve_repo_file(file_path: str, request: Request = None):
     is otherwise re-sent on every open. HEAD is allowed so viewers can poll
     Content-Length for appended bytes without downloading the body.
     """
-    # Validate the requested spelling before resolving symlinks.  This keeps
-    # the public URL namespace repository-relative even for the narrowly
-    # allowed shared image database below.
-    requested = Path(file_path)
-    if (requested.is_absolute() or ".." in requested.parts or "\\" in file_path):
-        raise HTTPException(403, "access denied")
-    try:
-        full_path = (REPO_DIR / requested).resolve()
-    except Exception:
-        raise HTTPException(400, "invalid path")
-    repo_root = REPO_DIR.resolve()
-    if is_local_credential_file(repo_root, full_path):
-        raise HTTPException(403, "access denied")
-    in_repo = full_path == repo_root or repo_root in full_path.parents
-    external_image = False
-    if not in_repo and _in_shared_job_dir(full_path):
-        # Experiment results linked from a Slurm job dir on a shared FS.
-        in_repo = True
-    if not in_repo:
-        # Opt in explicitly: experiments may refer to content-addressed images
-        # stored on a shared NFS database, but no arbitrary external file is
-        # made reachable by a repository symlink.
-        configured_root = os.environ.get("THE_LAB_IMAGE_DB_ROOT", "").strip()
-        if configured_root:
-            try:
-                db_root = Path(configured_root).resolve()
-                relative = full_path.relative_to(db_root)
-            except (OSError, ValueError):
-                raise HTTPException(403, "access denied")
-            if (len(relative.parts) == 2
-                    and re.fullmatch(r"[A-Za-z0-9_-]+", relative.parts[0])
-                    and re.fullmatch(r"[0-9a-f]{16}\.png", relative.parts[1])):
-                external_image = True
-        if not external_image:
-            raise HTTPException(403, "access denied")
+    full_path, external_image = _published_file_path(file_path, allow_image=True)
     if not full_path.exists() or not full_path.is_file():
         raise HTTPException(404, "file not found")
+    # Shared artifacts are an explicit publishing surface. Experiment JSON
+    # is operational output and must not turn frozen credentials into files.
+    if (full_path.suffix.lower() in {".json", ".jsonl"}
+            and not Path(file_path).is_relative_to(Path(".the_lab/artifacts"))
+            and json_file_contains_credentials(full_path)):
+        raise HTTPException(403, "credential-bearing result is not published")
     if external_image:
         return FileResponse(str(full_path), media_type="image/png",
                             headers={"X-Content-Type-Options": "nosniff",
@@ -1217,15 +1242,34 @@ def serve_repo_file(file_path: str, request: Request = None):
         str(full_path),
         media_type=content_type or "application/octet-stream",
         stat_result=os.stat(full_path),
-        headers={"Cache-Control": _IMMUTABLE if immutable else "no-cache"},
+        headers={"Cache-Control": _IMMUTABLE if immutable else "private, no-cache",
+                 "X-Content-Type-Options": "nosniff"},
     )
     etag = resp.headers.get("etag", "")
     if etag and request is not None and _not_modified(request, etag):
         return Response(status_code=304, headers={
             "etag": etag,
             "last-modified": resp.headers.get("last-modified", ""),
-            "cache-control": "no-cache",
+            "cache-control": resp.headers.get("cache-control", "private, no-cache"),
         })
+    if full_path.suffix.lower() in {".log", ".err", ".sh", ".md", ".txt"}:
+        # Redact before publishing diagnostic text. Bound each line so a single
+        # malformed line cannot force an unbounded allocation during streaming.
+        def safe_lines():
+            with full_path.open("r", encoding="utf-8", errors="replace") as stream:
+                while True:
+                    line = stream.readline(512_000)
+                    if not line:
+                        break
+                    if len(line) == 512_000 and not line.endswith("\n"):
+                        yield "[line omitted: exceeds preview limit]\n"
+                        while line and not line.endswith("\n"):
+                            line = stream.readline(512_000)
+                    else:
+                        yield redact_text(line)
+        headers = {"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff",
+                   "ETag": etag, "Last-Modified": resp.headers.get("last-modified", "")}
+        return StreamingResponse(safe_lines(), media_type=content_type or "text/plain", headers=headers)
     return resp
 
 
@@ -1261,7 +1305,7 @@ _META_INLINE_MAX_BYTES = 1500
 
 def _visible_meta(exp: dict) -> dict:
     """Experiment meta minus internal infrastructure keys."""
-    return {k: v for k, v in (exp.get("meta") or {}).items() if k not in _META_STRIP}
+    return client_data({k: v for k, v in (exp.get("meta") or {}).items() if k not in _META_STRIP})
 
 
 @router.get("/experiments/list")
@@ -1806,9 +1850,11 @@ def get_experiment_log(
     # Fast path: a plain tail read never loads the whole log — grep/head/full
     # still need the complete file.
     want_full = bool(grep) or full or head is not None or not tail
+    _published_file_path(exp["script"].replace(".sh", ".log"))
     raw = runner.get_log(exp["id"], tail=None if want_full else tail)
     if raw is None:
         raise HTTPException(404, "experiment log not found")
+    raw = redact_text(raw)
 
     if grep:
         lines = raw.splitlines()
@@ -1844,10 +1890,10 @@ def get_experiment_script(exp_ref: str):
         -> {"script": "#!/bin/bash\\nset -euo pipefail\\npython train.py"}
     """
     exp = _resolve_exp(exp_ref)
-    script_path = REPO_DIR / exp["script"]
-    if not script_path.exists():
+    script_path, _ = _published_file_path(exp["script"])
+    if not script_path.is_file():
         raise HTTPException(404, "script file not found")
-    return {"script": script_path.read_text()}
+    return {"script": redact_text(script_path.read_text())}
 
 
 def _resolve_output_path(script_relpath: str | None):
@@ -1860,12 +1906,15 @@ def _resolve_output_path(script_relpath: str | None):
     """
     if not script_relpath:
         return None, None
+    _published_file_path(script_relpath)
     script_path = REPO_DIR / script_relpath
     html_path = script_path.parent / (script_path.stem + ".output.html")
     if html_path.exists():
+        _published_file_path(html_path.relative_to(REPO_DIR).as_posix())
         return html_path, "html"
     md_path = script_path.parent / (script_path.stem + ".output.md")
     if md_path.exists():
+        _published_file_path(md_path.relative_to(REPO_DIR).as_posix())
         return md_path, "md"
     return None, None
 
@@ -1905,7 +1954,7 @@ def get_experiment_output(exp_ref: str, request: Request):
     if _not_modified(request, etag):
         return Response(status_code=304, headers=headers)
     return JSONResponse(
-        {"output": output_path.read_text(), "base_path": base_path, "format": fmt},
+        {"output": redact_text(output_path.read_text()), "base_path": base_path, "format": fmt},
         headers=headers,
     )
 
@@ -2010,7 +2059,7 @@ def _experiment_progress_data(exp_ref: str):
         return result
 
     # Running / queued — return whatever the script last wrote.
-    progress_path = REPO_DIR / exp["script"].replace(".sh", ".progress")
+    progress_path, _ = _published_file_path(exp["script"].replace(".sh", ".progress"))
     if progress_path.exists():
         try:
             result["progress"] = with_progress_views(json.loads(progress_path.read_text()), exp.get("meta"))
@@ -2205,6 +2254,7 @@ def get_experiment_timeseries(
             "count": 100}
     """
     exp = _resolve_exp(exp_ref)
+    _published_file_path(Path(exp["script"]).with_suffix(".metrics.jsonl").as_posix())
     points = store.get_timeseries(exp["id"])
     if points is None:
         raise HTTPException(404, "experiment not found")

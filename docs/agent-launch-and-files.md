@@ -69,3 +69,31 @@ Markdown, text/JSON/logs, images, sandboxed HTML, PDFs and media. Text previews
 read at most 512 kB; Download retrieves the complete file. The file browser has
 a reloadable `/ideas/<id>/experiments/<label>/files` URL. It is read-only and
 rejects path traversal and symlinks outside the experiment's published files.
+
+## Published files and private runtime data
+
+The file API publishes only `.the_lab/experiments`, `.the_lab/artifacts`, and
+legacy `.the_lab/scripts` files. A path and its resolved symlink target must
+both stay in the same approved tree. Dotfiles, private key files, frozen
+`experiment.json` payloads, worktrees and virtual environments are excluded.
+The existing shared-filesystem Slurm result links and explicitly configured
+content-addressed PNG image database remain supported; links into source,
+configuration or arbitrary external viewer bundles are refused. Copy a static
+viewer export into the experiment's result folder when needed.
+
+Normal experiment, idea, leaderboard and filter responses remove credential
+fields recursively, including nested settings. Token usage counts remain
+visible. Log, script and output text redact credential assignments, CLI flags,
+HTTP authorization and URL passwords. Diagnostic file downloads stream with a
+512,000-character line limit; longer individual lines are omitted. Bounded text
+previews retain their 512,000-byte limit. Credential-bearing JSON/JSONL
+experiment files are refused, using a bounded scan cached against file identity
+and timestamps; ordinary large result files retain file and range responses.
+
+The artifacts tree is an explicit operator publishing surface: files placed
+there are intended to be downloadable by authenticated project users. Its raw
+JSON artifacts are not a secrets store. Keep credentials outside all published
+trees and avoid printing them in program output. Text redaction recognizes
+credential syntax; it cannot identify every arbitrary secret string. Stored
+runtime credentials are retained privately for the runner; response filtering
+does not revoke credentials that were previously disclosed.

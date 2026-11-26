@@ -123,8 +123,8 @@ class FileRevalidationTests(unittest.TestCase):
         from the_lab.routes import experiments
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name).resolve()
-        (self.repo / "data").mkdir()
-        self.file = self.repo / "data" / "history.json"
+        (self.repo / ".the_lab/artifacts/data").mkdir(parents=True)
+        self.file = self.repo / ".the_lab/artifacts/data" / "history.json"
         self.file.write_text('{"a": 1}')
         for p in (patch.object(experiments, "REPO_DIR", self.repo), patch("the_lab.deps.REPO_DIR", self.repo)):
             p.start(); self.addCleanup(p.stop)
@@ -132,24 +132,24 @@ class FileRevalidationTests(unittest.TestCase):
         self.client = TestClient(app)
 
     def test_content_addressed_images_are_immutable(self):
-        img_dir = self.repo / "data" / "images"; img_dir.mkdir()
+        img_dir = self.repo / ".the_lab/artifacts/data" / "images"; img_dir.mkdir()
         (img_dir / "001c107bcc55ba4d.png").write_bytes(b"png")
         (img_dir / "frame.png").write_bytes(b"png")
-        self.assertEqual(self.client.get("/api/v1/files/data/images/001c107bcc55ba4d.png").headers["cache-control"],
-                         "public, max-age=31536000, immutable")
-        self.assertEqual(self.client.get("/api/v1/files/data/images/frame.png").headers["cache-control"], "no-cache")
+        self.assertEqual(self.client.get("/api/v1/files/.the_lab/artifacts/data/images/001c107bcc55ba4d.png").headers["cache-control"],
+                         "private, max-age=31536000, immutable")
+        self.assertEqual(self.client.get("/api/v1/files/.the_lab/artifacts/data/images/frame.png").headers["cache-control"], "private, no-cache")
 
     def test_etag_304_head_and_change(self):
-        first = self.client.get("/api/v1/files/data/history.json")
+        first = self.client.get("/api/v1/files/.the_lab/artifacts/data/history.json")
         self.assertEqual(first.status_code, 200, first.text)
         etag = first.headers["etag"]
-        self.assertEqual(first.headers["cache-control"], "no-cache")
-        same = self.client.get("/api/v1/files/data/history.json", headers={"If-None-Match": etag})
+        self.assertEqual(first.headers["cache-control"], "private, no-cache")
+        same = self.client.get("/api/v1/files/.the_lab/artifacts/data/history.json", headers={"If-None-Match": etag})
         self.assertEqual((same.status_code, same.content), (304, b""))
-        head = self.client.head("/api/v1/files/data/history.json")
+        head = self.client.head("/api/v1/files/.the_lab/artifacts/data/history.json")
         self.assertEqual((head.status_code, head.headers["content-length"]), (200, "8"))
         self.file.write_text('{"a": 1, "b": 2}')
-        changed = self.client.get("/api/v1/files/data/history.json", headers={"If-None-Match": etag})
+        changed = self.client.get("/api/v1/files/.the_lab/artifacts/data/history.json", headers={"If-None-Match": etag})
         self.assertEqual(changed.status_code, 200)
 
 

@@ -203,13 +203,13 @@ class CloneExperimentTests(unittest.TestCase):
             self.assertNotIn(key, new_exp["meta"], key)
         self.assertEqual(new_exp["status"], "queued")
         self.assertEqual(new_exp["tags"], ["baseline"])
-        # The diff reports the stripped keys as removed, and masks the secret.
+        # The diff reports stripped runtime keys and omits credential fields.
         diff = body["diff"]
         self.assertEqual(diff["changed"]["lr"], {"from": 0.01, "to": 0.02})
         self.assertEqual(diff["removed"]["scorecard"], {"score": 0.42})
-        # api_key changed (overridden) — masked in BOTH directions, never
-        # echoing either the old or the new secret value.
-        self.assertEqual(diff["changed"]["api_key"], {"from": "[REDACTED]", "to": "[REDACTED]"})
+        self.assertNotIn("api_key", diff["changed"])
+        self.assertNotIn("super-secret-value", resp.text)
+        self.assertNotIn("new-secret-value", resp.text)
         self.assertEqual(new_exp["meta"]["api_key"], "new-secret-value")
 
     def test_clone_default_description_says_what_changed_and_where_from(self):

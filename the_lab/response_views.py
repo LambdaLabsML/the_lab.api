@@ -6,6 +6,8 @@ import json
 import math
 from collections.abc import Iterable
 
+from .client_views import client_data
+
 from fastapi import HTTPException, Request, Response
 
 FIELDS_HELP = "Comma-separated fields, including dotted paths (e.g. label,status,metrics.score). 'list' discovers keys; 'all' preserves the full response."
@@ -46,6 +48,7 @@ def project(data, names: list[str]):
 
 
 def select(data: dict, fields: str | None, *, known: Iterable[str] = ()) -> dict:
+    data = client_data(data)
     names = field_names(fields)
     if names is None:
         return data
@@ -77,7 +80,7 @@ def key_catalog(rows: Iterable[dict], *, known: Iterable[str] = (), prefix: str 
                     return
                 walk(child, name, depth + 1)
     for row in rows:
-        walk(row)
+        walk(client_data(row))
         if truncated:
             break
     result = {"keys": sorted(key for key in keys if key.startswith(prefix)), "truncated": truncated,
@@ -104,6 +107,7 @@ def json_bytes(data) -> bytes:
 
 
 def conditional_json(request: Request | None, data: dict):
+    data = client_data(data)
     if request is None:
         return data  # Keep direct Python callers compatible.
     raw = json_bytes(data)

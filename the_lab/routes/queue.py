@@ -6,11 +6,13 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query
 
+from ..client_views import ClientViewRoute
+
 from .. import queue as queue_mod
 from ..deps import REPO_DIR, runner, store
 from ..schemas import PriorityRequest, QueueConfigRequest, ResourceRequest
 
-router = APIRouter()
+router = APIRouter(route_class=ClientViewRoute)
 
 
 # ---------------------------------------------------------------------------

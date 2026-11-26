@@ -1,0 +1,186 @@
+"""Credential-free representations for research data and diagnostic text."""
+from __future__ import annotations
+
+import inspect
+import json
+import re
+from functools import lru_cache, wraps
+
+from fastapi.routing import APIRoute
+from starlette.responses import Response
+
+
+@lru_cache(maxsize=4096)
+def is_credential_key(key: str) -> bool:
+    # Normalize environment-variable, CLI, dotted and camelCase spellings.
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key))
+    normalized = re.sub(r"[^a-z0-9]+", "_", normalized.lower()).strip("_")
+    if normalized in {"token_count", "token_budget", "token_limit", "token_usage", "max_token_count", "context_token_budget"}:
+        return False
+    if normalized in {"auth", "authentication", "tokens", "cookie", "cookies"}:
+        return True
+    if normalized.endswith("_tokens") and set(normalized.split("_")) & {"auth", "api", "access", "refresh", "session", "run", "bearer"}:
+        return True
+    return (any(word in normalized for word in ("password", "passwd", "secret", "credential", "authorization", "private_key", "access_key", "signing_key", "api_key", "apikey"))
+            or "token" in normalized.split("_"))
+
+
+# Keep usage counts such as input_tokens, token_count and token budgets. They
+# describe computation rather than authentication.
+def _secret_assignment(match: re.Match) -> str:
+    key = match.group("key")
+    if not is_credential_key(key):
+        return match.group(0)
+    prefix = match.group("prefix")
+    value = match.group(0)[len(prefix):]
+    quote = value[0] if value[:1] in {"\"", "'"} else ""
+    return prefix + quote + "[REDACTED]" + quote
+
+
+_ASSIGNMENT = re.compile(
+    r'''(?<![A-Za-z0-9_.-])(?P<prefix>(?:--)?(?:["']?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,127})(?:["']?)\s*(?:=|:)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}<]+)''',
+    re.IGNORECASE,
+)
+_CLI = re.compile(r'''(?P<prefix>--(?P<key>[A-Za-z][A-Za-z0-9_-]*)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;]+)''')
+_AUTH = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9+/_.=~-]+", re.IGNORECASE)
+_URL_LOGIN = re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@", re.IGNORECASE)
+
+
+def redact_text(value: str) -> str:
+    # Most descriptions and result text contain none of these markers. Avoid
+    # repeatedly scanning every assignment in large, ordinary result blobs.
+    lower = value.lower()
+    if not any(marker in lower for marker in ("password", "passwd", "secret", "credential", "auth", "cookie", "key", "token", "bearer ", "basic ", "://")):
+        return value
+    value = _AUTH.sub(r"\1 [REDACTED]", value)
+    value = _ASSIGNMENT.sub(_secret_assignment, value)
+    value = _CLI.sub(_secret_assignment, value)
+    return _URL_LOGIN.sub(r"\1[REDACTED]@", value)
+
+
+def client_data(value):
+    """Copy client data, dropping credential fields recursively.
+
+    Never mutate Store records: runners still need their private credentials.
+    """
+    if isinstance(value, dict):
+        return {key: client_data(child) for key, child in value.items() if not is_credential_key(str(key))}
+    if isinstance(value, (list, tuple)):
+        return [client_data(child) for child in value]
+    if isinstance(value, str):
+        return redact_text(value)
+    return value
+
+
+async def send_client_json(websocket, payload) -> None:
+    """Publish a private-client frame without changing internal event records."""
+    await websocket.send_json(client_data(payload))
+
+
+def _client_result(result):
+    if not isinstance(result, Response):
+        return client_data(result)
+    # Only buffered responses: leave streaming/file/range responses intact.
+    body = getattr(result, "body", None)
+    content_type = result.headers.get("content-type", "")
+    if not body or result.headers.get("content-encoding"):
+        return result
+    if "application/json" in content_type:
+        safe = client_data(json.loads(body))
+        updated = json.dumps(safe, ensure_ascii=False, separators=(",", ":")).encode()
+    elif content_type.startswith("text/plain"):
+        updated = redact_text(body.decode("utf-8", errors="replace")).encode()
+    else:
+        return result
+    if updated != body:
+        result.body = updated
+        result.headers["content-length"] = str(len(updated))
+    return result
+
+
+class ClientViewRoute(APIRoute):
+    """Sanitize endpoint results before FastAPI serializes them.
+
+    Streaming responses retain their streaming behavior. Explicit buffered
+    JSON responses share the same boundary as ordinary dict return values.
+    """
+    def get_route_handler(self):
+        call = self.dependant.call
+        if call is not None and not getattr(call, "_client_view", False):
+            if inspect.iscoroutinefunction(call):
+                @wraps(call)
+                async def wrapped(*args, **kwargs):
+                    return _client_result(await call(*args, **kwargs))
+            else:
+                @wraps(call)
+                def wrapped(*args, **kwargs):
+                    return _client_result(call(*args, **kwargs))
+            wrapped._client_view = True
+            self.dependant.call = wrapped
+        return super().get_route_handler()
+
+
+@lru_cache(maxsize=128)
+def _json_file_contains_credentials(path: str, mtime_ns: int, ctime_ns: int, size: int, inode: int) -> bool:
+    """Inspect JSON string keys with bounded memory, retaining no file contents.
+
+    This lexical scan also handles escaped key names, strings crossing read
+    boundaries and arbitrary whitespace before a colon. A very long JSON key
+    is refused conservatively; long string *values* remain supported.
+    """
+    in_string = False
+    escaped = False
+    candidate = bytearray()
+    too_long = False
+    pending_key = None
+    string_special = re.compile(rb'["\\]')
+    with open(path, "rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            index = 0
+            while index < len(chunk):
+                if in_string and not escaped:
+                    special = string_special.search(chunk, index)
+                    end = special.start() if special else len(chunk)
+                    room = 4096 - len(candidate)
+                    candidate.extend(chunk[index:min(end, index + room)])
+                    too_long = too_long or end - index > room
+                    index = end
+                    if special is None:
+                        break
+                char = chunk[index]
+                index += 1
+                if in_string:
+                    if not escaped and char == 34:
+                        in_string = False
+                        pending_key = None if too_long else bytes(candidate)
+                        continue
+                    if len(candidate) < 4096:
+                        candidate.append(char)
+                    else:
+                        too_long = True
+                    if escaped:
+                        escaped = False
+                    elif char == 92:
+                        escaped = True
+                elif char not in (9, 10, 13, 32):
+                    if char == 58:
+                        if pending_key is None:
+                            return True
+                        try:
+                            key = json.loads(b'"' + pending_key + b'"')
+                        except (ValueError, UnicodeDecodeError):
+                            return True
+                        if is_credential_key(key):
+                            return True
+                    pending_key = None
+                    if char == 34:
+                        in_string = True
+                        escaped = False
+                        too_long = False
+                        candidate.clear()
+    return in_string
+
+
+def json_file_contains_credentials(path) -> bool:
+    stat = path.stat()
+    return _json_file_contains_credentials(str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)

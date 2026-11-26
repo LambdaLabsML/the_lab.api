@@ -8,6 +8,8 @@ import os
 import time as _time
 from pathlib import Path
 
+from ..client_views import client_data, redact_text
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
@@ -344,7 +346,7 @@ async def get_events(
     def _envelope(events: list[dict], last_seq: int) -> dict:
         ring = broadcaster.replay_since(0)
         return {
-            "events": events,
+            "events": client_data(events),
             "seq": last_seq,
             "oldest": ring[0]["seq"] if ring else None,
             "now": _time.time(),
@@ -478,8 +480,8 @@ highlight config differences, and be precise with numbers.\
 
 def _build_chat_context() -> str:
     """Serialize the full project state into structured text for an LLM."""
-    all_ideas = store.list_ideas()
-    all_exps = store.list_all_experiments()
+    all_ideas = client_data(store.list_ideas())
+    all_exps = client_data(store.list_all_experiments())
     exps_by_idea: dict[int, list[dict]] = {}
     for exp in all_exps:
         exps_by_idea.setdefault(exp["idea_id"], []).append(exp)
@@ -503,7 +505,7 @@ def _build_chat_context() -> str:
                 line += f"  meta: {{{', '.join(f'{k}: {v}' for k, v in meta.items())}}}"
             lines.append(line)
         lines.append("")
-    return "\n".join(lines)
+    return redact_text("\n".join(lines))
 
 
 @router.get("/api/v1/chat/status")

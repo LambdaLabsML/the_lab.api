@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..client_views import ClientViewRoute
+
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..cache import cached_response
@@ -46,7 +48,7 @@ from ..schemas import (
 )
 from ..store import Store
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(route_class=ClientViewRoute, prefix="/api/v1")
 
 
 # --- Ideas ---

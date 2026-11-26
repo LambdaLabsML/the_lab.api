@@ -2,6 +2,8 @@
 by humans (the dashboard) only. See the_lab/filters.py for the language."""
 from __future__ import annotations
 
+from ..client_views import ClientViewRoute, client_data
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -9,7 +11,7 @@ from .. import filters as filters_mod
 from .. import messages as messages_mod
 from ..deps import REPO_DIR, store, experiment_selection, FILTER_QUERY_DOC, WHERE_QUERY_DOC
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(route_class=ClientViewRoute, prefix="/api/v1")
 
 
 def _human(request: Request, as_user: str | None) -> str:
@@ -119,21 +121,21 @@ def filter_vocabulary(values_per_key: int = Query(12, ge=0, le=50)):
     """
     import collections
     exps = store.list_all_experiments()
-    key = (len(exps), getattr(store, "_version", None), values_per_key)
+    key = (id(store), len(exps), getattr(store, "_version", None), values_per_key)
     if _vocab_cache.get("key") != key:
         meta_vals: dict[str, collections.Counter] = {}
         metric_count: collections.Counter = collections.Counter()
         tags: collections.Counter = collections.Counter()
         statuses: collections.Counter = collections.Counter()
         for e in exps:
-            for k, v in (e.get("meta") or {}).items():
+            for k, v in client_data(e.get("meta") or {}).items():
                 c = meta_vals.setdefault(k, collections.Counter())
                 if isinstance(v, (str, int, float, bool)) and len(str(v)) <= 60:
                     c[str(v) if not isinstance(v, bool) else str(v).lower()] += 1
                 else:
                     c[""] += 0
                 c["\0count"] += 1
-            for k, v in (e.get("metrics") or {}).items():
+            for k, v in client_data(e.get("metrics") or {}).items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     metric_count[k] += 1
             tags.update(e.get("tags") or [])

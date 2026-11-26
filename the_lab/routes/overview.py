@@ -8,6 +8,8 @@ import secrets
 import threading
 from typing import Annotated, Literal
 
+from ..client_views import ClientViewRoute, client_data
+
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -35,7 +37,7 @@ from ..deps import (
 )
 from ..git_ops import get_current_branch
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(route_class=ClientViewRoute, prefix="/api/v1")
 
 
 # key_insights are returned as short EXCERPTS to keep the leaderboard/digest
@@ -83,10 +85,10 @@ def _build_leaderboard_response(
         return _description_short(idea["description"]) if idea else None
 
     def _public_meta(exp: dict) -> dict:
-        return {
+        return client_data({
             k: v for k, v in (exp.get("meta") or {}).items()
             if k not in ("git_branch", "git_commit", "worktree")
-        }
+        })
 
     def _last_activity(idea_exps: list[dict]) -> str | None:
         stamps = [
@@ -168,7 +170,7 @@ def _build_leaderboard_response(
         }
         if include_details:
             entry["all_metrics"] = exp.get("metrics", {})
-            entry["settings"] = exp.get("meta", {})
+            entry["settings"] = client_data(exp.get("meta", {}))
             entry["meta"] = _public_meta(exp)
             entry["experiment_description"] = exp.get("description")
         leaderboard.append(entry)
@@ -187,7 +189,7 @@ def _build_leaderboard_response(
         }
         if include_details:
             entry["all_metrics"] = exp.get("metrics", {})
-            entry["settings"] = exp.get("meta", {})
+            entry["settings"] = client_data(exp.get("meta", {}))
             entry["experiment_description"] = exp.get("description")
         recent_out.append(entry)
 
@@ -1220,9 +1222,11 @@ _progress_read_cache: dict[str, tuple[int, dict | None]] = {}
 
 
 def _read_progress_cached(path) -> dict | None:
+    from .experiments import _published_file_path
     try:
+        path, _ = _published_file_path(path.relative_to(REPO_DIR).as_posix(), repo_dir=REPO_DIR)
         mtime = path.stat().st_mtime_ns
-    except OSError:
+    except (HTTPException, OSError, ValueError):
         return None
     key = str(path)
     hit = _progress_read_cache.get(key)
@@ -1294,8 +1298,8 @@ def get_research_data(request: Request):
     with _research_data_lock:
         last = _research_data_last
         if last is None or last[0] != etag:
-            graph = get_graph()
-            chart = _build_chart_data()
+            graph = client_data(get_graph())
+            chart = client_data(_build_chart_data())
             data = {
                 "nodes": _chart_columns(graph["nodes"]),
                 "edges": [[edge["from"], edge["to"]] for edge in graph["edges"]],
@@ -1303,7 +1307,7 @@ def get_research_data(request: Request):
                 "running": _chart_columns(chart["running"], omit=("idea_description", "idea_status")),
                 "metric_directions": chart["metric_directions"],
             }
-            raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
+            raw = json.dumps(client_data(data), separators=(",", ":"), ensure_ascii=False).encode()
             last = (etag, raw, gzip.compress(raw, compresslevel=6, mtime=0))
             _research_data_last = last
     # Respect an explicit gzip;q=0 (ordinary browsers advertise gzip).
