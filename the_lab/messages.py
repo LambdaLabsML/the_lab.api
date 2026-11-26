@@ -50,6 +50,7 @@ import json
 import os
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import jsonio
@@ -1282,11 +1283,13 @@ def list_threads(
     return out[offset: offset + limit], len(out)
 
 
-def _dashboard_addressing(messages: list[dict], viewer: str | None, aliases: list[str], sent_ids: set[int]):
+def _dashboard_addressing(
+    messages: list[dict], viewer: str | None, aliases: list[str], sent_ids: set[int],
+) -> tuple[set[int], Callable[[dict], bool]]:
     mine = {m["id"] for m in messages if m["id"] in sent_ids
             or (viewer and m.get("from_agent") == viewer)}
     names = [name.strip() for name in aliases if len(name.strip()) >= 2]
-    mention = re.compile(r"(?<![\w@])@?(?:" + "|".join(re.escape(n) for n in names)
+    mention = re.compile(r"(?:" + "|".join(re.escape(n) for n in names)
                          + r")(?!\w)", re.I) if names else None
 
     def addressed(m: dict) -> bool:
@@ -1298,7 +1301,23 @@ def _dashboard_addressing(messages: list[dict], viewer: str | None, aliases: lis
             return True
         if m.get("in_reply_to") in mine:
             return True
-        return bool(mention and mention.search(f"{m.get('tldr') or ''} {m.get('text') or ''}"))
+        if mention is None:
+            return False
+        body = f"{m.get('tldr') or ''} {m.get('text') or ''}"
+        # Find literal aliases before testing the left boundary. A leading
+        # negative lookbehind makes the regex engine inspect every character
+        # of every archived body, even when no alias occurs anywhere in it.
+        match = mention.search(body)
+        while match is not None:
+            start = match.start()
+            if start and body[start - 1] == "@":
+                start -= 1
+            if not start or not (body[start - 1].isalnum() or body[start - 1] in "_@"):
+                return True
+            # Aliases can overlap: a rejected "Ann Marie" may contain a
+            # separately valid "Marie". Resume after the start, not the end.
+            match = mention.search(body, match.start() + 1)
+        return False
 
     return mine, addressed
 
@@ -1365,6 +1384,7 @@ def dashboard_inbox(
     terms = q.lower().split()
     rows = []
     titles: dict[int, str] = {}
+    personal_messages: set[int] = set()
     for tid, group in groups.items():
         group = sorted(group, key=lambda m: m["id"])
         # Include one-off direct questions too: they must not disappear until
@@ -1381,8 +1401,10 @@ def dashboard_inbox(
         counts["saved"] += int(is_saved)
         counts["for_you"] += len(unread)
         if view == "replies":
-            # Flat list built below; only the thread titles are needed here.
+            # Keep classification by object identity so imported duplicate IDs
+            # and their archive order survive the flat list built below.
             titles[tid] = meta.get("title") or ""
+            personal_messages.update(id(message) for message in personal)
             continue
         if view == "for_you" and not unread or view == "mine" and not is_mine or view == "saved" and not is_saved:
             continue
@@ -1428,7 +1450,7 @@ def dashboard_inbox(
         # Slack-style "replies": each message addressed to the viewer (a reply
         # to one of their messages, sent to them, or naming them), newest
         # first, read ones included and flagged so they can be re-marked.
-        personal = [m for m in messages if addressed(m)]
+        personal = [m for m in messages if id(m) in personal_messages]
         if unread_only:
             personal = [m for m in personal if m["id"] not in read_ids]
         if terms:

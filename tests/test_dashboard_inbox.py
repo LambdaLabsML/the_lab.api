@@ -1,7 +1,9 @@
 """Full-history personal inbox, thread cursors, and anchored conversation reads."""
 from datetime import datetime, timedelta, timezone
+import itertools
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -57,6 +59,69 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual(row["my_message_count"], 1)
         self.assertEqual(result["counts"]["for_you"], 1)
         self.assertEqual(self.query(view="all")["total"], 2)
+
+    def test_alias_mentions_preserve_boundaries_overlaps_and_unicode_case(self):
+        cases = [
+            (["David"], "@David please review", True),
+            (["David"], "hello DAVID!", True),
+            (["David"], "xDavid David_ David2", False),
+            (["David"], "x@David @@David _David", False),
+            (["David"], "éDavid", False),
+            (["David"], "💬David", True),
+            (["Ann Marie", "Marie"], "xAnn Marie", True),
+            (["Ann Marie", "Marie"], "xAnn Marie2", False),
+            (["@David"], "@@David", True),
+            (["@David"], "x@@David", False),
+            (["a.b"], "a.b", True),
+            (["a.b"], "axb", False),
+            (["Kiki"], "KİKı", True),
+            (["  David  ", "x", ""], "David", True),
+            (["x", ""], "x", False),
+        ]
+        for aliases, body, expected in cases:
+            with self.subTest(aliases=aliases, body=body):
+                _, addressed = messages._dashboard_addressing([], None, aliases, set())
+                self.assertEqual(addressed(self.msg(1, text=body)), expected)
+
+    def test_alias_search_matches_original_expression_for_overlapping_candidates(self):
+        aliases = ["ab", "b@", "@a", "a b", " b "]
+        names = [alias.strip() for alias in aliases if len(alias.strip()) >= 2]
+        original = re.compile(r"(?<![\w@])@?(?:" + "|".join(map(re.escape, names)) + r")(?!\w)", re.I)
+        _, addressed = messages._dashboard_addressing([], None, aliases, set())
+        for length in range(5):
+            for characters in itertools.product("ab@_ é", repeat=length):
+                body = "".join(characters)
+                self.assertEqual(addressed(self.msg(1, text=body)), bool(original.search(" " + body)), body)
+
+    def test_replies_classify_each_message_once(self):
+        self.seed([self.msg(1, "user:david"), self.msg(2, thread=1, reply=1), self.msg(3)])
+        addressing = messages._dashboard_addressing
+        checked = []
+
+        def track(*args):
+            mine, addressed = addressing(*args)
+
+            def once(message):
+                checked.append(message["id"])
+                return addressed(message)
+
+            return mine, once
+
+        with patch.object(messages, "_dashboard_addressing", side_effect=track):
+            result = self.query(view="replies")
+        self.assertEqual([row["id"] for row in result["replies"]], [2])
+        self.assertCountEqual(checked, [1, 2, 3])
+
+    def test_replies_keep_archive_order_for_imported_duplicate_ids(self):
+        self.seed([
+            self.msg(1), self.msg(2),
+            self.msg(3, to="user:david", thread=2, text="First imported reply"),
+            self.msg(3, to="user:david", thread=1, text="Second imported reply"),
+            self.msg(3, thread=2, text="Unaddressed duplicate"),
+        ])
+        result = self.query(view="replies")
+        self.assertEqual([row["preview"] for row in result["replies"]],
+                         ["First imported reply", "Second imported reply"])
 
     def test_replies_view_lists_each_personal_message_with_read_flag_and_question(self):
         q1 = self.msg(1, "user:david", text="Why did accuracy drop?")
