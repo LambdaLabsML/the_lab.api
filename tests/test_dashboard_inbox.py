@@ -169,9 +169,20 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual(row["idea_ids"], [126, 125, 128, 127, 124, 123])
         self.assertEqual(row["participants"], ["user:david", "a", "b"])
 
+    def test_idea_mentions_preserve_original_boundaries_and_overlapping_references(self):
+        prefixes = ("", " ", "é", "_", "/", ".", "@", "xidea/", "#", "thread #", "message #")
+        references = ("idea/123", "ideas #123", "IDEA: 123", "#123", "exp/123.4", "123.4", "12.4", "١٢٣.٤")
+        suffixes = ("", "a", "_", "/", ".", " #456", " and #456")
+        original = re.compile(r"(?<![\w/])(?:ideas?\s*[/#:]?\s*|#)(\d+)\b|(?<![\w.])exp/(\d+)\.\d+\b|(?<![\w.])(\d{3,})\.\d+\b", re.I)
+        for prefix, reference, suffix in itertools.product(prefixes, references, suffixes):
+            body = prefix + reference + suffix
+            stripped = re.sub(r"\b(?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:/|,|&|and)\s*#?\d+)*", "", body, flags=re.I)
+            expected = [int(next(value for value in match.groups() if value)) for match in original.finditer(stripped)]
+            self.assertEqual(list(messages._dashboard_idea_mentions(body)), expected, body)
+
     def test_small_pages_only_scan_idea_references_in_returned_threads(self):
         self.seed([self.msg(i, text=f"Compare idea/{i + 1000}") for i in range(1, 101)])
-        with patch.object(messages.re, "finditer", wraps=messages.re.finditer) as scan:
+        with patch.object(messages, "_dashboard_idea_mentions", wraps=messages._dashboard_idea_mentions) as scan:
             result = self.query(view="all", limit=2)
         self.assertEqual(result["total"], 100)
         self.assertEqual([row["id"] for row in result["threads"]], [100, 99])

@@ -50,7 +50,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from . import jsonio
@@ -1346,6 +1346,25 @@ def dashboard_notifications(repo_dir: Path, *, viewer: str | None, aliases: list
             "latest_id": ordered[0]["id"] if ordered else 0}
 
 
+def _dashboard_idea_mentions(body: str) -> Iterator[int]:
+    """Extract idea references without testing lookbehinds at every character."""
+    body = re.sub(r"\b(?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:/|,|&|and)\s*#?\d+)*", "", body, flags=re.I)
+    pattern = re.compile(r"(?:ideas?\s*[/#:]?\s*|#)(\d+)\b|exp/(\d+)\.\d+\b|(\d{3,})\.\d+\b", re.I)
+    match = pattern.search(body)
+    while match is not None:
+        start = match.start()
+        # Explicit idea references exclude a preceding slash; experiment
+        # references and bare experiment IDs exclude a preceding decimal dot.
+        excluded = "_/" if match.group(1) is not None else "_."
+        if start and (body[start - 1].isalnum() or body[start - 1] in excluded):
+            # A rejected prefix can contain another independently valid
+            # reference, such as the bare experiment in "xidea/123.4".
+            match = pattern.search(body, start + 1)
+            continue
+        yield int(next(value for value in match.groups() if value))
+        match = pattern.search(body, match.end())
+
+
 def dashboard_inbox(
     repo_dir: Path, *, viewer: str | None, aliases: list[str], sent_ids: set[int],
     read_ids: set[int], saved_threads: set[int], view: str = "for_you", q: str = "",
@@ -1507,9 +1526,8 @@ def dashboard_inbox(
                 elif reference.get("kind") == "experiment" and re.fullmatch(r"\d+\.\d+", rid):
                     add_idea(int(rid.split(".")[0]))
             body = f"{message.get('tldr') or ''} {message.get('text') or ''}"
-            body = re.sub(r"\b(?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:/|,|&|and)\s*#?\d+)*", "", body, flags=re.I)
-            for match in re.finditer(r"(?<![\w/])(?:ideas?\s*[/#:]?\s*|#)(\d+)\b|(?<![\w.])exp/(\d+)\.\d+\b|(?<![\w.])(\d{3,})\.\d+\b", body, re.I):
-                add_idea(int(next(value for value in match.groups() if value)))
+            for ident in _dashboard_idea_mentions(body):
+                add_idea(ident)
         participants = set()
         def add_participant(identity):
             if identity:
