@@ -23,6 +23,7 @@ class ThreadRouteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory(); self.repo = Path(self.tmp.name); reset_cache()
         self.addCleanup(self.tmp.cleanup); self.addCleanup(reset_cache)
+        self.addCleanup(messages.flush)
         self.store = Store(self.repo)
         idea = self.store.create_idea("baseline", [], "main"); self.store.save_idea(idea)
         self.idea_id = idea["id"]

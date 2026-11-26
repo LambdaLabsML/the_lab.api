@@ -1272,9 +1272,8 @@ function applyThemePalette(frame: HTMLIFrameElement): void {
   } catch { /* cross-origin or teardown — palette is best-effort */ }
 }
 
-/** Sandboxed, colorscheme-following host for full-document HTML outputs.
- *  Scripts run inside the frame (isolated from the app DOM); the palette
- *  re-applies on load and whenever Settings → colorscheme changes. */
+/** Sandboxed static HTML preview. Retain same-origin access for theming
+ * and link navigation while preventing output scripts from reaching the app. */
 function OutputDocFrame({ content, basePath, linkRef }: {
   content: string;
   basePath: string;
@@ -1315,11 +1314,8 @@ function OutputDocFrame({ content, basePath, linkRef }: {
     <iframe
       ref={ref}
       class="lightbox-doc-frame"
-      // Downloads (PNG/GIF exports), new-tab links and the share sheet are
-      // blocked in a sandboxed frame unless allowed; scripts already run
-      // same-origin, so these add no real reach.
-      sandbox="allow-scripts allow-same-origin allow-downloads allow-popups allow-popups-to-escape-sandbox"
-      allow="web-share; clipboard-write"
+      sandbox="allow-same-origin allow-downloads"
+      allow="geolocation 'none'; camera 'none'; microphone 'none'"
       srcdoc={srcdoc}
       title="experiment output"
     />

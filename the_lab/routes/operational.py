@@ -408,7 +408,13 @@ def get_api_stats(
     if source not in {None, "agent", "mcp", "dashboard", "internal"}:
         raise HTTPException(400, "source must be agent, mcp, dashboard or internal")
     result = api_stats.get_stats(pattern_length=pattern_length, since_hours=since_hours, source=source)
-    result["history"] = api_stats.get_history(limit=100)
+    # Older telemetry includes arbitrary request payloads. Apply the current
+    # publication policy to these records too.
+    from ..api_telemetry import safe_query
+    result["history"] = [
+        {**row, "body": "", "query": safe_query(str(row.get("query") or "").encode())}
+        for row in api_stats.get_history(limit=100)
+    ]
     return result
 
 

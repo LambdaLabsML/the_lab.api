@@ -77,6 +77,12 @@ the-lab agents --json           # alias of the-lab-agent list --json
 the-lab agent roles --json      # configured prompts without launching
 ```
 
+Public listeners require `--tls-cert` and `--tls-key` for a certificate valid
+for the public hostname. `--https` alone creates a local development certificate.
+For a loopback backend behind a trusted TLS proxy, use `--https-only --hsts`.
+See [public deployment](public-deployment.md) for certificate, HTTP redirect,
+proxy trust and HSTS setup.
+
 ## Consistent launch options
 
 | Preferred option | Meaning | Older spellings (still accepted) |

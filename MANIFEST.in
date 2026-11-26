@@ -1,1 +1,3 @@
 recursive-include the_lab/static *
+include the_lab/public_demo.html
+prune the_lab/artifacts

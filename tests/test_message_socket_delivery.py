@@ -30,14 +30,14 @@ with TemporaryDirectory() as tmp:
         return await call_next(request)
     msg = messages.add_message(server.REPO_DIR, from_agent='sender',
         from_role=None, to='agent:reader', text='A long preview ' * 15)
-    with TestClient(app) as client:
+    with TestClient(app, base_url='http://localhost', client=('127.0.0.1', 50001)) as client:
         for attempt in range(2):
-            with client.websocket_connect('/api/v1/messages/ws?agent_id=reader&ack=1') as ws:
+            with client.websocket_connect('ws://localhost/api/v1/messages/ws?agent_id=reader&ack=1') as ws:
                 frame = ws.receive_json()
                 assert [m['id'] for m in frame['messages']] == [msg['id']], frame
         response = client.post(f"/api/v1/messages/{msg['id']}/delivered")
         assert response.status_code == 200, response.text
-        with client.websocket_connect('/api/v1/messages/ws?agent_id=reader&ack=1') as ws:
+        with client.websocket_connect('ws://localhost/api/v1/messages/ws?agent_id=reader&ack=1') as ws:
             assert ws.receive_json()['messages'] == []
         stored = messages.get_message(server.REPO_DIR, msg['id'])
         assert stored['read_by'] == [], stored
@@ -58,7 +58,7 @@ with TemporaryDirectory() as tmp:
             return snapshot
         with patch.object(server._ws_mod, 'broadcaster', events), patch.object(
                 events, 'replay_with_journal', side_effect=during_replay):
-            with client.websocket_connect('/api/v1/ws?since=1') as ws:
+            with client.websocket_connect('ws://localhost/api/v1/ws?since=1') as ws:
                 assert ws.receive_json()['value'] == 'before'
                 assert ws.receive_json()['value'] == 'during'
 '''

@@ -66,8 +66,7 @@ def load_local_credentials(repo: Path, api_base: str, *, explicit_url: bool = Fa
                 return False
         else:
             # Existing servers predate .the_lab/env; use their project .env.
-            from .sandbox import sandbox_runtime_path
-            runtime = sandbox_runtime_path(repo)
+            runtime = repo / ".the_lab" / "sandbox" / "runtime.json"
             if runtime.is_file():
                 from .sandbox import load_runtime_info
                 info = load_runtime_info(repo)

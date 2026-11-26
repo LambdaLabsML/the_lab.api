@@ -85,6 +85,9 @@ def _join_message_words(words, *, summary=False):
 def _build_ssl_ctx():
     if os.environ.get("THE_LAB_API_INSECURE", "").strip() not in ("1", "true", "yes"):
         return None
+    target = urllib.parse.urlsplit(API_BASE)
+    if target.scheme != "https" or target.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return None  # inherited local settings must never weaken public TLS
     ctx = _ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = _ssl.CERT_NONE
@@ -784,13 +787,16 @@ def _ws_connect(host: str, port: int, path_qs: str, use_ssl: bool):
         sock = ctx.wrap_socket(sock, server_hostname=host)
     sock.settimeout(None)  # switch to blocking (no timeout after connect)
 
+    auth = _event_headers().get("Authorization", "")
+    authorization_header = f"Authorization: {auth}\r\n" if auth else ""
     req = (
         f"GET {path_qs} HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
-        f"Sec-WebSocket-Version: 13\r\n\r\n"
+        f"Sec-WebSocket-Version: 13\r\n"
+        f"{authorization_header}\r\n"
     )
     sock.sendall(req.encode())
 
@@ -895,15 +901,7 @@ def _ws_url_parts():
 
 
 def _ws_path_qs(since: int = 0) -> str:
-    token = ""
-    user = os.environ.get("THE_LAB_USER", "").strip()
-    pw   = os.environ.get("THE_LAB_PASSWORD", "").strip()
-    if user and pw:
-        token = _base64.b64encode(f"{user}:{pw}".encode()).decode()
-    qs = f"?since={since}"
-    if token:
-        qs += f"&token={token}"
-    return f"/api/v1/ws{qs}"
+    return f"/api/v1/ws?since={since}"
 
 
 def _event_headers() -> dict:

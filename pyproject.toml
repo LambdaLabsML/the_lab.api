@@ -20,9 +20,13 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 include = ["the_lab*"]
+exclude = ["the_lab.artifacts", "the_lab.artifacts.*"]
 
 [tool.setuptools.package-data]
-the_lab = ["static/**/*", "static/*", "agent_skills/**/*", "agent_skills/*", "artifacts/**/*", "*.md"]
+the_lab = ["static/**/*", "static/*", "agent_skills/**/*", "agent_skills/*", "*.md", "public_demo.html"]
+
+[tool.setuptools.exclude-package-data]
+the_lab = ["artifacts/*", "artifacts/**/*"]
 
 [project.scripts]
 the-lab = "the_lab.cli:main"

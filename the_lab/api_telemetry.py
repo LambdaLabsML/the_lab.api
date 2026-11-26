@@ -2,8 +2,20 @@
 import re
 import time
 import secrets
+from urllib.parse import parse_qsl, urlencode
 
-from .stats import normalize_path
+def safe_query(raw: bytes) -> str:
+    # Keep pagination useful for performance diagnosis. Omit arbitrary
+    # values, which can contain search text, credentials or file paths.
+    if len(raw) > 8192:
+        return ""
+    try:
+        pairs = parse_qsl(raw.decode("ascii"), max_num_fields=64)
+    except (UnicodeError, ValueError):
+        return ""
+    return urlencode([(key, value) for key, value in pairs
+                      if key in {"limit", "offset", "before_id", "after_id", "since", "page"}
+                      and value.isascii() and value.isdigit() and len(value) <= 18])
 
 
 def _tracked(scope):
@@ -63,9 +75,15 @@ class ApiTelemetryMiddleware:
         try:
             await self.app(scope, receive, count)
         finally:
-            path = scope["path"]
-            route = getattr(scope.get("route"), "path", path)
-            canonical = re.sub(r"\{[^{}]+\}", "{id}", route) if route.startswith("/api/v1/") or route == "/openapi.json" else normalize_path(path)
+            # Only router-declared names belong in persistent telemetry. Path
+            # parameters and unmatched URLs can contain arbitrary private data.
+            route = getattr(scope.get("route"), "path", "")
+            if scope["path"] == "/openapi.json":
+                canonical = "/openapi.json"
+            elif route.startswith("/api/v1/"):
+                canonical = re.sub(r"\{[^{}]+\}", "{id}", route)
+            else:
+                canonical = "/api/v1/{unmatched}"
             elapsed = (time.perf_counter() - started) * 1000
             payload = scope.get("lab_payload_bytes", wire)
             state = scope.get("state") or {}
@@ -75,14 +93,13 @@ class ApiTelemetryMiddleware:
                                header_ms=header_ms or elapsed)
             if source != "dashboard":
                 self.stats.record(scope["method"], canonical, client_ip=client,
-                    query=scope.get("query_string", b"").decode(errors="replace"),
-                    body_preview=scope.get("lab_body_preview", ""), status_code=status, mcp=source == "mcp",
-                    actual_path=path, source=source)
+                    query=safe_query(scope.get("query_string", b"")),
+                    status_code=status, mcp=source == "mcp", source=source)
             if source == "mcp" and status < 400:
                 self.stats.record_response_size(scope["method"], canonical, payload)
             if self.perf and self.perf.enabled():
-                self.perf.log_request(method=scope["method"], path=path, normalized_path=canonical,
+                self.perf.log_request(method=scope["method"], path=canonical, normalized_path=canonical,
                     status=status, duration_ms=elapsed, source=source,
-                    query=scope.get("query_string", b"").decode(errors="replace"),
+                    query=safe_query(scope.get("query_string", b"")),
                     body_bytes=scope.get("lab_body_bytes", 0), response_bytes=payload,
                     client_ip=str((scope.get("client") or ("",))[0]))

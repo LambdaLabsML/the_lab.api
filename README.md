@@ -102,7 +102,7 @@ See [LambdaLabsML/the_lab.api.demo](https://github.com/LambdaLabsML/the_lab.api.
 ```bash
 the-lab serve --port 9009       # bind a different port
 the-lab serve --host 127.0.0.1  # bind a different host
-the-lab serve --https           # self-signed HTTPS
+the-lab serve --https           # local self-signed HTTPS
 the-lab serve --serve-git       # authenticated, read-only Git clone/fetch
 the-lab serve --perf            # write .the_lab/api_perf.csv
 the-lab-agent --role instructor # use .the_lab/PROMPT.instructor.md
@@ -131,12 +131,17 @@ the-lab .                  # server enforces auth
 the-lab-agent              # agent authenticates automatically
 ```
 
+For a public hostname, configure trusted TLS and an HTTP redirect as described
+in [public deployment](docs/public-deployment.md). `--https` alone creates a
+local development certificate.
+
 To clone the lab repository directly from an instance, add `--serve-git` and
-bind the server to a reachable authenticated address:
+bind the server to a reachable authenticated address with a valid certificate:
 
 ```bash
 THE_LAB_USER=<user> THE_LAB_PASSWORD=<password> the-lab . \
-  --host 0.0.0.0 --https --serve-git
+  --host 0.0.0.0 --tls-cert /etc/the-lab/fullchain.pem \
+  --tls-key /etc/the-lab/privkey.pem --serve-git
 git clone https://<user>@<host>:8000/git/repository.git
 ```
 

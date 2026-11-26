@@ -58,20 +58,24 @@ export const wsCatchingUp = signal<boolean>(false);
 // Auth token helper
 // ---------------------------------------------------------------------------
 
-/**
- * Returns the WS auth token to use as a query param.
- * Browsers cannot set Authorization headers for WebSocket connections.
- *
- * Looks for a base64-encoded credential string in localStorage under
- * "the-lab:wsToken". If absent, returns an empty string so the
- * connection is attempted without auth (works when server auth is off).
- */
+/** Remove credentials saved by older dashboards. WS auth now uses an
+ * HttpOnly cookie refreshed through same-origin, authenticated HTTP. */
 export function getWsToken(): string {
-  try {
-    return localStorage.getItem("the-lab:wsToken") ?? "";
-  } catch {
-    return "";
+  try { localStorage.removeItem("the-lab:wsToken"); } catch { /* storage disabled */ }
+  return "";
+}
+
+let sessionRefresh: Promise<void> | null = null;
+export function prepareWsSession(): Promise<void> {
+  getWsToken();
+  if (!sessionRefresh) {
+    sessionRefresh = fetch("/api/v1/ws-session", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+    }).then((response) => {
+      if (!response.ok) throw new Error(`WS session ${response.status}`);
+    }).finally(() => { sessionRefresh = null; });
   }
+  return sessionRefresh;
 }
 
 // ---------------------------------------------------------------------------
@@ -273,8 +277,6 @@ function buildUrl(): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const params = new URLSearchParams();
   if (lastSeq > 0) params.set("since", String(lastSeq));
-  const token = getWsToken();
-  if (token) params.set("token", token);
   const qs = params.toString();
   return `${proto}//${location.host}/api/v1/ws${qs ? "?" + qs : ""}`;
 }
@@ -294,13 +296,16 @@ function scheduleReconnect(): void {
   backoffMs = Math.min(backoffMs * 2, BACKOFF_MAX);
 }
 
-function connect(): void {
+async function connect(): Promise<void> {
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return; // already connected or connecting
   }
 
   let opened = false;
   try {
+    await prepareWsSession();
+    if (!started) return;
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
     socket = new WebSocket(buildUrl());
   } catch {
     wsFailureStreak++;

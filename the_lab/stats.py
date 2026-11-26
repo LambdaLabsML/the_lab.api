@@ -172,17 +172,17 @@ class ApiStats:
         jsonio.write_json(self._path, data, sort_keys=True, indent=None)
 
     def record(self, method: str, path: str, client_ip: str = "",
-               query: str = "", body_preview: str = "", status_code: int = 0,
-               mcp: bool = False, actual_path: str | None = None, source: str | None = None):
+               query: str = "", status_code: int = 0,
+               mcp: bool = False, source: str | None = None):
         """Record an API call and update n-gram pattern tracking."""
         key = f"{method} {normalize_path(path)}"
         import datetime as _dt
         entry = {
             "t": _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "method": method,
-            "path": actual_path or path,
+            "path": path,
             "query": query,
-            "body": body_preview[:200] if body_preview else "",
+            "body": "",
             "status": status_code,
         }
         if mcp:

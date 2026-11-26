@@ -302,11 +302,11 @@ class CollabWebSocketTests(unittest.TestCase):
         # against the real repo.
         fastapi_app = FastAPI()
         fastapi_app.websocket("/api/v1/artifacts/collab")(app_mod.artifacts_collab_endpoint)
-        self.client = TestClient(fastapi_app)
+        self.client = TestClient(fastapi_app, base_url="http://localhost", client=("127.0.0.1", 50001))
 
     def test_joined_op_cursor_presence_and_saved(self):
         with self.client.websocket_connect(
-                "/api/v1/artifacts/collab?path=doc.md&name=Alice&client=A") as ws_a:
+                "ws://localhost/api/v1/artifacts/collab?path=doc.md&name=Alice&client=A") as ws_a:
             frame_a = ws_a.receive_json()
             self.assertEqual(frame_a["type"], "joined")
             self.assertEqual(frame_a["client"], "A")
@@ -315,7 +315,7 @@ class CollabWebSocketTests(unittest.TestCase):
             v_a = frame_a["v"]
 
             with self.client.websocket_connect(
-                    "/api/v1/artifacts/collab?path=doc.md&name=Bob&client=B") as ws_b:
+                    "ws://localhost/api/v1/artifacts/collab?path=doc.md&name=Bob&client=B") as ws_b:
                 presence_a = ws_a.receive_json()
                 self.assertEqual(presence_a["type"], "presence")
                 self.assertEqual({c["id"] for c in presence_a["clients"]}, {"A", "B"})
@@ -360,7 +360,7 @@ class CollabWebSocketTests(unittest.TestCase):
 
     def test_bad_path_is_rejected_with_error_and_close(self):
         with self.client.websocket_connect(
-                "/api/v1/artifacts/collab?path=missing.md&name=Alice&client=A") as ws:
+                "ws://localhost/api/v1/artifacts/collab?path=missing.md&name=Alice&client=A") as ws:
             frame = ws.receive_json()
             self.assertEqual(frame["type"], "error")
 
@@ -368,7 +368,7 @@ class CollabWebSocketTests(unittest.TestCase):
         script = self.repo / ".the_lab" / "artifacts" / "run.sh"
         script.write_text("echo hi")
         with self.client.websocket_connect(
-                "/api/v1/artifacts/collab?path=run.sh&name=Alice&client=A") as ws:
+                "ws://localhost/api/v1/artifacts/collab?path=run.sh&name=Alice&client=A") as ws:
             frame = ws.receive_json()
             self.assertEqual(frame["type"], "error")
 

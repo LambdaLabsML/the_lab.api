@@ -11,7 +11,7 @@
 // ------------------------------------------------------------
 
 import { signal } from "@preact/signals";
-import { getWsToken, subscribeWsEvents } from "./ws";
+import { prepareWsSession, subscribeWsEvents } from "./ws";
 import { messagesMyNames, myName } from "./settings";
 import { append, applyOp, transformX, changesFromOps, type Op, type TextChangeSpec } from "../lib/ot";
 
@@ -75,8 +75,6 @@ function buildCollabUrl(path: string): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const params = new URLSearchParams();
   params.set("path", path);
-  const token = getWsToken();
-  if (token) params.set("token", token);
   params.set("name", getDisplayName());
   params.set("client", getClientId());
   return `${proto}//${location.host}/api/v1/artifacts/collab?${params.toString()}`;
@@ -214,10 +212,12 @@ export class CollabSession {
 
   // -- connection lifecycle -------------------------------------------------
 
-  private connect(): void {
+  private async connect(): Promise<void> {
     this.status.value = this.firstJoin ? "connecting" : "reconnecting";
     let ws: WebSocket;
     try {
+      await prepareWsSession();
+      if (this.closedByUser) return;
       ws = new WebSocket(buildCollabUrl(this.path));
     } catch {
       this.scheduleReconnect();

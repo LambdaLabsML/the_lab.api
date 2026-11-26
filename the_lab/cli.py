@@ -9,6 +9,7 @@ from contextvars import ContextVar
 
 from .sandbox import save_runtime_info
 from . import cli_output as ui
+from .local_access import is_loopback_host as _is_loopback_host
 
 # ---------------------------------------------------------------------------
 # Color helpers (ANSI, auto-disabled when stdout is not a TTY)
@@ -573,24 +574,6 @@ def _apply_log_filters() -> None:
           "(THE_LAB_QUIET_INVALID_HTTP)", file=sys.stderr)
 
 
-def _is_loopback_host(host: str) -> bool:
-    """True when *host* only accepts connections from this machine.
-
-    Anything else (0.0.0.0, ::, a LAN/public address) is reachable off-box and
-    so must not be served without authentication.
-    """
-    import ipaddress
-
-    h = (host or "").strip().strip("[]")
-    if h in ("localhost", "localhost.localdomain"):
-        return True
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        # A hostname we can't classify — treat as non-loopback (fail closed).
-        return False
-
-
 def _find_dashboard_dir() -> Path | None:
     """Find the dashboard/ source directory (for Vite dev server)."""
     # Check relative to the package
@@ -696,7 +679,7 @@ def _start_vite(dashboard_dir: Path, api_port: int) -> subprocess.Popen | None:
         print("  Install via nvm: nvm install 24\n")
         return None
 
-    cmd = [node, str(vite_js), "--clearScreen", "false", "--host", "0.0.0.0"]
+    cmd = [node, str(vite_js), "--clearScreen", "false", "--host", "127.0.0.1"]
     env = {**os.environ, "VITE_API_PORT": str(api_port)}
     proc = subprocess.Popen(
         cmd,
@@ -705,6 +688,22 @@ def _start_vite(dashboard_dir: Path, api_port: int) -> subprocess.Popen | None:
     )
     print(f"  vite:     http://localhost:5173 (HMR)")
     return proc
+
+
+def _https_redirect_target(host_header: str, path: str, https_port: int) -> str:
+    """Construct a redirect authority safely, including bracketed IPv6."""
+    from urllib.parse import urlsplit
+    if (not host_header or any(char.isspace() or char in '/\\?#@' for char in host_header)
+            or not path.startswith('/') or path.startswith('//')
+            or any(char in path for char in ('\r', '\n'))):
+        raise ValueError("Invalid redirect target")
+    parsed = urlsplit('//' + host_header)
+    if not parsed.hostname or parsed.netloc != host_header:
+        raise ValueError("Invalid redirect host")
+    parsed.port  # Validate an incoming port before replacing it.
+    hostname = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+    port = f':{https_port}' if https_port != 443 else ''
+    return f'https://{hostname}{port}{path}'
 
 
 def _start_http_redirect(host: str, http_port: int, https_port: int):
@@ -718,9 +717,11 @@ def _start_http_redirect(host: str, http_port: int, https_port: int):
 
     class _Redirect(BaseHTTPRequestHandler):
         def _do(self):
-            # Preserve the requested host (sans port), swap in the HTTPS port.
-            host_hdr = (self.headers.get("Host") or "").split(":")[0] or "localhost"
-            target = f"https://{host_hdr}:{https_port}{self.path}"
+            try:
+                target = _https_redirect_target(self.headers.get("Host", ""), self.path, https_port)
+            except ValueError:
+                self.send_error(400, "Invalid redirect target")
+                return
             self.send_response(308)
             self.send_header("Location", target)
             self.send_header("Content-Length", "0")
@@ -1334,16 +1335,13 @@ def cmd_messages(argv=None):
         """Connect and stream. Returns True on success (do not fall back),
         False if the connection could not be established (fall back to poll)."""
         nonlocal cursor
-        # Handshake headers: X-Agent-Id + Authorization (Basic) as the task
-        # requires; token is also on the query string for parity with /ws.
+        # Credentials belong only in the handshake header, never in URLs.
         hs_headers = dict(headers)
 
         def _path_qs() -> str:
             # Rebuilt on every (re)connect attempt so a cursor learned from an
             # earlier frame is carried into the next handshake's ?since=.
             qs = {}
-            if _basic:
-                qs["token"] = _basic
             if agent_id:
                 qs["agent_id"] = agent_id
             if not args.peek:
@@ -1891,12 +1889,16 @@ def main(argv=None):
     # every interface out of the box meant an unauthenticated box on a shared or
     # cloud-reachable network exposed all of that. Widening is now explicit.
     server.add_argument("--host", metavar="HOST", help=server_help("Listen address (default: 127.0.0.1); public binds require auth"))
-    server.add_argument("--insecure-public", action="store_true", help=server_help("Allow a public bind without authentication (trusted networks only)"))
+    server.add_argument("--insecure-public", action="store_true", help=server_help("Deprecated compatibility flag. Use --demo for a public overview"))
     server.add_argument("--no-auth", action="store_true", help=server_help("Disable auth instead of restoring saved credentials"))
     server.add_argument("--port", type=ui.port_number, metavar="PORT", help=server_help("Listen port (saved setting or 8000)"))
     server.add_argument("--dev", action=argparse.BooleanOptionalAction, default=None, help=server_help("Reload backend and dashboard on changes"))
-    server.add_argument("--demo", action="store_true", help=server_help("Read-only demo; no scheduler or Lab data writes"))
+    server.add_argument("--demo", action="store_true", help=server_help("Serve a public read-only overview of experiment counts and selected numeric metrics"))
     server.add_argument("--https", action=argparse.BooleanOptionalAction, default=None, help=server_help("Enable HTTPS with a self-signed certificate"))
+    server.add_argument("--tls-cert", metavar="PATH", help=server_help("PEM certificate chain for the public hostname (enables HTTPS)"))
+    server.add_argument("--tls-key", metavar="PATH", help=server_help("PEM private key paired with --tls-cert"))
+    server.add_argument("--https-only", action="store_true", help=server_help("Redirect HTTP to HTTPS behind a trusted TLS reverse proxy"))
+    server.add_argument("--hsts", action=argparse.BooleanOptionalAction, default=None, help=server_help("Send HSTS over HTTPS (default: on with --tls-cert)"))
     server.add_argument(
         "--serve-git",
         action=argparse.BooleanOptionalAction, default=None,
@@ -1928,19 +1930,26 @@ def main(argv=None):
     from dotenv import load_dotenv
     load_dotenv(repo_path / ".env")
     load_dotenv(Path(__file__).parent.parent / ".env")
+    args.demo = args.demo or os.environ.get("THE_LAB_DEMO", "").strip().lower() in {"1", "true", "yes"}
     try:
         launch_config.apply(args, "server", repo_path)
+        if bool(args.tls_cert) != bool(args.tls_key):
+            parser.error("--tls-cert and --tls-key must be provided together")
+        if args.tls_cert:
+            if "--no-https" in argv:
+                parser.error("--no-https cannot be combined with --tls-cert")
+            args.https = True
         if args.dry_run:
             import json
             print(json.dumps({"repo":str(repo_path), "host":args.host, "port":args.port,
                 "https":args.https, "serve_git":args.serve_git, "dev":args.dev,
                 "initialized":launch_config.initialized(repo_path), "sources":args._launch_sources}, indent=2))
             return
-        if cli_prompts.interactive(args.no_input) and ((not argv and not direct_serve) or args.interactive):
+        if not args.demo and cli_prompts.interactive(args.no_input) and ((not argv and not direct_serve) or args.interactive):
             from .launch_ui import server_start
             if not server_start(args, repo_path):
                 return
-        elif not argv and not direct_serve:
+        elif not args.demo and not argv and not direct_serve:
             parser.error("The no-argument launcher needs a terminal. Use 'the-lab serve --no-input' with saved settings to start from a script.")
     except launch_config.LaunchConfigError as error:
         parser.error(str(error))
@@ -1956,27 +1965,14 @@ def main(argv=None):
         from .local_credentials import load_local_credentials
         local_api = f"{'https' if args.https else 'http'}://localhost:{args.port}/api/v1"
         load_local_credentials(repo_path, local_api, explicit_url=True, for_server=True)
+    if args.dev and (args.demo or not _is_loopback_host(args.host)):
+        parser.error("Development servers require a private loopback address and normal mode")
+    if args.demo and (args.serve_git or args.perf is not None):
+        parser.error("Git serving and performance recording are unavailable in demo mode")
+    if args.demo and args.https and not args.tls_cert:
+        parser.error("For a read-only HTTPS demo, provide --tls-cert and --tls-key or terminate TLS at a reverse proxy")
     if args.demo:
         os.environ["THE_LAB_DEMO"] = "1"
-
-    if args.perf is not None:
-        perf_path = Path(args.perf).resolve() if args.perf else (repo_path / ".the_lab" / "api_perf.csv")
-        perf_path.parent.mkdir(parents=True, exist_ok=True)
-        os.environ["THE_LAB_PERF_LOG"] = str(perf_path)
-
-    ssl_kwargs = {}
-    redirect_url = None
-    if args.https:
-        cert_file, key_file = _ensure_self_signed_cert(repo_path)
-        ssl_kwargs = {"ssl_certfile": cert_file, "ssl_keyfile": key_file}
-        scheme = "https"
-        # Plain-HTTP → HTTPS redirect on a sibling port (default: <port>+1).
-        redirect_port = args.http_redirect_port if args.http_redirect_port is not None else args.port + 1
-        if redirect_port and redirect_port != args.port:
-            if _start_http_redirect(args.host, redirect_port, args.port):
-                redirect_url = f"http://{args.host}:{redirect_port}"
-    else:
-        scheme = "http"
 
     # Announce auth status so operators know whether the UI is open.
     _auth_user = os.environ.get("THE_LAB_USER", "").strip()
@@ -1993,25 +1989,52 @@ def main(argv=None):
     if args.serve_git:
         os.environ["THE_LAB_SERVE_GIT"] = "1"
 
-    # Fail closed: never expose an unauthenticated server beyond loopback unless
-    # the operator says so in as many words. Refusing to start is deliberately
-    # louder than a warning nobody reads in a scrollback buffer.
-    if not _is_loopback_host(args.host) and not _auth_on and not args.insecure_public:
-        print(
-            f"\n[auth] refusing to bind {args.host} with no authentication.\n"
-            "  This server runs agent-submitted shell scripts and can reach your\n"
-            "  git repo and any configured Slurm cluster. Unauthenticated on a\n"
-            "  non-loopback address means anyone who can route to this port can\n"
-            "  do all of that.\n\n"
-            "  Pick one:\n"
-            "    THE_LAB_USER=<user> THE_LAB_PASSWORD=<pass> the-lab .   # add auth\n"
-            "    the-lab .                                              # loopback only\n"
-            "    the-lab . --host " + args.host + " --insecure-public    # trusted private net\n",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    if not _is_loopback_host(args.host) and not _auth_on:
-        ui.notice(f"{args.host} is exposed without authentication (--insecure-public)", tone="warning")
+    if bool(_auth_user) != bool(_auth_pass):
+        parser.error("Set both THE_LAB_USER and THE_LAB_PASSWORD to configure authentication")
+    if not _is_loopback_host(args.host) and not _auth_on and not args.demo:
+        parser.error("A public operator server requires a login. Set credentials with the-lab config "
+                     "or use --demo for the public read-only view.")
+
+    if args.perf is not None:
+        perf_path = Path(args.perf).resolve() if args.perf else (repo_path / ".the_lab" / "api_perf.csv")
+        perf_path.parent.mkdir(parents=True, exist_ok=True)
+        os.environ["THE_LAB_PERF_LOG"] = str(perf_path)
+
+    if not _is_loopback_host(args.host) and not args.tls_cert:
+        parser.error("Public binds require --tls-cert and --tls-key for a trusted public hostname. "
+                     "Alternatively bind to loopback behind a trusted HTTPS reverse proxy.")
+    if args.https_only:
+        os.environ["THE_LAB_HTTPS_ONLY"] = "1"
+    if args.hsts is not None or args.tls_cert:
+        if args.hsts is not False:
+            os.environ["THE_LAB_HSTS"] = "1"
+        else:
+            os.environ.pop("THE_LAB_HSTS", None)
+
+    ssl_kwargs = {}
+    redirect_url = None
+    if args.https:
+        if args.tls_cert:
+            import ssl
+            cert_file = str(Path(args.tls_cert).expanduser().resolve())
+            key_file = str(Path(args.tls_key).expanduser().resolve())
+            try:
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert_file, key_file)
+            except (OSError, ssl.SSLError) as error:
+                parser.error(f"Cannot load TLS certificate and key: {error}")
+        else:
+            cert_file, key_file = _ensure_self_signed_cert(repo_path)
+        ssl_kwargs = {"ssl_certfile": cert_file, "ssl_keyfile": key_file}
+        scheme = "https"
+        # Plain-HTTP → HTTPS redirect on a sibling port (default: <port>+1).
+        redirect_port = args.http_redirect_port if args.http_redirect_port is not None else args.port + 1
+        if not 0 <= redirect_port <= 65535:
+            parser.error("HTTP redirect port must be between 0 and 65535")
+        if redirect_port and redirect_port != args.port:
+            if _start_http_redirect(args.host, redirect_port, args.port):
+                redirect_url = f"http://{args.host}:{redirect_port}"
+    else:
+        scheme = "http"
 
     if not args.demo:  # demo never writes into the inspected repo
         from .local_credentials import save_local_credentials
@@ -2043,7 +2066,7 @@ def main(argv=None):
     ui.summary(f"Starting server · {repo_path.name}", rows)
 
     # Auto-build dashboard if sources changed
-    dashboard_dir = _find_dashboard_dir()
+    dashboard_dir = None if args.demo else _find_dashboard_dir()
     if dashboard_dir:
         _build_dashboard(dashboard_dir)
 

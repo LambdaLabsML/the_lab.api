@@ -43,8 +43,8 @@ with TemporaryDirectory() as tmp:
     ids = [messages.add_message(server.REPO_DIR, from_agent="sender", from_role=None,
                                 to="agent:reader", text=f"m{i}")["id"] for i in range(TOTAL)]
 
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/messages/ws?agent_id=reader&ack=1") as ws:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50001)) as client:
+        with client.websocket_connect("ws://localhost/api/v1/messages/ws?agent_id=reader&ack=1") as ws:
             frame = ws.receive_json()
         assert frame["type"] == "init", frame
         assert len(frame["messages"]) == 20, frame
@@ -56,7 +56,7 @@ with TemporaryDirectory() as tmp:
         # recent slice again, and the older (never-delivered) backlog stays
         # untouched — explicit GET still sees it.
         with client.websocket_connect(
-            f'/api/v1/messages/ws?agent_id=reader&ack=1&since={frame["cursor"]}'
+            f'ws://localhost/api/v1/messages/ws?agent_id=reader&ack=1&since={frame["cursor"]}'
         ) as ws2:
             frame2 = ws2.receive_json()
         assert frame2["messages"] == [], frame2
@@ -75,8 +75,8 @@ with TemporaryDirectory() as tmp:
     # backlog beyond it is left alone rather than claimed page-by-page.
     other_ids = [messages.add_message(server.REPO_DIR, from_agent="sender", from_role=None,
                                       to="agent:other", text=f"n{i}")["id"] for i in range(TOTAL)]
-    with TestClient(app) as client2:
-        with client2.websocket_connect("/api/v1/messages/ws?agent_id=other") as ws3:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50001)) as client2:
+        with client2.websocket_connect("ws://localhost/api/v1/messages/ws?agent_id=other") as ws3:
             frame3 = ws3.receive_json()
         assert len(frame3["messages"]) == 20, frame3
         assert frame3.get("backlog", {}).get("older_unread") == TOTAL - 20, frame3
