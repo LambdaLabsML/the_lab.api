@@ -107,6 +107,20 @@ class ChartDataConditionalGetTests(unittest.TestCase):
         self.assertEqual(full["active_count"], len(full["active_ideas"]))
         self.assertEqual(slim, {"current_branch": "main", "active_count": full["active_count"]})
 
+    def test_aggregate_computes_stats_only_for_requested_groups(self):
+        self.store.update_experiment(self.label, tags=["a", "b", "c"])
+        idea_id = self.store.get_experiment(self.label)["idea_id"]
+        second = self.store.create_experiment(idea_id, "second run")
+        self.store.update_experiment(second["label"], status="completed", tags=["b"], metrics={"score": 3})
+        with patch.object(overview, "_aggregate_metric", wraps=overview._aggregate_metric) as aggregate:
+            response = self.client.get("/api/v1/leaderboard/aggregate", params={"metric": "score", "top": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["groups_total"], 3)
+        first, = response.json()["groups"]
+        self.assertEqual(first["key"], "b")
+        self.assertEqual(first["stats"]["median"], 2.0)
+        aggregate.assert_called_once()
+
     def test_unchanged_data_returns_304_and_changes_invalidate(self):
         first = self.client.get("/api/v1/chart-data")
         etag = first.headers["etag"]

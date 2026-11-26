@@ -89,12 +89,8 @@ def _build_leaderboard_response(
         })
 
     def _last_activity(idea_exps: list[dict]) -> str | None:
-        stamps = [
-            e.get("finished_at") or e.get("started_at") or e.get("created_at")
-            for e in idea_exps
-            if e.get("finished_at") or e.get("started_at") or e.get("created_at")
-        ]
-        return max(stamps) if stamps else None
+        stamps = (e.get("finished_at") or e.get("started_at") or e.get("created_at") for e in idea_exps)
+        return max((stamp for stamp in stamps if isinstance(stamp, str) and stamp), default=None)
 
     open_ideas = []
     for idea in all_ideas:
@@ -194,18 +190,18 @@ def _build_leaderboard_response(
     best_idea = None
     if by_value:
         best_exp = by_value[0]
-        idea = idea_by_id.get(best_exp["idea_id"])
-        if idea:
-            insights = [_insight_excerpt(n["text"], idea["id"]) for n in bindings.store.get_notes(idea["id"], levels={"insight"})]
+        winning_idea = idea_by_id.get(best_exp["idea_id"])
+        if winning_idea:
+            insights = [_insight_excerpt(n["text"], winning_idea["id"]) for n in bindings.store.get_notes(winning_idea["id"], levels={"insight"})]
             best_idea = {
-                "id": idea["id"],
-                "description": _description_short(idea["description"]),
-                "parent_ids": idea.get("parent_ids", []),
-                "branch": idea.get("branch"),
-                "conclusion": _description_short(idea.get("conclusion")),
+                "id": winning_idea["id"],
+                "description": _description_short(winning_idea["description"]),
+                "parent_ids": winning_idea.get("parent_ids", []),
+                "branch": winning_idea.get("branch"),
+                "conclusion": _description_short(winning_idea.get("conclusion")),
                 "best_value": _mv(best_exp),
                 "key_insights": insights[:3],
-                "branch_from_this": f"POST /ideas/new with parent_ids=[{idea['id']}]",
+                "branch_from_this": f"POST /ideas/new with parent_ids=[{winning_idea['id']}]",
             }
 
     minimize = not descending
@@ -554,39 +550,34 @@ def leaderboard_aggregate(
         raise HTTPException(400, "group_by must be 'tag' or 'idea'")
 
     tag_filter = [t.strip() for t in (tags or "").split(",") if t.strip()]
-    completed = [
-        e for e in bindings.store.list_all_experiments()
-        if e.get("status") == "completed"
-        and isinstance(resolve_metric(e.get("metrics"), metric), (int, float))
-        and (not tag_filter or all(t in (e.get("tags") or []) for t in tag_filter))
-    ]
     selection = experiment_selection(filter, where)
-    if selection is not None:
-        completed = [e for e in completed if selection(e)]
-
     groups: dict[str, list[float]] = {}
-    if group_by == "tag":
-        for e in completed:
-            for t in (e.get("tags") or []):
-                groups.setdefault(t, []).append(float(resolve_metric(e.get("metrics"), metric)))
-    else:  # idea
-        for e in completed:
-            key = f"idea/{e.get('idea_id')}"
-            groups.setdefault(key, []).append(float(resolve_metric(e.get("metrics"), metric)))
+    for exp in bindings.store.list_all_experiments():
+        if exp.get("status") != "completed":
+            continue
+        value = resolve_metric(exp.get("metrics"), metric)
+        if not isinstance(value, (int, float)):
+            continue
+        experiment_tags = exp.get("tags") or []
+        if not all(tag in experiment_tags for tag in tag_filter) or (selection and not selection(exp)):
+            continue
+        keys = experiment_tags if group_by == "tag" else [f"idea/{exp.get('idea_id')}"]
+        for key in keys:
+            groups.setdefault(key, []).append(float(value))
 
+    largest_groups = sorted(groups.items(), key=lambda group: len(group[1]), reverse=True)[:top]
     rows = [
         {"key": k, "stats": _aggregate_metric(v)}
-        for k, v in groups.items()
+        for k, v in largest_groups
     ]
-    rows.sort(key=lambda r: r["stats"]["n"], reverse=True)
 
     return {
         "metric": metric,
         "metric_direction": metric_direction(metric),
         "group_by": group_by,
         "tags_filter": tag_filter,
-        "groups_total": len(rows),
-        "groups": rows[:top],
+        "groups_total": len(groups),
+        "groups": rows,
     }
 
 
@@ -718,8 +709,8 @@ async def wait_for_experiment(
     if experiment_id is not None:
         try:
             exp = bindings.store.resolve_experiment(str(experiment_id))
-        except ValueError as e:
-            raise HTTPException(400, str(e))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         if exp:
             resolved_exp_id = exp["id"]
         else:
@@ -1371,7 +1362,7 @@ def _build_chart_data():
     completed_exps = []
     running_progress = []
     # Build idea lookup once
-    idea_cache: dict[int, dict] = {}
+    idea_cache: dict[int, dict | None] = {}
 
     def _numeric_metrics(metrics: dict, _prefix: str = "") -> dict:
         """Flatten nested dicts with dot notation, keeping only numeric leaves.
@@ -1404,8 +1395,7 @@ def _build_chart_data():
     for exp in all_exps:
         idea_id = exp["idea_id"]
         if idea_id not in idea_cache:
-            idea = bindings.store.get_idea(idea_id)
-            idea_cache[idea_id] = idea
+            idea_cache[idea_id] = bindings.store.get_idea(idea_id)
         idea = idea_cache[idea_id]
         if not idea:
             continue
