@@ -145,6 +145,24 @@ class ApplicationServiceTests(TestCase):
         with bindings.override(store=second.store, repo_dir=second.repo_dir):
             self.assertEqual(deps.live_baselines(), {})
 
+    def test_idea_paging_restores_opt_in_compaction_without_changing_legacy_shape(self):
+        services = self.services('paging')
+        services.store.create_experiment(1, 'later', meta={'nested': [1, 2]})
+        services.store.update_experiment('1.2', status='completed', metrics={'score': 2}, finished_at='2026-02-01T00:00:00Z')
+        client = self.client(services)
+        raw = client.get('/api/v1/ideas/1/experiments').json()
+        self.assertIsInstance(raw, list)
+        self.assertEqual(raw[0]['metrics'], {'score': 1})
+        page = client.get('/api/v1/ideas/1/experiments', params={'page': 1, 'page_size': 1}).json()
+        self.assertEqual((page['total'], page['total_pages']), (2, 2))
+        self.assertEqual(page['experiments'][0]['label'], '1.2')
+        self.assertEqual(page['experiments'][0]['metrics'], {'_collapsed': True, '_keys': 1, '_via': 'GET /api/v1/experiments/1.2'})
+        clamped = client.get('/api/v1/ideas/1/experiments', params={'page': 0, 'page_size': 0}).json()
+        self.assertEqual((clamped['page'], clamped['page_size']), (1, 1))
+        self.assertEqual(client.get('/api/v1/ideas/1/experiments', params={'page': 3, 'page_size': 1}).json()['experiments'], [])
+        empty = client.get('/api/v1/ideas/999/experiments', params={'page': 1}).json()
+        self.assertEqual((empty['total'], empty['total_pages'], empty['experiments']), (0, 0, []))
+
     def test_collaboration_separates_same_name_documents_and_preserves_flush_ownership(self):
         from the_lab import collab
         self.addCleanup(collab.docs.clear)

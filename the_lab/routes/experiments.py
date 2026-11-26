@@ -103,6 +103,30 @@ def _exp_sort_key(exp: dict):
     )
 
 
+def _compact_experiment(exp: dict[str, object], ref: str) -> dict[str, object]:
+    """Preserve scalar fields; link to nested values without inlining blobs."""
+    via = f"GET /api/v1/experiments/{ref}"
+    return {
+        key: {"_collapsed": True, "_keys": len(value), "_via": via}
+        if isinstance(value, (dict, list)) else value
+        for key, value in exp.items()
+    }
+
+
+def _paginate(exps: list[dict[str, object]], page: int, page_size: int) -> dict[str, object]:
+    """Legacy opt-in idea paging clamps nonpositive values and sorts newest first."""
+    page, page_size = max(1, page), max(1, page_size)
+    ordered = sorted(exps, key=_exp_sort_key, reverse=True)
+    total = len(ordered)
+    start = (page - 1) * page_size
+    return {
+        "experiments": [_compact_experiment(exp, str(exp.get("label") or exp.get("id")))
+                        for exp in ordered[start:start + page_size]],
+        "page": page, "page_size": page_size, "total": total,
+        "total_pages": math.ceil(total / page_size) if total else 0,
+    }
+
+
 def _list_row(exp: dict, idea_cache: dict[int, dict], metric: str | None,
               tag_list: list[str]) -> dict:
     """One trimmed listing row: short idea/description, metrics, soft error."""
