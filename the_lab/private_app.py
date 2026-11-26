@@ -51,7 +51,8 @@ from .runner import ExperimentRunner
 from .stats import ApiStats
 from . import deps
 from .app_services import bind_services, bindings
-from .client_views import send_client_json
+from .client_views import client_data, redacted_excerpt, send_client_json
+from .response_views import json_bytes
 from . import jsonio
 from . import perf_log
 from . import ws as _ws_mod
@@ -576,7 +577,7 @@ def build_notifications(request) -> list[dict]:
         suggested = bindings.store.list_ideas(status="suggested")
         for idea in suggested:
             p = idea.get("priority", "normal")
-            desc = (idea.get("description") or "").split("\n")[0][:120]
+            desc = redacted_excerpt(idea.get("description") or "", 120).split("\n")[0]
             key = f"suggestion:{idea['id']}"
             all_keys.add(key)
             item = {
@@ -673,17 +674,17 @@ def build_notifications(request) -> list[dict]:
                 bindings.repo_dir, agent_id=agent_id, role=role, limit=_NOTIF_MESSAGE_LIMIT,
             )
             for idx, m in enumerate(unread):
-                origin = str(m.get("from_agent") or "system")[:64]
+                origin = redacted_excerpt(str(m.get("from_agent") or "system"), 64)
                 text = m.get("tldr") or m.get("text") or ""
                 truncated = len(text) > 60
-                snippet = text[:60].rstrip()
+                snippet = redacted_excerpt(text, 60).rstrip()
                 preview = (snippet + "…") if truncated else snippet
                 notif = {
                     "type": "message",
                     "priority": "high",
                     "message_id": m["id"],
                     "from": origin,
-                    "to": str(m.get("to") or "")[:80],
+                    "to": redacted_excerpt(str(m.get("to") or ""), 80),
                     "message": f"new message from {origin}: {preview}",
                     "action": f"GET /api/v1/messages (read full text), then POST /api/v1/messages/{m['id']}/read",
                 }
@@ -722,7 +723,11 @@ def build_notifications(request) -> list[dict]:
             ),
             "action": "POST /api/v1/agents/register",
         })
-    return notifications
+    # Notifications join HTTP bodies after route publication and also feed the
+    # dedicated endpoint and sockets. Sanitize here without mutating stored
+    # messages or changing their independent shown/delivered/read cursors.
+    safe: list[dict] = client_data(notifications)
+    return safe
 
 
 @app.middleware("http")
@@ -852,12 +857,13 @@ async def inject_notifications(request, call_next):
                         headers=dict(response.headers), media_type=response.media_type)
     data["_notifications"] = notifications
     try:
-        new_body = _json.dumps(data, allow_nan=True).encode()
+        new_body = json_bytes(data)
     except (ValueError, TypeError):
         return Response(content=body, status_code=response.status_code,
                         headers=dict(response.headers), media_type=response.media_type)
     headers = dict(response.headers)
-    headers.pop("content-length", None)
+    for header in ("content-length", "etag", "last-modified", "content-md5", "digest", "content-digest", "repr-digest"):
+        headers.pop(header, None)
     return Response(content=new_body, status_code=response.status_code,
                     headers=headers, media_type=response.media_type)
 

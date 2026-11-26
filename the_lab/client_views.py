@@ -63,6 +63,11 @@ def redact_text(value: str) -> str:
     return _URL_LOGIN.sub(r"\1[REDACTED]@", value)
 
 
+def redacted_excerpt(value: str, limit: int) -> str:
+    """Redact complete patterns before truncation can cut off their delimiters."""
+    return redact_text(value)[:limit]
+
+
 def client_data(value: Any) -> Any:
     """Copy client data, dropping credential fields recursively.
 
