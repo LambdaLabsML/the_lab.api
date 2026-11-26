@@ -82,9 +82,19 @@ async def send_client_json(websocket: WebSocket, payload: Any) -> None:
     await websocket.send_json(client_data(payload))
 
 
+class _PublishedJSONResponse(Response):
+    """Buffered JSON already sanitized and serialized by response_views.
+
+    This in-process type lets the route boundary preserve the bytes used for
+    conditional validators without another parse, recursive copy and encoding.
+    """
+
+
 def _client_result(result: Any) -> Any:
     if not isinstance(result, Response):
         return client_data(result)
+    if isinstance(result, _PublishedJSONResponse):
+        return result
     # Only buffered responses: leave streaming/file/range responses intact.
     body = getattr(result, "body", None)
     content_type = result.headers.get("content-type", "")
@@ -100,6 +110,11 @@ def _client_result(result: Any) -> Any:
     if updated != body:
         result.body = updated
         result.headers["content-length"] = str(len(updated))
+        # Validators supplied for the original bytes no longer describe this
+        # representation. conditional_json computes its validator after redaction.
+        for header in ("etag", "content-md5", "digest", "content-digest", "repr-digest"):
+            if header in result.headers:
+                del result.headers[header]
     return result
 
 
