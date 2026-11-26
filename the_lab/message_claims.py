@@ -63,10 +63,11 @@ def change_claim(repo_dir: Path, message_id: int, *, owner: str, action: str = "
                 return {"acquired": False, "changed": False, "claim": current}
         if action == "acquire" and current:
             return {"acquired": current["status"] != "completed", "changed": False, "claim": current}
-        if action != "acquire" and current is None:
-            return {"acquired": False, "changed": False, "claim": None}
-        if action == "renew" and current["status"] == "completed":
-            return {"acquired": current["status"] != "completed", "changed": False, "claim": current}
+        if action != "acquire":
+            if current is None:
+                return {"acquired": False, "changed": False, "claim": None}
+            if action == "renew" and current["status"] == "completed":
+                return {"acquired": False, "changed": False, "claim": current}
         record = current or {"message_id": message_id, "owner": owner, "claimed_at": now.isoformat()}
         record.update(status="released" if action == "release" else "completed" if action == "complete" else "active",
                       expires_at=(now + timedelta(seconds=ttl_seconds)).isoformat() if action in ("acquire", "renew") else None)

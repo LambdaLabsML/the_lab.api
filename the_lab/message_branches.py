@@ -1,8 +1,13 @@
 """Bounded presentation of explicit reply chains; no new conversation entities."""
 from __future__ import annotations
 
+from collections.abc import Callable, Collection, Sequence
+from typing import Any
 
-def contexts(window, all_messages):
+_Message = dict[str, Any]
+
+
+def contexts(window: Sequence[_Message], all_messages: Sequence[_Message]) -> dict[str, _Message]:
     by_id = {message['id']: message for message in all_messages}
     result = {}
     for message in window:
@@ -14,15 +19,19 @@ def contexts(window, all_messages):
     return result
 
 
-def page(all_messages, selected, *, limit, before_id=None, after_id=None, around_id=None,
-         parent_id=None, read_ids=(), addressed=lambda message: False):
+def page(
+    all_messages: Sequence[_Message], selected: Sequence[_Message], *, limit: int,
+    before_id: int | None = None, after_id: int | None = None, around_id: int | None = None,
+    parent_id: int | None = None, read_ids: Collection[int] = (),
+    addressed: Callable[[_Message], bool] = lambda message: False,
+) -> dict[str, Any]:
     if sum(value is not None for value in (before_id, after_id, around_id)) > 1:
         raise ValueError('Choose one reply cursor')
     rows = sorted(all_messages, key=lambda message: message['id'])
-    by_id = {message['id']: message for message in rows}
-    roots = {}
+    roots: dict[int, int] = {}
     for message in rows:
-        ident, parent = message['id'], message.get('in_reply_to') or message.get('answers')
+        ident: int = message['id']
+        parent = message.get('in_reply_to') or message.get('answers')
         # Only earlier messages in this conversation can be a parent. Imported
         # dangling links, cross-thread references and cycles remain readable.
         roots[ident] = roots.get(parent, ident) if isinstance(parent, int) and parent < ident else ident
@@ -62,11 +71,11 @@ def page(all_messages, selected, *, limit, before_id=None, after_id=None, around
     summaries = {}
     latest_rows = []
     if branch is None:
-        on_page = {message['id']: [] for message in window}
+        on_page: dict[int, list[_Message]] = {message['id']: [] for message in window}
         for message in selected:
-            root = roots[message['id']]
-            if root in on_page and message['id'] != root:
-                on_page[root].append(message)
+            root_id = roots[message['id']]
+            if root_id in on_page and message['id'] != root_id:
+                on_page[root_id].append(message)
         for root in window:
             ident = root['id']
             replies = on_page[ident]
@@ -86,4 +95,4 @@ def page(all_messages, selected, *, limit, before_id=None, after_id=None, around
         'next_before_id': window[0]['id'] if start > 0 and window else None,
         'next_after_id': window[-1]['id'] if end < total and window else None,
         'reply_groups': summaries, 'reply_contexts': contexts([*window, *latest_rows], rows), 'parent_id': branch,
-        'focus_parent_id': roots[around_id] if branch is None and around_id in roots and roots[around_id] != around_id else None}
+        'focus_parent_id': anchor if branch is None and anchor != around_id else None}
