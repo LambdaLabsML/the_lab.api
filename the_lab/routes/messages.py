@@ -74,7 +74,9 @@ def _as_user(request: Request, agent_id: str | None, as_user: str | None) -> str
     return messages_mod.human_id(as_user)
 
 
-def _message_ref(value, request=None):
+def _message_ref(value: object, request: Request | None = None) -> dict:
+    if not isinstance(value, (int, str)):
+        raise HTTPException(400, "Use a positive message ID, msg/<id>, or msg/<thread>/<id>")
     try:
         ident, thread = parse_message_id(value)
     except ValueError as error:
@@ -129,7 +131,7 @@ def _addressing(req, text, to, sender, request, *, members=None, visibility=None
         name = match[1]
         if name in identities and (not private or identities[name] in private_members):
             explicit.add(identities[name])
-    responders = None
+    responders: set[str] = set()
     if req.request:
         responders = {identity(value) for value in req.request.responders} if req.request.responders else audience | explicit
         responders.discard(sender)
@@ -144,7 +146,7 @@ def _addressing(req, text, to, sender, request, *, members=None, visibility=None
     return sorted(explicit), spec, sorted(audience)
 
 
-def _answer_claim(question, actor):
+def _answer_claim(question: dict, actor: str | None) -> str:
     if not actor or not coordination.responder_identity(question, actor):
         raise HTTPException(403, 'Only a named responder can answer this request')
     if question['request'].get('withdrawn'):
@@ -153,7 +155,7 @@ def _answer_claim(question, actor):
         scope=coordination.claim_scope(question, actor))
     if not outcome['acquired']:
         raise HTTPException(409, detail={'message': 'This answer is already owned or completed', 'claim': outcome['claim']})
-    return outcome
+    return actor
 
 
 @router.post("/api/v1/messages", status_code=201)
@@ -198,6 +200,7 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
         from_agent = from_role = messages_mod.UI_USER
     try:
         parent = None
+        answer_owner = ""
         answer = _message_ref(req.answers, request) if req.answers is not None else None
         if answer and not answer.get('request'):
             raise ValueError('answers must refer to a message with a request')
@@ -255,7 +258,7 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
         if answer:
             if not effective_text:
                 raise ValueError('An answer needs text or a summary')
-            _answer_claim(answer, from_agent)
+            answer_owner = _answer_claim(answer, from_agent)
         warnings = []
         if len((req.tldr or "").strip()) > messages_mod.TLDR_MAX_LENGTH:
             warnings.append(
@@ -276,8 +279,8 @@ def send_message(req: MessageRequest, request: Request, view: Literal["full", "a
         if answer:
             # Claims persist synchronously; their answer must reach disk first.
             messages_mod.flush()
-            message_claims.change_claim(bindings.repo_dir, answer['id'], owner=from_agent, action='complete',
-                result_message_id=msg['id'], scope=coordination.claim_scope(answer, from_agent))
+            message_claims.change_claim(bindings.repo_dir, answer['id'], owner=answer_owner, action='complete',
+                result_message_id=msg['id'], scope=coordination.claim_scope(answer, answer_owner))
             messages_mod._thread_changed(messages_mod.thread_key(answer))
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -307,7 +310,7 @@ def _message_preview(message: dict) -> dict:
             **{key: message[key] for key in ("in_reply_to", "references", "claim") if key in message}}
 
 
-def _resolve_thread_id_conflict(expected: int, given: int, *, what: str) -> int:
+def _resolve_thread_id_conflict(expected: int | None, given: int, *, what: str) -> int | None:
     """Lenient thread_id check: resolve *given* before rejecting a mismatch.
 
     Agents sometimes pass the id of a message that belongs to the right
@@ -332,7 +335,7 @@ _IDEA_MENTION = re.compile(r"\bideas?[\s/#:]*(\d+)\b(?!\.\d)", re.IGNORECASE)
 _MAX_AUTO_REFERENCES = 10
 
 
-def _merge_references(explicit: list[dict], text: str, request: Request = None) -> list[dict]:
+def _merge_references(explicit: list[dict], text: str, request: Request | None = None) -> list[dict]:
     """Explicit references plus validated mentions found in *text*, deduped."""
     out = list(explicit)
     seen = {(r["kind"], str(r.get("id", r.get("path")))) for r in out}
@@ -403,7 +406,7 @@ def _send_hints(msg: dict) -> list[str]:
     return hints
 
 
-def _validate_references(references: list[dict], request: Request = None) -> list[dict]:
+def _validate_references(references: list[dict], request: Request | None = None) -> list[dict]:
     """Validate compact handles; messages never accept uploaded/blob content."""
     out: list[dict] = []
     for ref in references:
@@ -430,15 +433,15 @@ def _validate_references(references: list[dict], request: Request = None) -> lis
                     raise ValueError('Referenced thread is unavailable')
             out.append({'kind': 'thread', 'id': ident})
         elif kind == "idea":
-            ident = ref.get("id", ref.get("idea_id"))
-            if not isinstance(ident, int) or not bindings.store.get_idea(ident):
+            idea_id = ref.get("id", ref.get("idea_id"))
+            if not isinstance(idea_id, int) or not bindings.store.get_idea(idea_id):
                 raise ValueError("referenced idea does not exist")
-            out.append({"kind": "idea", "id": ident})
+            out.append({"kind": "idea", "id": idea_id})
         elif kind == "experiment":
-            ident = ref.get("id", ref.get("experiment_id", ref.get("ref")))
-            if ident is None or not bindings.store.get_experiment(ident):
+            experiment_id = ref.get("id", ref.get("experiment_id", ref.get("ref")))
+            if experiment_id is None or not bindings.store.get_experiment(experiment_id):
                 raise ValueError("referenced experiment does not exist")
-            out.append({"kind": "experiment", "id": str(ident)})
+            out.append({"kind": "experiment", "id": str(experiment_id)})
         elif kind == "resource":
             path = ref.get("path")
             if (not isinstance(path, str) or not path or Path(path).is_absolute()
@@ -735,7 +738,7 @@ def search_messages(
     return {"results": shown, "total": total, "limit": limit, "offset": offset}
 
 
-def _with_claims(messages: list[dict], request: Request = None) -> list[dict]:
+def _with_claims(messages: list[dict], request: Request | None = None) -> list[dict]:
     return coordination.enrich(bindings.repo_dir, messages, agent=bool(request and getattr(request.state, 'agent_id', None)))
 
 
@@ -760,7 +763,7 @@ def claim_message(msg_id: str, req: MessageClaimRequest, request: Request):
     if agent_id and not agents_mod.lookup_agent(bindings.repo_dir, agent_id):
         raise HTTPException(403, "claiming requires a registered agent")
     message = _message_ref(msg_id)
-    msg_id = message['id']
+    resolved_id: int = message['id']
     if not message or not messages_mod.thread_visible(bindings.repo_dir, messages_mod.thread_key(message), agent_id=agent_id, role=role, operator=operator):
         raise HTTPException(404, "message not found")
     spec = message.get('request')
@@ -775,12 +778,12 @@ def claim_message(msg_id: str, req: MessageClaimRequest, request: Request):
         result = messages_mod.get_message(bindings.repo_dir, req.result_message_id)
         if req.action != "complete" or not result or messages_mod.thread_key(result) != messages_mod.thread_key(message) or result.get("from_agent") != actor:
             raise HTTPException(400, "result_message_id must be your answer in the same thread, used with complete")
-    outcome = message_claims.change_claim(bindings.repo_dir, msg_id, owner=actor or "user",
+    outcome = message_claims.change_claim(bindings.repo_dir, resolved_id, owner=actor or "user",
         action=req.action, ttl_seconds=req.ttl_seconds, result_message_id=req.result_message_id, operator=operator,
         scope=coordination.claim_scope(message, actor))
     if outcome["changed"]:
         from .. import ws as ws_mod
-        ws_mod.broadcaster.broadcast_soon({"type": "message_claim_changed", "message_id": msg_id,
+        ws_mod.broadcaster.broadcast_soon({"type": "message_claim_changed", "message_id": resolved_id,
             "thread_id": messages_mod.thread_key(message)})
     return outcome
 
@@ -873,14 +876,14 @@ def mark_message_read(msg_id: str, request: Request):
             400, "X-Agent-Id required so the server knows who is reading."
         )
     msg = _message_ref(msg_id)
-    msg_id = msg['id']
+    resolved_id: int = msg['id']
     if msg is None:
         raise HTTPException(404, f"message {msg_id} not found")
     _, role = _resolve_sender(request)
     if not messages_mod.can_see(msg, agent_id=agent_id, role=role):
         raise HTTPException(403, "you cannot mark a message you cannot see")
-    messages_mod.mark_read(bindings.repo_dir, msg_id, agent_id)
-    return {"status": "ok", "id": msg_id}
+    messages_mod.mark_read(bindings.repo_dir, resolved_id, agent_id)
+    return {"status": "ok", "id": resolved_id}
 
 
 @router.post("/api/v1/messages/{msg_id:path}/delivered")
@@ -890,13 +893,13 @@ def mark_message_delivered(msg_id: str, request: Request):
     if not agent_id:
         raise HTTPException(400, "X-Agent-Id required.")
     msg = _message_ref(msg_id)
-    msg_id = msg['id']
+    resolved_id: int = msg['id']
     if msg is None:
         raise HTTPException(404, f"message {msg_id} not found")
     if not messages_mod.is_for(msg, agent_id=agent_id, role=role):
         raise HTTPException(403, "you cannot acknowledge a message not addressed to you")
-    messages_mod.mark_delivered(bindings.repo_dir, msg_id, agent_id)
-    return {"status": "ok", "id": msg_id}
+    messages_mod.mark_delivered(bindings.repo_dir, resolved_id, agent_id)
+    return {"status": "ok", "id": resolved_id}
 
 
 @router.post("/api/v1/messages/read_all")
@@ -1109,6 +1112,8 @@ def _board_access(thread_id, request, *, editing=False, as_user=None):
     except KeyError:
         raise HTTPException(404, 'Thread not found') from None
     meta = messages_mod.thread_meta(bindings.repo_dir, thread_id)
+    if meta is None:
+        raise HTTPException(404, "Thread not found")
     if editing and not operator and actor not in meta.get('members', {}):
         raise HTTPException(403, 'Join the thread before editing its state')
     try:
