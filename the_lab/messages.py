@@ -50,6 +50,7 @@ import json
 import os
 import re
 import threading
+from dataclasses import dataclass
 
 from . import jsonio
 from datetime import datetime, timezone
@@ -76,7 +77,7 @@ HUMAN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 def is_human(identity: str | None) -> bool:
     """True for the catch-all ``user`` or a named ``user:<name>``."""
-    return identity == UI_USER or bool(identity) and identity.startswith(_HUMAN_PREFIX)
+    return identity == UI_USER or (identity is not None and identity.startswith(_HUMAN_PREFIX))
 
 
 def human_id(name: str) -> str:
@@ -470,7 +471,7 @@ def is_for(msg: dict, *, agent_id: str | None, role: str | None,
             return False
         meta = _threads_view(threads).get(to[len("thread:"):])
         member = ((meta or {}).get("members") or {}).get(agent_id)
-        return bool(member) and not member.get("muted")
+        return member is not None and bool(member) and not member.get("muted")
     # ``user`` is the catch-all human identity, not a registered agent — it
     # reaches every human, named or not. The explicit agent:user spelling is
     # retained as an input-compatible alias. A named ``user:<name>`` only
@@ -886,11 +887,48 @@ def thread_key(msg: dict) -> int:
     return msg.get("thread_id") or msg["id"]
 
 
+@dataclass
+class _MessageIndex:
+    """Reference-only index of the authoritative append-only message list."""
+    source: list[dict]
+    count: int
+    by_id: dict[int, dict]
+    by_thread: dict[int, list[dict]]
+
+
+_message_index: _MessageIndex | None = None
+
+
+def _index_locked(data: dict) -> _MessageIndex:
+    """Reuse grouping across reads; extend on append, rebuild on replacement.
+
+    The supported destructive operations replace the list. Message identity
+    and thread identity are immutable after append; mutable receipts and
+    content remain live through the references stored here. Call under _lock.
+    """
+    global _message_index
+    source = data["messages"]
+    index = _message_index
+    if index is None or index.source is not source or len(source) < index.count:
+        index = _MessageIndex(source, 0, {}, {})
+        _message_index = index
+    for position in range(index.count, len(source)):
+        message = source[position]
+        tid = thread_key(message)
+        index.by_id.setdefault(message.get("id"), message)
+        index.by_thread.setdefault(tid, []).append(message)
+        index.count = position + 1
+    return index
+
+
 def _find_locked(data: dict, msg_id: int) -> dict | None:
-    for m in data["messages"]:
-        if m.get("id") == msg_id:
-            return m
-    return None
+    try:
+        return _index_locked(data).by_id.get(msg_id)
+    except (KeyError, TypeError):
+        # Old/imported archives can contain an unrelated missing or malformed
+        # ID. Standalone lookup historically ignored those rows; preserve
+        # that behavior even when the archive cannot be grouped for threads.
+        return next((message for message in data["messages"] if message.get("id") == msg_id), None)
 
 
 def _preview(msg: dict, n: int = 160) -> str:
@@ -940,7 +978,7 @@ def _thread_meta_locked(data: dict, thread_id: int, *, persist: bool = False) ->
     root = _find_locked(data, thread_id)
     if root is None:
         return None
-    meta = _derive_thread(root, [m for m in data["messages"] if thread_key(m) == thread_id])
+    meta = _derive_thread(root, _index_locked(data).by_thread.get(thread_id, []))
     if persist:
         data["threads"][str(thread_id)] = meta
     return meta
@@ -1163,11 +1201,8 @@ def list_threads(
     """
     with _lock:
         data = _read(repo_dir)
-        msgs = list(data["messages"])
+        groups = {tid: list(group) for tid, group in _index_locked(data).by_thread.items()}
         threads = {k: v for k, v in data["threads"].items()}
-    groups: dict[int, list[dict]] = {}
-    for m in msgs:
-        groups.setdefault(thread_key(m), []).append(m)
     terms = [t for t in (q or "").lower().split() if t]
     out = []
     for tid, group in groups.items():
@@ -1371,7 +1406,7 @@ def dashboard_inbox(
         items = []
         for m in page:
             parent = by_id.get(m.get("in_reply_to"))
-            items.append({**preview(m), "read": m["id"] in read_ids,
+            items.append({**(preview(m) or {}), "read": m["id"] in read_ids,
                           "thread_title": titles.get(thread_key(m), ""),
                           "question": preview(parent) if parent and parent["id"] in mine else None})
         return {"threads": [], "replies": items, "total": total, "counts": counts,
@@ -1398,7 +1433,7 @@ def dashboard_inbox(
             "you_posted_last": last["id"] in mine,
         })
 
-        idea_ids = {}
+        idea_ids: dict[int, None] = {}
         def add_idea(ident):
             idea_ids.pop(ident, None)
             idea_ids[ident] = None
@@ -1513,8 +1548,8 @@ def get_thread(
         if not _thread_visible(meta, root, agent_id=agent_id, role=role,
                                operator=operator, threads=threads):
             raise PermissionError("this thread is private; ask a member to add you")
-        group = [m for m in data["messages"] if thread_key(m) == thread_id
-                 and (operator or can_see(m, agent_id=agent_id, role=role, threads=threads))]
+        group = [m for m in _index_locked(data).by_thread.get(thread_id, [])
+                 if operator or can_see(m, agent_id=agent_id, role=role, threads=threads)]
         members = [{"agent_id": aid, **info} for aid, info in (meta.get("members") or {}).items()]
         out = _public_meta(meta, agent_id=agent_id)
     if audience not in {"all", "me", "users"}:
