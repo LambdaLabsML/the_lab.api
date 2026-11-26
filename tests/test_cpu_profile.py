@@ -1,10 +1,8 @@
 """CPU-only fake-topology/rendering checks; no Slurm/model/API execution."""
-import copy
 import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -17,8 +15,6 @@ from the_lab.executors import cpu_topology_probe as probe
 from the_lab.executors.slurm import SlurmExecutor, is_per_attempt_file
 from the_lab.queue import _validate_executor_config
 
-ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER = ROOT/'the_lab/artifacts/model_inference/launch_qwen38_flash_sglang.sh'
 CONFIG = {'cpu_profile': 'paired_24', 'cpus_per_task': 48, 'threads_per_core': 2, 'cpu_bind': 'cores'}
 
 class CpuProfileConfigurationTests(unittest.TestCase):
@@ -136,34 +132,114 @@ class FakeTopologyTests(unittest.TestCase):
         with patch.object(sys,'argv',args),patch.object(probe,'inspect_topology',return_value=x),patch.object(probe,'run_server',return_value=x),patch.object(probe,'process_identity',return_value={}):probe.main()
         self.assertTrue(json.loads(out.read_text())['ok'])
 
-class LauncherWiringTests(unittest.TestCase):
-    def source(self):return LAUNCHER.read_text()
-    def profile_block(self):
-        s=self.source();return s[s.index('CPU_ARGS=()'):s.index('srun "${CPU_ARGS[@]}"')]
-    def test_shell_syntax(self):subprocess.run(['bash','-n',str(LAUNCHER)],check=True,capture_output=True)
-    def test_default_off_adds_no_cpu_arguments(self):
-        result=subprocess.run(['bash','-euc',self.profile_block()+'\nprintf "%s" "${CPU_ARGS[*]}"'],env={'PATH':os.environ['PATH']},capture_output=True,text=True,check=True)
-        self.assertEqual(result.stdout,'')
-    def test_profile_has_explicit_server_step_args_and_mounts(self):
-        with tempfile.TemporaryDirectory()as tmp:
-            p=Path(tmp);code=p/'probe.py';code.write_text('not executed');(p/'batch.json').write_text('{}')
-            env={**os.environ,'SLURM_JOB_ID':'123','THE_LAB_CPU_PROFILE':'paired_24','THE_LAB_CPU_PROFILE_GENERATION':'0','THE_LAB_CPU_PROFILE_JOB_ID':'123','THE_LAB_CPU_PROBE_PATH':str(code),'THE_LAB_CPU_PROBE_SHA256':hashlib.sha256(code.read_bytes()).hexdigest(),'THE_LAB_CPU_RECEIPT_DIR':str(p),'CONTAINER_ENVS':'OLD','CONTAINER_MOUNTS':'OLD'}
-            r=subprocess.run(['bash','-euc',self.profile_block()+'\nprintf "%s\\n%s" "${CPU_ARGS[*]}" "$CONTAINER_MOUNTS"'],env=env,text=True,capture_output=True,check=True)
-            self.assertIn('--cpus-per-task=48',r.stdout);self.assertIn('--threads-per-core=2',r.stdout);self.assertIn('--cpu-bind=verbose,cores',r.stdout);self.assertIn('/the_lab_cpu_probe.py:ro',r.stdout)
-    def test_missing_batch_or_unknown_profile_fails(self):
-        for profile in ('unknown','paired_24'):
-            r=subprocess.run(['bash','-euc',self.profile_block()],env={'PATH':os.environ['PATH'],'THE_LAB_CPU_PROFILE':profile},capture_output=True)
-            self.assertNotEqual(r.returncode,0)
-    def test_actual_container_command_gate_precedes_model_and_fails_closed(self):
-        # Execute only the real gate prefix with a fake python executable; no srun/model.
-        s=self.source();start=s.index("bash -lc '")+len("bash -lc '");gate=s[start:s.index('    export HF_HOME=',start)]
-        self.assertIn('--phase server',gate);self.assertIn('--batch-receipt /the_lab_cpu_receipts/batch.json',gate)
-        with tempfile.TemporaryDirectory()as tmp:
-            p=Path(tmp)/'python3';p.write_text('#!/bin/sh\nexit "${FAKE_GATE_EXIT:-0}"\n');p.chmod(0o755)
-            for code in ('0','1'):
-                env={**os.environ,'PATH':tmp+':'+os.environ['PATH'],'THE_LAB_CPU_PROFILE':'paired_24','THE_LAB_CPU_PROFILE_JOB_ID':'123','THE_LAB_CPU_PROFILE_GENERATION':'0','FAKE_GATE_EXIT':code}
-                r=subprocess.run(['bash','-c',gate+'echo AFTER_GATE'],env=env,text=True,capture_output=True)
-                self.assertEqual(r.returncode,int(code));self.assertEqual('AFTER_GATE'in r.stdout,code=='0')
+class CpuProfileSetupTests(unittest.TestCase):
+    """Exercise shipped setup shell with a controlled batch-probe executable.
+
+    Downstream model launchers are outside this package. The consumer here
+    only observes the generic environment exported by render_setup; topology
+    and host/server attestation are tested against the shipped probe below.
+    """
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.job_dir = self.root / "job with ' quotes"
+        self.job_dir.mkdir()
+        self.probe_calls = self.root / 'probe-arguments'
+        binary_dir = self.root / 'bin'
+        binary_dir.mkdir()
+        fake_python = binary_dir / 'python3'
+        fake_python.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\0" "$@" > "$PROBE_CALLS"\n'
+            'exit "${FAKE_PROBE_EXIT:-0}"\n')
+        fake_python.chmod(0o755)
+        # Do not inherit job/profile variables from the test's Slurm allocation.
+        self.env = {
+            'PATH': str(binary_dir) + os.pathsep + os.defpath,
+            'PROBE_CALLS': str(self.probe_calls),
+            'SLURM_JOB_ID': '123',
+        }
+
+    def run_setup(self, profile='paired_24', env_extra=None):
+        # A tiny downstream consumer: print only the public exported interface.
+        consumer = '''
+printf '%s\\0' "${THE_LAB_CPU_PROFILE-}" "${THE_LAB_CPU_PROBE_PATH-}" \\
+    "${THE_LAB_CPU_PROBE_SHA256-}" "${THE_LAB_CPU_RECEIPT_DIR-}" \\
+    "${THE_LAB_CPU_PROFILE_GENERATION-}" "${THE_LAB_CPU_PROFILE_JOB_ID-}"
+'''
+        return subprocess.run(
+            ['bash', '-euc', render_setup(profile, str(self.job_dir)) + consumer],
+            env={**self.env, **(env_extra or {})}, capture_output=True, text=True)
+
+    def test_setup_shell_syntax(self):
+        subprocess.run(['bash', '-n'], input=render_setup('paired_24', str(self.job_dir)),
+                       text=True, check=True, capture_output=True)
+
+    def test_default_off_does_not_stage_or_invoke_probe(self):
+        result = self.run_setup(profile=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split('\0')[:-1], [''] * 6)
+        self.assertEqual(list(self.job_dir.iterdir()), [])
+        self.assertFalse(self.probe_calls.exists())
+        wrapper = SlurmExecutor('local', {})._build_wrapper(
+            '7.1', str(self.job_dir), '/tmp/worktree', unit_kind='cpu')
+        self.assertNotIn('THE_LAB_CPU_PROFILE', wrapper)
+        self.assertNotIn('--phase batch', wrapper)
+
+    def test_setup_stages_shipped_probe_and_exports_launch_identity(self):
+        source = Path(probe.__file__).read_bytes()
+        for generation in (None, '2'):
+            with self.subTest(generation=generation):
+                result = self.run_setup(env_extra=(
+                    {} if generation is None else {'SLURM_RESTART_COUNT': generation}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                staged_probe = self.job_dir / 'cpu_profile_probe.py'
+                receipt_dir = self.job_dir / 'cpu_profile'
+                self.assertEqual(staged_probe.read_bytes(), source)
+                self.assertEqual(receipt_dir.stat().st_mode & 0o777, 0o700)
+                expected_generation = generation or '0'
+                self.assertEqual(result.stdout.split('\0')[:-1], [
+                    'paired_24', str(staged_probe), hashlib.sha256(source).hexdigest(),
+                    str(receipt_dir), expected_generation, '123'])
+                self.assertEqual(self.probe_calls.read_text().split('\0')[:-1], [
+                    str(staged_probe), '--phase', 'batch', '--job-id', '123',
+                    '--restart-count', expected_generation,
+                    '--output', str(receipt_dir / 'batch.json')])
+
+    def test_rejected_batch_probe_stops_before_consumer(self):
+        result = self.run_setup(env_extra={'FAKE_PROBE_EXIT': '23'})
+        self.assertEqual(result.returncode, 23)
+        self.assertEqual(result.stdout, '')
+        self.assertTrue(self.probe_calls.exists())
+
+    def test_missing_job_identity_stops_before_probe_and_consumer(self):
+        del self.env['SLURM_JOB_ID']
+        result = self.run_setup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('CPU profile requires a Slurm job', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertFalse(self.probe_calls.exists())
+
+    def test_symlink_receipt_directory_is_rejected_before_writes(self):
+        destination = self.root / 'outside-job'
+        destination.mkdir()
+        (self.job_dir / 'cpu_profile').symlink_to(destination, target_is_directory=True)
+        result = self.run_setup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(list(destination.iterdir()), [])
+        self.assertFalse((self.job_dir / 'cpu_profile_probe.py').exists())
+        self.assertFalse(self.probe_calls.exists())
+
+    def test_generic_wrapper_checks_cpu_profile_before_runtime_and_experiment(self):
+        wrapper = SlurmExecutor('local', {
+            **CONFIG, 'base_venv_path': '/shared/venv',
+        })._build_wrapper('7.1', '/tmp/jobs/7.1', '/tmp/worktree', unit_kind='cpu')
+        self.assertNotIn('#SBATCH --gres=gpu:', wrapper)
+        self.assertLess(wrapper.index('--phase batch'), wrapper.index('python3 -m venv'))
+        self.assertLess(wrapper.index('--phase batch'), wrapper.index('bash "/tmp/jobs/7.1/script.sh"'))
 
 class HandshakeTests(FakeTopologyTests):
     def challenge(self):
