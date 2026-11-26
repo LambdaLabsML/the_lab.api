@@ -4,12 +4,21 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+import threading
+from collections import deque
 from contextvars import ContextVar
+from pathlib import Path
+from typing import TypedDict
 
 from .sandbox import save_runtime_info
 from . import cli_output as ui
 from .local_access import is_loopback_host as _is_loopback_host
+
+
+class _TLSOptions(TypedDict, total=False):
+    ssl_certfile: str
+    ssl_keyfile: str
+
 
 # ---------------------------------------------------------------------------
 # Color helpers (ANSI, auto-disabled when stdout is not a TTY)
@@ -97,23 +106,23 @@ class _Spinner:
 
     def __init__(self, message: str):
         self.message = message
-        self._stop = None
-        self._thread = None
+        self._stop: threading.Event | None = None
+        self._thread: threading.Thread | None = None
 
     def __enter__(self):
-        import threading
         import time
 
         if not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
             print(f"  {self.message}", flush=True)
             return self
 
-        self._stop = threading.Event()
+        stop = threading.Event()
+        self._stop = stop
 
         def _spin():
             i = 0
             start = time.monotonic()
-            while not self._stop.is_set():
+            while not stop.is_set():
                 frame = self._FRAMES[i % len(self._FRAMES)]
                 elapsed = int(time.monotonic() - start)
                 sys.stdout.write(
@@ -121,7 +130,7 @@ class _Spinner:
                 )
                 sys.stdout.flush()
                 i += 1
-                self._stop.wait(0.08)
+                stop.wait(0.08)
             sys.stdout.write("\r\033[K")
             sys.stdout.flush()
 
@@ -132,7 +141,8 @@ class _Spinner:
     def __exit__(self, *exc):
         if self._stop is not None:
             self._stop.set()
-            self._thread.join()
+            if self._thread is not None:
+                self._thread.join()
         return False
 
 # ---------------------------------------------------------------------------
@@ -860,10 +870,9 @@ class _MessageDeduper:
     """Bounded stable-ID deduplication for replayed WS snapshots."""
 
     def __init__(self, limit: int = 2048):
-        from collections import deque
         self.limit = limit
         self._seen: set[str] = set()
-        self._order = deque()
+        self._order: deque[str] = deque()
 
     def fresh(self, messages: list) -> list:
         result = []
@@ -1243,7 +1252,7 @@ def cmd_messages(argv=None):
     # sits unflushed in a pipe (the original report: a background watcher
     # saw zero output for 30 minutes because of exactly this).
     try:
-        sys.stdout.reconfigure(line_buffering=True)
+        getattr(sys.stdout, "reconfigure")(line_buffering=True)
     except (AttributeError, ValueError, OSError):
         pass
 
@@ -1303,7 +1312,7 @@ def cmd_messages(argv=None):
 
     def _advance_cursor(messages) -> None:
         nonlocal cursor
-        ids = [m.get("id") for m in messages if isinstance(m, dict) and isinstance(m.get("id"), int)]
+        ids = [mid for m in messages if isinstance(m, dict) and isinstance(mid := m.get("id"), int)]
         if not ids:
             return
         cursor = max([cursor or 0, *ids])
@@ -1341,7 +1350,7 @@ def cmd_messages(argv=None):
         def _path_qs() -> str:
             # Rebuilt on every (re)connect attempt so a cursor learned from an
             # earlier frame is carried into the next handshake's ?since=.
-            qs = {}
+            qs: dict[str, str | int] = {}
             if agent_id:
                 qs["agent_id"] = agent_id
             if not args.peek:
@@ -1560,7 +1569,7 @@ def _cmd_messages_poll(args, api_base, _ssl_ctx, agent_id, headers, *, deduper=N
                 unread = [m for m in msgs if not m.get("read_by")]
             first_fetch = False
 
-            notifs = []
+            notifs: list[dict] = []
             if args.notifications:
                 try:
                     ndata = _get(f"{api_base}/notifications")
@@ -1746,7 +1755,7 @@ def cmd_fetch_dashboard(argv: list[str]) -> None:
                              "tagged release, which excludes prereleases)")
     repo_option = parser.add_argument("--github-repo", "--repo", dest="repo", default=_RELEASE_REPO,
                         help=f"GitHub source (default: {_RELEASE_REPO})")
-    repo_option.hidden_aliases = {"--repo"}
+    setattr(repo_option, "hidden_aliases", {"--repo"})
     args = parser.parse_args(argv)
 
     print(f"\n{_bold('The Lab')} -- fetch dashboard\n")
@@ -2011,7 +2020,7 @@ def main(argv=None):
         else:
             os.environ.pop("THE_LAB_HSTS", None)
 
-    ssl_kwargs = {}
+    ssl_kwargs: _TLSOptions = {}
     redirect_url = None
     if args.https:
         if args.tls_cert:

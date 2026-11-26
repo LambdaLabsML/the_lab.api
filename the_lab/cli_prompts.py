@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import NoReturn
+from types import ModuleType
 
 # Python's input() only enables terminal line editing after readline is loaded.
 # Otherwise Backspace depends on the terminal's single configured erase byte,
@@ -19,7 +21,7 @@ def interactive(no_input=False):
     return not no_input and sys.stdin.isatty() and sys.stderr.isatty()
 
 
-def cancel():
+def cancel() -> NoReturn:
     print("\nCancelled.", file=sys.stderr)
     raise SystemExit(130)
 
@@ -33,16 +35,18 @@ def _require_terminal():
 def choose(message, choices, *, default=None, search=False):
     """Choices are (title, value) pairs. Values never depend on display text."""
     _require_terminal()
+    questionary_module: ModuleType | None
     try:
         import questionary
+        questionary_module = questionary
     except ImportError:
-        questionary = None
+        questionary_module = None
     try:
-        if questionary is not None and os.environ.get("TERM") != "dumb":
+        if questionary_module is not None and os.environ.get("TERM") != "dumb":
             from prompt_toolkit.output import create_output
             from prompt_toolkit.styles import Style
             from .cli_output import color_enabled
-            options = [questionary.Choice(title, value=value) for title, value in choices]
+            options = [questionary_module.Choice(title, value=value) for title, value in choices]
             accent = "fg:ansicyan" if color_enabled(sys.stderr) else ""
             kwargs = {"default": default, "output": create_output(stdout=sys.stderr),
                       "style": Style.from_dict({"qmark": accent, "question": "bold", "answer": "",
@@ -50,7 +54,7 @@ def choose(message, choices, *, default=None, search=False):
                           "instruction": "", "text": ""})}
             if search:
                 kwargs.update(use_search_filter=True, use_jk_keys=False)
-            value = questionary.select(message, options, **kwargs).unsafe_ask()
+            value = questionary_module.select(message, options, **kwargs).unsafe_ask()
             if value is None:
                 cancel()
             return value

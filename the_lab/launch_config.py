@@ -9,9 +9,17 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
 from . import jsonio
+
+
+class LaunchSettings(TypedDict):
+    version: int
+    connection: dict[str, Any]
+    agent: dict[str, Any]
+    server: dict[str, Any]
 
 
 class LaunchConfigError(ValueError):
@@ -143,15 +151,15 @@ def layers(repo: Path, *, include_project=True):
     return result
 
 
-def merged(repo: Path) -> dict:
-    result = {"version": 1, "connection": {}, "agent": {}, "server": {}}
+def merged(repo: Path) -> LaunchSettings:
+    result: LaunchSettings = {"version": 1, "connection": {}, "agent": {}, "server": {}}
     for _, layer in layers(repo):
-        for section in ("connection", "agent", "server"):
+        for section, target in (("connection", result["connection"]), ("agent", result["agent"]), ("server", result["server"])):
             values = layer.get(section, {})
             if section == "agent" and "models" in values:
-                result[section]["models"] = {**result[section].get("models", {}), **values["models"]}
+                target["models"] = {**target.get("models", {}), **values["models"]}
                 values = {k: v for k, v in values.items() if k != "models"}
-            result[section].update(values)
+            target.update(values)
     return result
 
 
@@ -253,7 +261,7 @@ def user_defaults():
 def api_base(args, repo: Path | None) -> str:
     """Resolve connection components for agents, messages, wait and launch UI."""
     runtime = runtime_defaults(repo) if repo else {}
-    config = merged(repo) if repo else {}
+    config = merged(repo) if repo else {"version": 1, "connection": {}, "agent": {}, "server": {}}
     sources = getattr(args, "_launch_sources", {})
     url = getattr(args, "url", None)
     url_source = sources.get("url", "flag" if url else "default")

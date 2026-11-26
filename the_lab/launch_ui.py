@@ -142,7 +142,7 @@ def _prepare_agent(args, repo, parser, argv, *, sessions, resolve_session):
     if guided and not selector and not native_resume and args.command != "new":
         while True:
             rows = sessions(limit=12)
-            choices = [("Start a new agent", "new")]
+            choices: list[tuple[str, str | int]] = [("Start a new agent", "new")]
             choices += [(f"Resume {r['agent_id']} · {r['provider']} · {r.get('role') or 'default'} · {r.get('age', '')}"
                          + (" · already running" if r.get("running") else ""), i) for i, r in enumerate(rows) if not r.get("running")]
             action = prompts.choose("Choose an agent", choices + [("Settings", "settings"), ("Exit", "exit")], default="new", search=True)
@@ -191,6 +191,9 @@ def _prepare_agent(args, repo, parser, argv, *, sessions, resolve_session):
                 if value == prompts.BACK:
                     return prompts.BACK
                 row = rows[value]
+        if row is None:
+            parser.error("No resumable session was selected.")
+            return False
         if row.get("running"):
             parser.error("That agent already has a running process. Select another session.")
         owner = row.get("lab")

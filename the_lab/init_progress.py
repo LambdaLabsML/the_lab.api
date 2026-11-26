@@ -86,10 +86,10 @@ class LiveTail:
     def __init__(self, label, *, stream=None, lines=6):
         self.stream = stream if stream is not None else sys.stderr
         self.label = label
-        self.lines = deque(maxlen=lines)
+        self.lines: deque[str] = deque(maxlen=lines)
         self.pending = ""
         self.started = time.monotonic()
-        self.last_draw = 0
+        self.last_draw = 0.0
         self.drawn = 0
         self.line_open = False
         self.terminal = self.stream.isatty() and os.environ.get("TERM") != "dumb"
@@ -129,7 +129,7 @@ class LiveTail:
             return
         self.last_draw = now
         size = shutil.get_terminal_size((80, 24))
-        count = min(self.lines.maxlen, max(1, size.lines - 3))
+        count = min(self.lines.maxlen or len(self.lines), max(1, size.lines - 3))
         rows = list(self.lines) + ([self.pending] if self.pending else [])
         rows = rows[-count:]
         header = f"{self.label} · {final or 'working (Ctrl-C to cancel)'} · {int(now - self.started)}s"
@@ -176,6 +176,8 @@ def run_agent(command, repo, label):
     process = subprocess.Popen(command, cwd=repo, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                start_new_session=True)
+    output = process.stdout
+    assert output is not None  # Popen was configured with stdout=PIPE.
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     pending = ""
     oversized = False
@@ -199,7 +201,7 @@ def run_agent(command, repo, label):
 
     try:
         with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(output, selectors.EVENT_READ)
             while True:
                 display.render()
                 ready = selector.select(.1)
@@ -207,7 +209,7 @@ def run_agent(command, repo, label):
                     if process.poll() is not None:
                         break
                     continue
-                chunk = os.read(process.stdout.fileno(), 65536)
+                chunk = os.read(output.fileno(), 65536)
                 if not chunk:
                     break
                 consume(decoder.decode(chunk))
@@ -228,4 +230,4 @@ def run_agent(command, repo, label):
         display.render(final="cancelled")
         raise
     finally:
-        process.stdout.close()
+        output.close()
