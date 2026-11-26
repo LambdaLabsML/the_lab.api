@@ -1,5 +1,6 @@
 """Bounded experiment browsing, traversal boundaries, and local secret isolation."""
 from contextlib import ExitStack
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -54,3 +55,43 @@ class ExperimentFileTests(TestCase):
                 self.assertEqual(response.status_code,403,(route,path))
         for path in ('.env','.the_lab/env','.the_lab/experiments/1/1/credentials.txt'):
             self.assertEqual(self.client.get(f'/api/v1/files/{path}').status_code,403)
+
+    def test_cutoff_omits_url_userinfo_in_text_and_json_values(self):
+        marker = 'synthetic-preview-value'
+        url = 'https://preview-user:' + marker + 'x' * 512_000 + '@example.invalid/result'
+        for name, source, prefix in (
+            ('partial.txt', 'Results\n' + url, 'Results\n'),
+            ('partial.json', json.dumps({'note': url}), '{"note": "'),
+        ):
+            with self.subTest(name=name):
+                (self.folder / name).write_text(source, encoding='utf-8')
+                response = self.client.get('/api/v1/experiments/1.1/file-preview', params={'path': name})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'text': prefix, 'truncated': True})
+                self.assertNotIn(marker, response.json()['text'])
+
+    def test_cutoff_omits_unfinished_multiline_credential_values(self):
+        for assignment in ('password=', 'api_key: ', '--access-token '):
+            for quote in ('"', "'"):
+                with self.subTest(assignment=assignment, quote=quote):
+                    source = 'Results\n' + assignment + quote + 'synthetic-first-line\n' + 'x' * 512_000 + quote
+                    (self.folder / 'partial.txt').write_text(source, encoding='utf-8')
+                    result = self.client.get('/api/v1/experiments/1.1/file-preview?path=partial.txt').json()
+                    self.assertEqual(result, {'text': 'Results\n', 'truncated': True})
+
+    def test_complete_and_contained_values_keep_existing_redaction(self):
+        source = 'Results\npassword="synthetic-first-line\nsynthetic-second-line"\nhttps://preview-user:synthetic-password@example.invalid/result\ntoken_count=42\n'
+        safe = 'Results\npassword="[REDACTED]"\nhttps://[REDACTED]@example.invalid/result\ntoken_count=42\n'
+        for padding in ('', 'x' * 512_000):
+            with self.subTest(truncated=bool(padding)):
+                (self.folder / 'contained.txt').write_text(source + padding, encoding='utf-8')
+                result = self.client.get('/api/v1/experiments/1.1/file-preview?path=contained.txt').json()
+                self.assertEqual(result, {'text': safe + padding[:512_000 - len(source)], 'truncated': bool(padding)})
+
+    def test_same_size_ordinary_multiline_and_utf8_previews_keep_byte_limit(self):
+        for source in ('Results\ntoken_count=42\n' + 'x' * 600_000, 'x' * 511_999 + 'é' + 'x' * 88_000):
+            with self.subTest(prefix=source[:24]):
+                raw = source.encode('utf-8')
+                (self.folder / 'ordinary.txt').write_bytes(raw)
+                result = self.client.get('/api/v1/experiments/1.1/file-preview?path=ordinary.txt').json()
+                self.assertEqual(result, {'text': raw[:512_000].decode('utf-8', errors='replace'), 'truncated': True})

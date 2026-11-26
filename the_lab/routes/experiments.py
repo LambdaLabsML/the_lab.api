@@ -14,7 +14,7 @@ import mimetypes
 
 import math
 
-from ..client_views import ClientViewRoute, client_data, redact_text, redacted_excerpt, is_credential_key, json_file_contains_credentials
+from ..client_views import ClientViewRoute, client_data, redact_text, redacted_excerpt, redacted_file_preview, is_credential_key, json_file_contains_credentials
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -1086,7 +1086,9 @@ def preview_experiment_file(exp_ref: str, path: str):
     limit = 512_000
     with target.open("rb") as stream:
         content = stream.read(limit + 1)
-    return {"text": content[:limit].decode("utf-8", errors="replace"), "truncated": len(content) > limit}
+    truncated = len(content) > limit
+    text = content[:limit].decode("utf-8", errors="replace")
+    return {"text": redacted_file_preview(text, truncated=truncated), "truncated": truncated}
 
 
 @router.get("/artifacts", include_in_schema=False)

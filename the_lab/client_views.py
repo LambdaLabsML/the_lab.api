@@ -80,6 +80,35 @@ def redacted_excerpt(value: str, limit: int) -> str:
     return redact_text(value)[:limit]
 
 
+_QUOTED_VALUE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.DOTALL)
+_OPEN_URL_AUTHORITY = re.compile(r"https?://[^\s/@]*\Z", re.IGNORECASE)
+
+
+def redacted_file_preview(value: str, *, truncated: bool) -> str:
+    """Omit ambiguous credential spans at a bounded file read's cutoff.
+
+    A missing closing quote or URL ``@`` may be beyond the bytes we read.
+    Keep the preceding text instead of treating that cutoff as source EOF.
+    Complete sources and fully contained values use the usual redaction.
+    """
+    if truncated and _has_redaction_marker(value):
+        end = len(value)
+        for pattern in (_ASSIGNMENT, _CLI):
+            for match in pattern.finditer(value):
+                start = match.start() + len(match.group("prefix"))
+                if (is_credential_key(match.group("key"))
+                        and value[start:start + 1] in {'"', "'"}
+                        and _QUOTED_VALUE.match(value, start) is None):
+                    end = min(end, match.start())
+        # Even an ordinary-looking final host may become userinfo if an @
+        # follows the read boundary; a complete URL token is unaffected.
+        url = _OPEN_URL_AUTHORITY.search(value)
+        if url is not None:
+            end = min(end, url.start())
+        value = value[:end]
+    return redact_text(value)
+
+
 def client_data(value: Any) -> Any:
     """Copy client data, dropping credential fields recursively.
 
