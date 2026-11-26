@@ -359,7 +359,7 @@ export function DagView() {
       if (!laneDirectAct[li] || act > laneDirectAct[li]) laneDirectAct[li] = act;
     }
     const laneFullAct: Record<number, string> = {};
-    function computeLaneFullAct(li: number): string {
+    const computeLaneFullAct = (li: number): string => {
       if (laneFullAct[li] !== undefined) return laneFullAct[li];
       let best = laneDirectAct[li] || "";
       const ch = layout.laneChildren[li];
@@ -371,7 +371,7 @@ export function DagView() {
       }
       laneFullAct[li] = best;
       return best;
-    }
+    };
     for (let li = 0; li < layout.lanes.length; li++) computeLaneFullAct(li);
 
     // Compute per-lane "worst" status (for sorting: concluded=0, active=1, abandoned=2)
@@ -724,7 +724,7 @@ export function DagView() {
       return ancestors;
     }
 
-    function applyHighlight(ideaId: number | null) {
+    const applyHighlight = (ideaId: number | null) => {
       const ancestors = ideaId ? getAncestors(ideaId) : null;
       // Highlight/dim stations
       container.querySelectorAll(".subway-station").forEach((el) => {
@@ -769,7 +769,7 @@ export function DagView() {
           (el as SVGElement).style.opacity = ancestors[id] ? "1" : "0.15";
         });
       }
-    }
+    };
 
     // --- Attach hover and click handlers to stations AND dots ---
     // Hover both (a) drives the existing ancestor/edge highlight via

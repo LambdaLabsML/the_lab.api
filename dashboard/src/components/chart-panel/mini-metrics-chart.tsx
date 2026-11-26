@@ -269,7 +269,7 @@ export function MiniMetricsChart({
   impOnly: boolean;
   colorMode: string;
   tags: string[];
-  tagMode: string;
+  tagMode: "or" | "and";
   reversed: boolean;
   mean: boolean;
   logScale?: boolean;

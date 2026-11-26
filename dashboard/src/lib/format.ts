@@ -19,7 +19,7 @@ export function escapeHtml(s: string): string {
 }
 
 /** Format an ISO timestamp for display. Returns '--' when missing. */
-export function formatTime(iso: string): string {
+export function formatTime(iso: string | null | undefined): string {
   if (!iso) return '--';
   try {
     return new Date(iso).toLocaleString();

@@ -3,6 +3,7 @@ import { inSelection, selectionLabels } from "../../state/filters";
 import { registerExperimentSurface } from "../experiment-actions";
 import { useRef, useEffect, useMemo, useState } from "preact/hooks";
 import { Chart } from "chart.js/auto";
+import type { ChartEvent, ChartType, PointStyle } from "chart.js";
 import { allExperiments, allIdeas, currentLayout, highlightedIdea, cloneChartPanel, updatePanelTitle, runningProgress } from "../../state/signals";
 import { chartNavClick } from "../../lib/hooks";
 import { IconButton, experimentTipContent } from "../ui";
@@ -25,6 +26,8 @@ function tickLabel(value: number | string, _i: number, ticks: { value: number }[
 }
 import type { Experiment, IdeaNode, SubwayLayout } from "../../lib/types";
 
+type ScatterExperiment = Experiment & { _meanCount?: number };
+
 /**
  * Aggregate experiments by idea mean for scatter: returns one synthetic
  * experiment per idea with mean values for BOTH x and y metrics.
@@ -33,7 +36,7 @@ function aggregateScatterByIdeaMean(
   experiments: Experiment[],
   xKey: string,
   yKey: string,
-): Experiment[] {
+): ScatterExperiment[] {
   const groups: Record<number, { exps: Experiment[]; sumX: number; sumY: number; count: number }> = {};
   for (const e of experiments) {
     if (e._running) continue;
@@ -47,7 +50,7 @@ function aggregateScatterByIdeaMean(
     groups[e.idea_id].count += 1;
   }
 
-  const result: Experiment[] = [];
+  const result: ScatterExperiment[] = [];
   for (const ideaId of Object.keys(groups).map(Number).sort((a, b) => a - b)) {
     const g = groups[ideaId];
     if (g.count === 0) continue;
@@ -62,7 +65,7 @@ function aggregateScatterByIdeaMean(
       description: `idea/${ideaId} mean (${g.count} exp${g.count > 1 ? "s" : ""})`,
       _ideaMean: true,
       _meanCount: g.count,
-    } as Experiment);
+    });
   }
   return result;
 }
@@ -123,17 +126,28 @@ function runningRing(pct: number | undefined): HTMLCanvasElement {
 }
 
 /** Resolve once for hover, click and the hold menu, including visible rings. */
-function pointAt(chart: Chart, event: any) {
-  const hit = chart.getElementsAtEventForMode(event, "nearest", { intersect: false }, false)[0];
+function pointAt<TType extends ChartType>(chart: Chart<TType>, event: ChartEvent | MouseEvent, experiments: readonly ScatterExperiment[]) {
+  const native = "native" in event ? event.native : event;
+  if (!native) return null;
+  const hit = chart.getElementsAtEventForMode(native, "nearest", { intersect: false }, false)[0];
   if (!hit) return null;
   const box = chart.canvas.getBoundingClientRect(), point = hit.element;
-  const native = event.native ?? event;
   const px = box.left + point.x * box.width / chart.width;
   const py = box.top + point.y * box.height / chart.height;
-  if (Math.hypot(native.clientX - px, native.clientY - py) > POINT_HIT_RADIUS) return null;
-  const dataset = chart.data.datasets[hit.datasetIndex] as any;
-  const d = dataset._expData?.[hit.index];
-  return d ? { d, rect: new DOMRect(px - 5, py - 5, 10, 10), x: dataset.data[hit.index]?.x ?? null, y: dataset.data[hit.index]?.y ?? null } : null;
+  // Chart.js normalizes mouse and touch positions to canvas coordinates.
+  const clientX = "native" in event
+    ? event.x == null ? null : box.left + event.x * box.width / chart.width
+    : event.clientX;
+  const clientY = "native" in event
+    ? event.y == null ? null : box.top + event.y * box.height / chart.height
+    : event.clientY;
+  if (clientX == null || clientY == null || Math.hypot(clientX - px, clientY - py) > POINT_HIT_RADIUS) return null;
+  const dataset = chart.data.datasets[hit.datasetIndex];
+  const d = experiments[hit.index];
+  const value = dataset.data[hit.index];
+  const x = value && typeof value === "object" && "x" in value && typeof value.x === "number" ? value.x : null;
+  const y = value && typeof value === "object" && "y" in value && typeof value.y === "number" ? value.y : null;
+  return d ? { d, rect: new DOMRect(px - 5, py - 5, 10, 10), x, y } : null;
 }
 
 export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideClone = false, onAxesChange }: { instanceId?: string; initialXMetric?: string; initialYMetric?: string; hideClone?: boolean; onAxesChange?: (x: string, y: string) => void } = {}) {
@@ -148,7 +162,8 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
   });
   const hover = interaction.preview?.value ?? null;
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const chartRef = useRef<Chart | null>(null);
+  const chartRef = useRef<Chart<"scatter"> | null>(null);
+  const chartExperiments = useRef<ScatterExperiment[]>([]);
   const prevThemeRef = useRef(colorTheme.value);
   const prevFzRef = useRef(fontSize.value);
 
@@ -213,7 +228,7 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
     return registerExperimentSurface(canvas, event => {
       const chart = chartRef.current;
       if (!chart) return null;
-      const hit = pointAt(chart, event);
+      const hit = pointAt(chart, event, chartExperiments.current);
       return hit ? { ideaId: hit.d.idea_id, label: String(hit.d.label ?? hit.d.id) } : null;
     });
   }, []);
@@ -229,6 +244,7 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
   // Create or update chart
   useEffect(() => {
     if (!xMetric || !yMetric || !canvasRef.current) return;
+    const xKey = xMetric, yKey = yMetric;
 
     // Sync: update refs and destroy if needed — must run before rAF
     const themeOrSizeChanged = theme !== prevThemeRef.current || _fz !== prevFzRef.current;
@@ -244,27 +260,27 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
     if (!canvas.offsetParent || !canvas.isConnected) return;
 
     // Get experiments that have BOTH metrics
-    let filtered: Experiment[];
+    let filtered: ScatterExperiment[];
     if (mean) {
       // Filter for x metric, then aggregate both
-      const xFiltered = filterMetricExperiments(xMetric, experiments, tags, tagMode, hiddenStatuses, hideRunning);
+      const xFiltered = filterMetricExperiments(xKey, experiments, tags, tagMode, hiddenStatuses, hideRunning);
       // Further filter to only those that also have y metric
       const bothFiltered = xFiltered.filter(
-        (e) => resolveNumericValue(e, yMetric) !== undefined,
+        (e) => resolveNumericValue(e, yKey) !== undefined,
       );
-      filtered = aggregateScatterByIdeaMean(bothFiltered, xMetric, yMetric);
+      filtered = aggregateScatterByIdeaMean(bothFiltered, xKey, yKey);
     } else {
       // Filter for x metric
-      const xFiltered = filterMetricExperiments(xMetric, experiments, tags, tagMode, hiddenStatuses, hideRunning);
+      const xFiltered = filterMetricExperiments(xKey, experiments, tags, tagMode, hiddenStatuses, hideRunning);
       // Further filter to only those that also have y metric
       filtered = xFiltered.filter(
-        (e) => resolveNumericValue(e, yMetric) !== undefined,
+        (e) => resolveNumericValue(e, yKey) !== undefined,
       );
     }
 
     // Color computation
     const metricFiltered = filterMetricExperiments(
-      (isClone ? yMetric : selectedMetric.value || yMetric), experiments, tags, tagMode, hiddenStatuses, hideRunning,
+      (isClone ? yKey : selectedMetric.value || yKey), experiments, tags, tagMode, hiddenStatuses, hideRunning,
     );
     const ideaColorMap: Record<number, string> = {};
     let colorIdx = 0;
@@ -275,15 +291,16 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
       }
     }
 
-    function getColor(exp: Experiment): string {
-      const colorMetric = selectedMetric.value || yMetric;
-      const c = resolveColor(_colorForExp(exp, colorMetric, mode, layout, ideas, metricFiltered));
+    const getColor = (exp: Experiment): string => {
+      const colorMetric = selectedMetric.value || yKey;
+      const color = _colorForExp(exp, colorMetric, mode, layout, ideas, metricFiltered);
+      const c = color ? resolveColor(color) : undefined;
       return c || ideaColorMap[exp.idea_id] || "#8b949e";
-    }
+    };
 
     const scatterData = filtered.map((e) => ({
-      x: resolveNumericValue(e, xMetric) ?? 0,
-      y: resolveNumericValue(e, yMetric) ?? 0,
+      x: resolveNumericValue(e, xKey) ?? 0,
+      y: resolveNumericValue(e, yKey) ?? 0,
     }));
     const bgColors = filtered.map((e) => (e._running ? "transparent" : getColor(e)));
     const borderColors = filtered.map((e) => getColor(e));
@@ -292,26 +309,26 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
     const borderWidths = filtered.map((e) => (e._running ? 1.5 : 1));
     // Running: a yellow progress cake (pct_complete), like the metrics chart.
     const progress = runningProgress.value;
-    const styles = filtered.map((e) => (e._running
+    const styles: PointStyle[] = filtered.map((e) => (e._running
       ? runningRing(progress[String(e.label ?? e.id)])
-      : "circle") as any);
+      : "circle"));
 
     const xBounds = clip ? computeBounds(scatterData.map((d) => d.x)) : {};
     const yBounds = clip ? computeBounds(scatterData.map((d) => d.y)) : {};
 
+    chartExperiments.current = filtered;
     if (chartRef.current) {
-      const ds = chartRef.current.data.datasets[0] as any;
+      const ds = chartRef.current.data.datasets[0];
       ds.data = scatterData;
       ds.pointBackgroundColor = bgColors;
       ds.pointBorderColor = borderColors;
       ds.pointRadius = radii;
       ds.pointBorderWidth = borderWidths;
       ds.pointStyle = styles;
-      ds._expData = filtered;
       const xScale = chartRef.current.options.scales!.x!;
       const yScale = chartRef.current.options.scales!.y!;
-      xScale.title = { display: true, text: fmtMetricName(xMetric), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } };
-      yScale.title = { display: true, text: fmtMetricName(yMetric), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } };
+      xScale.title = { display: true, text: fmtMetricName(xKey), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } };
+      yScale.title = { display: true, text: fmtMetricName(yKey), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } };
       xScale.min = xBounds.min;
       xScale.max = xBounds.max;
       yScale.min = yBounds.min;
@@ -321,12 +338,12 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
       return;
     }
 
-    chartRef.current = new Chart(canvas, {
+    chartRef.current = new Chart<"scatter">(canvas, {
       type: "scatter",
       data: {
         datasets: [
           {
-            label: `${xMetric} vs ${yMetric}`,
+            label: `${xKey} vs ${yKey}`,
             data: scatterData,
             pointBackgroundColor: bgColors,
             pointBorderColor: borderColors,
@@ -334,8 +351,7 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
             pointBorderWidth: borderWidths,
             pointStyle: styles,
             pointHoverRadius: 5,
-            _expData: filtered,
-          } as any,
+          },
         ],
       },
       options: {
@@ -343,27 +359,27 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
         maintainAspectRatio: false,
         animation: { duration: 400 },
         onClick(event, _elements, chart) {
-          const hit = pointAt(chart, event);
+          const hit = pointAt(chart, event, chartExperiments.current);
           if (hit) chartNavClick([{ raw: hit.d }]);
         },
         scales: {
           x: {
             ...xBounds,
-            title: { display: true, text: fmtMetricName(xMetric), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } },
+            title: { display: true, text: fmtMetricName(xKey), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } },
             ticks: { color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") }, callback: tickLabel },
             grid: { color: getCssVar("--border-soft") },
             border: { color: getCssVar("--border-soft") },
           },
           y: {
             ...yBounds,
-            title: { display: true, text: fmtMetricName(yMetric), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } },
+            title: { display: true, text: fmtMetricName(yKey), color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") } },
             ticks: { color: getCssVar("--text-faint"), font: { size: getCssVarPx("--text-xs") }, callback: tickLabel },
             grid: { color: getCssVar("--border-soft") },
             border: { color: getCssVar("--border-soft") },
           },
         },
         onHover(event, _elements, chart) {
-          const hit = pointAt(chart, event);
+          const hit = pointAt(chart, event, chartExperiments.current);
           if (hit) interaction.show(hit, hit.rect); else interaction.clear();
           chart.canvas.style.cursor = hit ? "pointer" : "";
         },
@@ -382,16 +398,15 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const ds = chart.data.datasets[0] as any;
-    const expData = ds._expData as any[];
-    if (!expData) return;
+    const ds = chart.data.datasets[0];
+    const expData = chartExperiments.current;
 
     if (highlighted !== null) {
-      ds.pointRadius = expData.map((e: any) => (e.idea_id === highlighted ? 6 : 2.4));
-      ds.pointBorderWidth = expData.map((e: any) => (e.idea_id === highlighted ? 1.5 : 1));
+      ds.pointRadius = expData.map((e) => (e.idea_id === highlighted ? 6 : 2.4));
+      ds.pointBorderWidth = expData.map((e) => (e.idea_id === highlighted ? 1.5 : 1));
     } else {
-      ds.pointRadius = expData.map((e: any) => (e._running ? 3.5 : 2.4));
-      ds.pointBorderWidth = expData.map((e: any) => (e._running ? 1.5 : 1));
+      ds.pointRadius = expData.map((e) => (e._running ? 3.5 : 2.4));
+      ds.pointBorderWidth = expData.map((e) => (e._running ? 1.5 : 1));
     }
     chart.update("none");
   }, [highlighted]);

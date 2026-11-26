@@ -155,11 +155,11 @@ export function DetailPanel({ embedded = false, focused = false }: { embedded?: 
     const seq = ++fetchRef.current;
     setLoading(true);
 
-    function fetchData() {
+    const fetchData = () => {
       getIdea(ideaId, true)
         .then((data) => { if (fetchRef.current === seq) { setIdea(data); setLoading(false); } })
         .catch(() => { if (fetchRef.current === seq) { setIdea(null); setLoading(false); } });
-    }
+    };
 
     fetchData();
     // Push-driven: refetch when anything about THIS idea changes; keep a

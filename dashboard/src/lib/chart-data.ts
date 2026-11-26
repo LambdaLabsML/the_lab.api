@@ -3,7 +3,7 @@
 // (_buildChartData, line ~1636).  Pure function — no DOM access.
 // ------------------------------------------------------------
 
-import type { Experiment, IdeaNode, SubwayLayout } from './types';
+import type { ChartDataResult, Experiment, IdeaNode, SubwayLayout } from './types';
 export type { ChartDataResult } from './types';
 import { IDEA_PALETTE, _colorForExp, isLowerBetter } from './colors';
 import { resolveColor } from './css-vars';
