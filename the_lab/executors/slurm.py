@@ -72,7 +72,8 @@ class UncertainCommandCompletion(RuntimeError):
     """The caller cannot prove that a child/remote writer has stopped."""
 
 
-_HELD_LIFECYCLES = ContextVar("slurm_git_lifecycles", default=frozenset())
+_HELD_LIFECYCLES: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
+    "slurm_git_lifecycles", default=frozenset())
 
 # Files in a job root that belong to ONE attempt: archived into attempts/<n>/
 # when a native Slurm restart begins, and evicted from local result copies
@@ -326,7 +327,7 @@ class SlurmExecutor:
         self._ssh_plain(
             f"if [ ! -e {q_path} ]; then git init --bare {q_path} -q; fi; "
             f"test \"$(git -C {q_path} rev-parse --is-bare-repository)\" = true")
-        self._resolved_bare_path: str = abs_path  # type: ignore[attr-defined]
+        self._resolved_bare_path: str = abs_path
         return abs_path
 
     @_serialized_git_lifecycle
@@ -748,8 +749,8 @@ if [ $_PREEMPTED -eq 0 ]; then
         local deadline=$(( $(date +%s) + timeout ))
         local prev="" cur
         while [ "$(date +%s)" -lt "$deadline" ]; do
-            cur=$(find "$dir" -maxdepth 1 \( -name "*.gif" -o -name "*.json" \) \\
-                  -exec stat -c '%n:%s' {{}} \; 2>/dev/null | sort | tr '\n' '|')
+            cur=$(find "$dir" -maxdepth 1 \\( -name "*.gif" -o -name "*.json" \\) \\
+                  -exec stat -c '%n:%s' {{}} \\; 2>/dev/null | sort | tr '\n' '|')
             if [ -n "$cur" ] && [ "$cur" = "$prev" ]; then
                 break
             fi
@@ -829,21 +830,20 @@ exit $_EXIT
         self._stage_experiment_snapshot(remote_job_dir, experiment_record)
 
         # 2. Git: push branch and create per-job worktree
-        use_worktree = bool(local_repo_dir and git_branch and git_commit)
         abs_bare_path = None
         requires_preamble = False
         source_guard = ""
-        if use_worktree:
+        if local_repo_dir and git_branch and git_commit:
             abs_bare_path = self.ensure_bare_repo()
-            self.push_branch(local_repo_dir, git_branch)           # type: ignore[arg-type]
-            self.create_worktree(abs_bare_path, worktree_dir, git_commit) # type: ignore[arg-type]
+            self.push_branch(local_repo_dir, git_branch)
+            self.create_worktree(abs_bare_path, worktree_dir, git_commit)
             # Copy the script into the worktree's experiment path so it exists
             # alongside the repo code (mirroring the local runner's layout).
             local_script_path = Path(local_script_path)
             rel_script = local_script_path.relative_to(
-                local_repo_dir                                       # type: ignore[arg-type]
+                local_repo_dir
             ) if local_script_path.is_relative_to(
-                local_repo_dir                                       # type: ignore[arg-type]
+                local_repo_dir
             ) else local_script_path
             remote_script_in_wt = f"{worktree_dir}/{rel_script}"
             self._ssh_plain(f"mkdir -p $(dirname {remote_script_in_wt})")
@@ -1052,11 +1052,11 @@ exit $_EXIT
         # Prune links to per-attempt files the wrapper archived away on
         # restart (moved into attempts/<n>/), so a previous attempt's
         # chat_history / stage_timing never looks live.
-        for entry in list(destination.iterdir()):
-            if entry.name in self._LINK_SKIP or entry.name in current_names:
+        for local_entry in list(destination.iterdir()):
+            if local_entry.name in self._LINK_SKIP or local_entry.name in current_names:
                 continue
-            if entry.is_symlink() and is_per_attempt_file(entry.name):
-                entry.unlink()
+            if local_entry.is_symlink() and is_per_attempt_file(local_entry.name):
+                local_entry.unlink()
         marker = job_dir / ".the_lab_generation"
         try:
             text = marker.read_text().strip()

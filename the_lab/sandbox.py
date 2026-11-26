@@ -211,9 +211,7 @@ def _missing_binary_help(missing: list[str]) -> dict:
         for name in missing
     ]
     # Deduplicate while preserving order — distinct binaries can share a package.
-    seen: set[str] = set()
-    packages = [r["package"] for r in requirements
-                if not (r["package"] in seen or seen.add(r["package"]))]
+    packages = list(dict.fromkeys(r["package"] for r in requirements))
     install_command = (
         _INSTALL_COMMANDS[family].format(pkgs=" ".join(packages)) if family
         else f"install these packages with your system package manager: {' '.join(packages)}"
@@ -806,13 +804,14 @@ def sandbox_capabilities() -> dict:
     # The raw stderr alone ("bwrap: No permissions to creating new namespace")
     # tells people nothing about what to change.
     result["reason"] = "probe_failed"
-    result["summary"] = (
+    summary = (
         "All sandbox programs are installed, but this machine would not let them "
         "start an isolated namespace."
     )
+    result["summary"] = summary
     result["details"] = "\n\n".join(
         part for part in (
-            result["summary"],
+            summary,
             f"The runtime reported:\n  {probe_output}" if probe_output else "",
             _PROBE_FAILURE_HINT,
         ) if part

@@ -75,6 +75,7 @@ def _parse_proxy_request(data: bytes) -> dict | None:
         return None
     method, target, version = parts
     method = method.upper()
+    host: str | None
     if method == "CONNECT":
         host, port = _split_authority(target, 443)
         return {

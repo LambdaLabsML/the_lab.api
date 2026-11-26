@@ -9,6 +9,7 @@ import tempfile
 import time
 import hashlib
 import math
+from typing import Any
 
 PROFILE = 'paired_24'
 
@@ -160,7 +161,7 @@ def main() -> None:
     parser.add_argument('--nonce')
     parser.add_argument('--launcher-pid', type=int)
     args = parser.parse_args()
-    observed = {}
+    observed: dict[str, Any] = {}
     try:
         if args.restart_count < 0:
             raise ValueError('nonnegative restart count required')
@@ -185,10 +186,12 @@ def main() -> None:
             receipt = observed
         else:
             # Preserve raw namespace/process observations even when geometry rejects.
-            observed = {'identity': process_identity(os.getpid()), 'raw_cgroup': Path('/proc/self/cgroup').read_text(),
+            raw_cgroup = Path('/proc/self/cgroup').read_text()
+            raw_affinity = sorted(os.sched_getaffinity(0))
+            observed = {'identity': process_identity(os.getpid()), 'raw_cgroup': raw_cgroup,
                         'cgroup_namespace': Path('/proc/self/ns/cgroup').readlink().as_posix(),
-                        'raw_affinity': sorted(os.sched_getaffinity(0))}
-            observed.update(inspect_topology(set(observed['raw_affinity']), Path('/sys/devices/system/cpu'), observed['raw_cgroup'], args.job_id, require_job=args.phase=='batch'))
+                        'raw_affinity': raw_affinity}
+            observed.update(inspect_topology(set(raw_affinity), Path('/sys/devices/system/cpu'), raw_cgroup, args.job_id, require_job=args.phase=='batch'))
             observed['restart_count'] = args.restart_count
             receipt = run_server(args, observed) if args.phase == 'server' else observed
         receipt.update(phase=args.phase, ok=True)

@@ -200,7 +200,7 @@ class ExperimentRunner:
         # otherwise an old generation can write its just-pulled output after a
         # replacement generation has begun.
         self._label_locks: dict[str, asyncio.Lock] = {}
-        self._git_lock = None  # initialized as asyncio.Lock in reattach_running
+        self._git_lock: asyncio.Lock | None = None  # initialized in reattach_running
         self._worktree_dir = store.repo_dir / ".the_lab" / "worktrees"
         self._worktree_dir.mkdir(parents=True, exist_ok=True)
 
@@ -283,12 +283,12 @@ class ExperimentRunner:
         """Pull only while this monitor still owns the Slurm generation."""
         async with self.label_lock(label):
             before = self._store.get_experiment(exp_id)
-            if not self._slurm_owner(before, job_id, generation) or before.get("status") != "running":
+            if not before or not self._slurm_owner(before, job_id, generation) or before.get("status") != "running":
                 return None
             pulled_generation = await asyncio.get_running_loop().run_in_executor(
                 None, lambda: executor.pull_results(label, local_exp_dir))
             after = self._store.get_experiment(exp_id)
-            if not self._slurm_owner(after, job_id, generation) or after.get("status") != "running":
+            if not after or not self._slurm_owner(after, job_id, generation) or after.get("status") != "running":
                 return None
             try:
                 return int(pulled_generation) if pulled_generation is not None else generation
@@ -318,7 +318,7 @@ class ExperimentRunner:
             return None
         metrics, _ = _metrics_from_result(result)
         exp = self._store.get_experiment(exp_id)
-        if (not self._slurm_owner(exp, job_id, generation)
+        if (not exp or not self._slurm_owner(exp, job_id, generation)
                 or exp.get("status") not in ("running", "failed")):
             return None
         # Do not import result metadata here: a failed process must not alter
@@ -474,6 +474,8 @@ class ExperimentRunner:
         """Tick on a configurable interval (or when woken) and dispatch
         queued experiments onto free resources.
         """
+        wake = self._scheduler_wake
+        assert wake is not None, "reattach_running must initialize the scheduler"
         while True:
             try:
                 resources, qc = load_config(self._store.repo_dir)
@@ -485,10 +487,10 @@ class ExperimentRunner:
                 print(f"[the-lab] scheduler error: {e}")
                 interval = 5.0
             try:
-                await asyncio.wait_for(self._scheduler_wake.wait(), timeout=interval)
+                await asyncio.wait_for(wake.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
-            self._scheduler_wake.clear()
+            wake.clear()
 
     async def _dispatch_once(self, resources: list) -> None:
         """One scheduler pass: walk queued experiments and start what fits."""
@@ -820,10 +822,11 @@ class ExperimentRunner:
 
         loop = asyncio.get_running_loop()
 
+        commit_description = exp.get("description", "")
+        commit_label = exp.get("label", str(exp_id))
+
         def _auto_commit_sync():
-            desc = exp.get("description", "")
-            lbl = exp.get("label", str(exp_id))
-            auto_commit(cwd=self._store.repo_dir, message=f"exp {lbl}: {desc}")
+            auto_commit(cwd=self._store.repo_dir, message=f"exp {commit_label}: {commit_description}")
 
         try:
             # Git subprocesses block — run off-loop so a slow NFS index scan
@@ -1511,7 +1514,10 @@ class ExperimentRunner:
                     print(f"[the-lab] accounting for job {job_id} failed: {e}")
                     poll_interval = 15
                     continue
-                evidence_text = str((evidence or {}).get("state") or "").upper()
+                if evidence is None:
+                    poll_interval = 15
+                    continue
+                evidence_text = str(evidence.get("state") or "").upper()
                 evidence_state = (evidence_text.split()[0].split("+")[0]
                                   if evidence_text else "")
                 if not evidence_state:
@@ -2039,13 +2045,13 @@ class ExperimentRunner:
             # It also silently never reported "cancelled", which the scan below
             # omits while startup marks it seen.
             if experiment_id is not None:
-                exp = self._store.get_experiment(experiment_id)
-                if exp and exp.get("status") in ("completed", "failed", "cancelled"):
+                named_exp = self._store.get_experiment(experiment_id)
+                if named_exp and named_exp.get("status") in ("completed", "failed", "cancelled"):
                     # Deliberately not added to _seen: this response is scoped to
                     # this caller, and claiming it would starve a global waiter.
                     return {
-                        "event": exp["status"],
-                        "experiment": exp,
+                        "event": named_exp["status"],
+                        "experiment": named_exp,
                     }
             else:
                 # Unfiltered / idea-scoped wait keeps "wake me on the next
