@@ -6,6 +6,7 @@ import os
 import re
 import threading
 from pathlib import Path
+from typing import TypedDict
 
 from ..client_views import ClientViewRoute
 
@@ -577,16 +578,41 @@ def _usage_cost(usage: dict, model: str | None) -> float:
 # seconds. Keyed by path; the value is the running totals up to ``offset``
 # (bytes, always at a line boundary). A file that shrank or was replaced
 # (inode change) is re-parsed from scratch; a grown file parses only its tail.
-_session_parse_cache: dict[str, dict] = {}
+_ClaudeSessionState = TypedDict("_ClaudeSessionState", {
+    "ino": int,
+    "offset": int,
+    "in": int,
+    "out": int,
+    "cache_read": int,
+    "cache_create": int,
+    "msgs": int,
+    "started_at": str | None,
+    "cost": float,
+    "seen": set[str],
+})
+
+
+class _ClaudeSessionSummary(TypedDict):
+    session_id: str
+    started_at: str | None
+    message_count: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    cost_usd: float
+
+
+_session_parse_cache: dict[str, _ClaudeSessionState] = {}
 _session_parse_lock = threading.Lock()
 
 
-def _parse_session_file(jsonl: Path, st: os.stat_result) -> dict:
+def _parse_session_file(jsonl: Path, st: os.stat_result) -> _ClaudeSessionState:
     key = str(jsonl)
     with _session_parse_lock:
         prev = _session_parse_cache.get(key)
     if prev is None or st.st_ino != prev["ino"] or st.st_size < prev["offset"]:
-        state = {"ino": st.st_ino, "offset": 0, "in": 0, "out": 0,
+        state: _ClaudeSessionState = {"ino": st.st_ino, "offset": 0, "in": 0, "out": 0,
                  "cache_read": 0, "cache_create": 0, "msgs": 0, "started_at": None,
                  "cost": 0.0, "seen": set()}
     elif st.st_size == prev["offset"]:
@@ -665,7 +691,7 @@ def _parse_jsonl_dir(project_dir: Path, since: float | None = None) -> dict:
     Parsing is incremental per file (see ``_parse_session_file``): repeated
     calls only read the bytes appended since the previous call.
     """
-    sessions = []
+    sessions: list[_ClaudeSessionSummary] = []
 
     files = []
     for jsonl in project_dir.glob("*.jsonl"):
