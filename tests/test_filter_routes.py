@@ -3,12 +3,14 @@ from contextlib import ExitStack
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from the_lab.app_services import bindings
+from the_lab.deps import experiment_selection
 from the_lab.routes import experiments, filters as filter_routes, overview
 from the_lab.store import Store
 
@@ -106,6 +108,39 @@ class FilterRoutesTests(unittest.TestCase):
         self.assertEqual([e["label"] for e in r.json()["experiments"]], [self.labels["short"]])
         m = self.client.get("/api/v1/filters/match", params={"where": "metric.score >= 20"}).json()
         self.assertEqual(sorted(m["labels"]), sorted([self.labels["long_a"], self.labels["long_b"]]))
+
+    def test_ordinary_filters_do_not_load_idea_ancestry(self):
+        self._create(name="complete", expr="status = completed")
+        with patch.object(self.store, "list_ideas", side_effect=AssertionError("unneeded ancestry")):
+            for params, count in [({"where": "status = completed"}, 3),
+                                  ({"filter": "complete"}, 3),
+                                  ({"filter": "complete", "where": "tag = smoke"}, 1)]:
+                response = self.client.get("/api/v1/filters/match", params=params)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.json()["labels"]), count)
+            bad = self.client.get("/api/v1/filters/check", params={"where": "status ="}).json()
+            self.assertFalse(bad["ok"])
+
+    def test_ancestry_load_is_shared_by_saved_filter_and_where(self):
+        self._create(name="base", expr=f"idea under {self.idea}")
+        self._create(name="nested", expr="@base")
+        with patch.object(self.store, "list_ideas", wraps=self.store.list_ideas) as listing:
+            response = self.client.get("/api/v1/filters/match",
+                                       params={"filter": "nested", "where": f"idea under {self.child}"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["labels"], [self.labels["long_b"]])
+        listing.assert_called_once_with()
+
+    def test_compiled_ancestry_survives_store_changes_and_binding_lifetime(self):
+        pred = experiment_selection(where=f"idea under {self.idea}")
+        old_child = self.store.get_experiment(self.labels["long_b"])
+        child = self.store.get_idea(self.child)
+        child["parent_ids"] = []
+        self.store.save_idea(child)
+        with bindings.override(store=None, repo_dir=self.repo / "different"):
+            self.assertTrue(pred(old_child))
+        fresh = experiment_selection(where=f"idea under {self.idea}")
+        self.assertFalse(fresh(old_child))
 
     def test_vocabulary_lists_keys_values_tags(self):
         self._create(name="long", expr="meta.MAX_WALL_SECONDS >= 9000")

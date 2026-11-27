@@ -1,6 +1,11 @@
 """Shared state and helper functions used by route modules."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import filters as filters_mod
+
 import json
 import os
 
@@ -593,7 +598,7 @@ WHERE_QUERY_DOC = (
 )
 
 
-def experiment_selection(filter: str | None = None, where: str | None = None):
+def experiment_selection(filter: str | None = None, where: str | None = None) -> filters_mod.Predicate | None:
     """A predicate over experiment records for the ``filter`` / ``where``
     query params, or ``None`` when neither is given (= everything).
     Raises HTTP 404 for an unknown saved filter, 400 for a bad expression."""
@@ -603,10 +608,10 @@ def experiment_selection(filter: str | None = None, where: str | None = None):
     if not (filter or "").strip() and not (where or "").strip():
         return None
     ctx = filters_mod.Context(
-        children=filters_mod.idea_children(bindings.store.list_ideas()),
+        children=lambda: filters_mod.idea_children(bindings.store.list_ideas()),
         saved=lambda ref: filters_mod.get_filter(bindings.repo_dir, ref),
     )
-    preds = []
+    preds: list[filters_mod.Predicate] = []
     try:
         if filter is not None and filter.strip():
             rec = filters_mod.get_filter(bindings.repo_dir, filter)
@@ -618,6 +623,8 @@ def experiment_selection(filter: str | None = None, where: str | None = None):
             preds.append(filters_mod.compile_expr(where, ctx))
     except filters_mod.FilterError as e:
         raise HTTPException(400, f"filter: {e}")
+    if len(preds) == 1:
+        return preds[0]
     return lambda exp: all(p(exp) for p in preds)
 
 

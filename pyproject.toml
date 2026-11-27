@@ -90,6 +90,7 @@ module = [
     "the_lab.schema_cache",
     "the_lab.public_demo",
     "the_lab.queue",
+    "the_lab.filters",
 ]
 # Spell out strict mode's per-module flags. A nested `strict = true` also
 # mutates mypy's global defaults when parsing TOML overrides.

@@ -40,7 +40,7 @@ After a successful Python 3.10 suite, CI uploads HTML and JSON in the `python-co
 
 ## Type checks
 
-Mypy checks the shipped Python modules under `the_lab`, including bodies of functions with unannotated signatures. The strict modules include the queue allocator and scheduling requirements, application services, caching, browser security, local access, client data publication and projection, JSON persistence, and the public demo. The module list and flags live in `pyproject.toml`.
+Mypy checks the shipped Python modules under `the_lab`, including bodies of functions with unannotated signatures. The experiment filter language, queue allocator, and scheduling requirements have strict checks, as do application services, caching, browser security, local access, client data publication and projection, JSON persistence, and the public demo. The module list and flags live in `pyproject.toml`.
 
 At JSON boundaries, validate incoming values before treating them as application records. Use a concrete type such as a `TypedDict` when a producer and its callers share a known schema.
 

@@ -63,7 +63,7 @@ class FilterCopy(BaseModel):
     as_user: str | None = None
 
 
-def _get_or_404(ref: str) -> dict:
+def _get_or_404(ref: str) -> filters_mod.SavedFilter:
     rec = filters_mod.get_filter(bindings.repo_dir, ref)
     if rec is None:
         raise HTTPException(404, f"no saved filter {ref!r}")

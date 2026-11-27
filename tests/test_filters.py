@@ -1,4 +1,5 @@
 """The experiment filter language and saved filters (the_lab/filters.py)."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +94,127 @@ class FilterLanguageTests(unittest.TestCase):
             sel("@a", saved)
 
 
+class FilterEdgeTests(unittest.TestCase):
+    def pred(self, expr, *, saved=None, children=None):
+        return F.compile_expr(expr, F.Context(children=children or {}, saved=lambda name: (saved or {}).get(name)))
+
+    def test_tuple_ast_and_reference_names(self):
+        node = F.parse("@first or (not @second and @first)")
+        self.assertEqual(node, ("or", ("ref", "first"), ("and", ("not", ("ref", "second")), ("ref", "first"))))
+        self.assertEqual(F.refs(node), {"first", "second"})
+        self.assertEqual(F.parse("  "), ("all",))
+
+    def test_dotted_key_precedence_and_case_fallback(self):
+        cases = [
+            ({"a.b": 1, "a": {"b": 2}}, "meta.a.b = 1", True),
+            ({"A.B": 1, "a": {"b": 2}}, "meta.a.b = 2", True),
+            ({"A.B": 1}, "meta.a.b = 1", True),
+            ({"A": {"B": 2}}, "meta.a.b = 2", True),
+            ({"a": {}, "A": {"b": 2}, "A.B": 3}, "meta.a.b missing", True),
+            ({"a": 0}, "meta.a.b missing", True),
+        ]
+        for meta, expr, expected in cases:
+            with self.subTest(meta=meta, expr=expr):
+                self.assertEqual(self.pred(expr)({"meta": meta}), expected)
+
+    def test_missing_null_and_empty_values_keep_distinct_meanings(self):
+        record = {"meta": {"null": None, "empty": "", "zero": 0, "false": False}, "description": None, "idea_id": None}
+        cases = {
+            "meta.null exists": True, "meta.null = null": True,
+            "meta.absent != null": False, "meta.absent !~ x": False,
+            "meta.absent not in [x]": True, "meta.absent in []": False,
+            "meta.empty exists": True, "meta.zero exists": True,
+            "meta.false = false": True, "description missing": True,
+            "idea exists": True, "idea = null": True,
+        }
+        for expr, expected in cases.items():
+            with self.subTest(expr=expr):
+                self.assertEqual(self.pred(expr)(record), expected)
+
+    def test_numeric_boolean_and_text_coercion(self):
+        cases = [
+            ({"x": " 02 "}, "meta.x = 2", True),
+            ({"x": "02"}, "meta.x in [1, 2]", True),
+            ({"x": "TRUE"}, "meta.x = true", True),
+            ({"x": 1}, "meta.x = true", False),
+            ({"x": False}, "meta.x = 0", True),
+            ({"x": True}, "meta.x > false", False),
+            ({"x": {"b": 2, "a": 1}}, "meta.x ~ '\"a\": 1'", True),
+            ({"x": ["AbC"]}, "meta.x ~ abc", True),
+            ({"x": "Straße"}, "meta.x ~ STRASSE", False),
+        ]
+        for meta, expr, expected in cases:
+            with self.subTest(meta=meta, expr=expr):
+                self.assertEqual(self.pred(expr)({"meta": meta}), expected)
+
+    def test_tags_use_text_membership_and_any_comparisons(self):
+        record = {"tags": [2, "smoke", "BENCH"]}
+        for expr, expected in {"tag = 2": True, "tag = bench": False,
+                               "tag in [2, bench]": True, "tag ~ bench": True,
+                               "tag !~ smoke": True, "tag != smoke": False,
+                               "tag in []": False, "tag not in []": True}.items():
+            with self.subTest(expr=expr):
+                self.assertEqual(self.pred(expr)(record), expected)
+        self.assertFalse(self.pred("tag !~ smoke")({"tags": []}))
+        self.assertTrue(self.pred("tag != smoke")({"tags": []}))
+
+    def test_label_fallback_and_exclusion_text(self):
+        ctx = F.Context({}, lambda name: None)
+        pred = F.compile_expr("label = 42", ctx)
+        self.assertTrue(pred({"id": 42}))
+        self.assertTrue(pred({"id": 42, "label": ""}))
+        self.assertFalse(F.compile_expr("", ctx, exclude=["42"])({"id": 42}))
+
+    def test_descendants_handle_cycles_diamonds_and_unknown_roots(self):
+        children = {1: [2, 3], 2: [4], 3: [4], 4: [1]}
+        pred = self.pred("idea under 1", children=children)
+        self.assertEqual([pred({"idea_id": i}) for i in range(1, 6)], [True] * 4 + [False])
+        self.assertTrue(self.pred("idea under 99", children=children)({"idea_id": 99}))
+        self.assertFalse(pred({}))
+
+    def test_lazy_ancestry_is_resolved_once_across_saved_predicates(self):
+        calls = []
+        def load_children():
+            calls.append(True)
+            return {1: [2]}
+        saved = {"child": {"id": "f1", "expr": "idea under 1"}}
+        ctx = F.Context(load_children, saved.get)
+        plain = F.compile_expr("status = completed", ctx)
+        self.assertTrue(plain({"status": "completed"}))
+        self.assertEqual(calls, [])
+        pred = F.compile_expr("@child and idea under 2", ctx)
+        self.assertEqual(calls, [True])
+        self.assertTrue(pred({"idea_id": 2}))
+        self.assertTrue(pred({"idea_id": 2}))
+        self.assertEqual(calls, [True])
+
+    def test_saved_references_are_checked_before_evaluation(self):
+        with self.assertRaisesRegex(F.FilterError, "unknown saved filter"):
+            self.pred("status = completed or @missing")
+        saved = {"a": {"id": "same", "expr": "@alias"}, "alias": {"id": "same", "expr": ""}}
+        with self.assertRaisesRegex(F.FilterError, "refers to itself"):
+            self.pred("@a", saved=saved)
+
+    def test_saved_reference_depth_boundary(self):
+        saved = {f"f{i}": {"id": str(i), "expr": f"@f{i + 1}"} for i in range(F.MAX_REF_DEPTH)}
+        saved[f"f{F.MAX_REF_DEPTH - 1}"]["expr"] = ""
+        self.assertTrue(self.pred("@f0", saved=saved)({}))
+        saved[f"f{F.MAX_REF_DEPTH - 1}"]["expr"] = f"@f{F.MAX_REF_DEPTH}"
+        saved[f"f{F.MAX_REF_DEPTH}"] = {"id": "last", "expr": ""}
+        with self.assertRaisesRegex(F.FilterError, "too deeply"):
+            self.pred("@f0", saved=saved)
+
+    def test_expression_limit_and_error_positions(self):
+        self.assertEqual(F.parse(" " * F.MAX_EXPR_LEN), ("all",))
+        with self.assertRaisesRegex(F.FilterError, "longer than"):
+            F.parse(" " * (F.MAX_EXPR_LEN + 1))
+        for expr, pos in [("status =", 8), ("tag in [a,]", 10), ("status ? x", 7), ("tag under 1", 4)]:
+            with self.subTest(expr=expr):
+                with self.assertRaises(F.FilterError) as error:
+                    F.parse(expr)
+                self.assertEqual(error.exception.pos, pos)
+
+
 class SavedFilterStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -110,6 +232,43 @@ class SavedFilterStoreTests(unittest.TestCase):
         F.update_filter(self.repo, rec["id"], archived=True)
         self.assertIsNone(F.get_filter(self.repo, "long"))
         self.assertEqual(len(F.list_filters(self.repo, include_archived=True)), 2)  # long (archived) + legacy hidden
+
+    def test_older_partial_records_and_unknown_fields_survive_updates(self):
+        path = self.repo / ".the_lab" / "filters.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"filters": [{"id": "old", "extension": {"keep": True}}]}))
+        self.assertEqual(F.get_filter(self.repo, "old"), {"id": "old", "extension": {"keep": True}})
+        updated = F.update_filter(self.repo, "old", description="updated", owner="ignored")
+        self.assertEqual(updated["extension"], {"keep": True})
+        self.assertNotIn("owner", updated)
+
+    def test_invalid_persisted_fields_are_rejected_at_the_boundary(self):
+        path = self.repo / ".the_lab" / "filters.json"
+        path.parent.mkdir()
+        for record in [{}, {"id": 1}, {"id": "f", "name": None},
+                       {"id": "f", "expr": []}, {"id": "f", "exclude": [1]},
+                       {"id": "f", "shared": "yes"}, {"id": "f", "archived": 0},
+                       {"id": "f", "copied_from": 1}]:
+            with self.subTest(record=record):
+                path.write_text(json.dumps({"filters": [record]}))
+                with self.assertRaises(ValueError):
+                    F.list_filters(self.repo)
+        for content in [[], {"filters": "wrong"}]:
+            with self.subTest(content=content):
+                path.write_text(json.dumps(content))
+                with self.assertRaises(ValueError):
+                    F.list_filters(self.repo)
+
+    def test_failed_updates_leave_the_saved_record_unchanged(self):
+        first = F.create_filter(self.repo, name="first", expr="", owner="u")
+        F.create_filter(self.repo, name="second", expr="", owner="u")
+        for changes in [{"name": "SECOND"}, {"expr": "status ="}]:
+            with self.subTest(changes=changes):
+                with self.assertRaises(F.FilterError):
+                    F.update_filter(self.repo, first["id"], **changes)
+                self.assertEqual(F.get_filter(self.repo, first["id"]), first)
+        with self.assertRaises(KeyError):
+            F.update_filter(self.repo, "missing", name="new")
 
     def test_names_are_unique_and_validated_and_expressions_checked(self):
         F.create_filter(self.repo, name="long", expr="", owner="user:david")
