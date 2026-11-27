@@ -245,6 +245,91 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual(search["threads"][0]["focus"]["id"], 2)
         self.assertEqual([t["id"] for t in self.query(aliases=["Dave"])["threads"]], [3])
 
+    def test_search_matches_original_haystack_for_all_terms_and_views(self):
+        message = {**self.msg(1, text="İstanbul ALPHA\nsecond"), "tldr": "brief KELVIN",
+                   "references": [{"kind": "artifact", "id": "results/βeta.json"}]}
+        title = "TITLE Summary"
+        for references in (False, True):
+            haystack = f"{title} {message.get('tldr') or ''} {message.get('text') or ''}"
+            if references:
+                haystack += f" {message.get('references') or ''}"
+            for query in ("alpha second", "title alpha", "summary brief", "i̇stanbul kelvin",
+                          "βeta artifact", "'kind':", "missing alpha", "ALPHA  second", ""):
+                terms = query.lower().split()
+                with self.subTest(references=references, query=query):
+                    self.assertEqual(messages._dashboard_matches(message, title, terms, references=references),
+                                     all(term in haystack.lower() for term in terms))
+
+    def test_search_terms_share_a_message_and_filter_before_cursor_paging(self):
+        rows = [self.msg(1, text="alpha", thread=1), self.msg(2, text="beta", thread=1),
+                self.msg(3, text="alpha beta", thread=3), self.msg(4, text="alpha beta", thread=4),
+                self.msg(5, text="new unrelated", thread=3)]
+        rows[1]["references"] = [{"kind": "artifact", "id": "rare/path.txt"}]
+        self.seed(rows, {str(tid): {"id": tid, "title": "plain", "members": {}} for tid in (1, 3, 4)})
+        first = self.query(view="all", q="ALPHA beta", limit=1)
+        self.assertEqual(first["total"], 2)
+        self.assertEqual(first["threads"][0]["id"], 3)
+        self.assertEqual(first["threads"][0]["focus"]["id"], 3)
+        second = self.query(view="all", q="alpha beta", before_id=first["next_before_id"], limit=1)
+        self.assertEqual([row["id"] for row in second["threads"]], [4])
+        self.assertEqual(self.query(view="all", q="rare/path")['threads'][0]['focus']['id'], 2)
+
+    def test_content_memo_reuses_bodies_but_tracks_edits_and_archive_replacement(self):
+        self.seed([self.msg(1, text="alpha idea/123")])
+        original = messages._dashboard_idea_mentions
+        with patch.object(messages, "_dashboard_idea_mentions", wraps=original) as extract:
+            first = self.query(view="all", q="alpha")
+            self.assertEqual(first['threads'][0]['idea_ids'], [123])
+            self.assertEqual(self.query(view="all", q="ALPHA"), first)
+            self.assertEqual(extract.call_count, 1)
+            messages._cache['messages'][0]['read_by'].append('agent:a')
+            self.query(view="all", q="alpha")
+            self.assertEqual(extract.call_count, 1)
+            messages._cache['messages'][0]['text'] = "alpha idea/456"
+            edited = self.query(view="all", q="alpha")
+            self.assertEqual(edited['threads'][0]['idea_ids'], [456])
+            self.assertEqual(extract.call_count, 2)
+            messages._cache['messages'][0]['tldr'] = "idea/789"
+            self.assertEqual(self.query(view="all", q="alpha")['threads'][0]['idea_ids'], [456, 789])
+            self.assertEqual(extract.call_count, 3)
+            messages._cache['messages'][0]['references'] = [{"kind": "idea", "id": "202"}]
+            messages._cache['threads']['1'] = {"id": 1, "title": "renamed", "members": {}}
+            changed = self.query(view="all", q="renamed 202")
+            self.assertEqual(changed['threads'][0]['idea_ids'], [456, 789, 202])
+            self.assertEqual(extract.call_count, 3)
+            self.seed([self.msg(1, text="alpha idea/999")])
+            self.assertEqual(self.query(view="all", q="alpha")['threads'][0]['idea_ids'], [999])
+            self.assertEqual(extract.call_count, 4)
+            messages._cache['messages'].append(self.msg(2, text="alpha idea/101"))
+            self.assertEqual([row['idea_ids'] for row in self.query(view="all", q="alpha")['threads']],
+                             [[101], [999]])
+            self.assertEqual(extract.call_count, 5)
+
+    def test_search_stops_at_newest_match_and_preserves_unread_focus(self):
+        self.seed([self.msg(1, sender="user:david", text="question"),
+                   self.msg(2, to="user:david", text="unread answer", thread=1, reply=1),
+                   self.msg(3, text="needle", thread=1)],
+                  {"1": {"id": 1, "title": "plain", "members": {}}})
+        with patch.object(messages, '_dashboard_matches', wraps=messages._dashboard_matches) as matches:
+            personal = self.query(q="needle")
+            self.assertEqual(personal['threads'][0]['focus']['id'], 2)
+            self.assertEqual([call.args[0]['id'] for call in matches.call_args_list], [3])
+        self.assertEqual(self.query(view="all", q="needle")['threads'][0]['focus']['id'], 3)
+
+    def test_warm_content_memo_preserves_viewer_state_and_redaction(self):
+        self.seed([self.msg(1, sender="user:david", text="alpha idea/123"),
+                   self.msg(2, sender="agent:a", to="user:david", text='alpha api_key="sk-secret-value"',
+                            thread=1, reply=1)])
+        self.query(view="all", q="alpha")
+        mine = self.query(view="all", q="alpha", viewer="user:david")
+        other = self.query(view="all", q="alpha", viewer="user:other")
+        self.assertEqual(mine['threads'][0]['my_message_count'], 1)
+        self.assertEqual(other['threads'][0]['my_message_count'], 0)
+        self.assertEqual(mine['threads'][0]['unread_ids'], [2])
+        self.assertEqual(other['threads'][0]['unread_ids'], [])
+        for response in (mine, other):
+            self.assertNotIn('sk-secret-value', json.dumps(response))
+
     def test_thread_cursor_does_not_repeat_a_busy_thread_or_shift_when_new_threads_arrive(self):
         rows = [self.msg(i, "user:david") for i in range(1, 8)]
         self.seed(rows)

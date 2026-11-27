@@ -51,7 +51,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import jsonio
 from .client_views import redact_text, redacted_excerpt
@@ -939,6 +939,8 @@ class _MessageIndex:
     count: int
     by_id: dict[int, dict]
     by_thread: dict[int, list[dict]]
+    dashboard_ideas: dict[int, tuple[str, str, tuple[int, ...]]] = field(default_factory=dict)
+    dashboard_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 _message_index: _MessageIndex | None = None
@@ -1374,6 +1376,35 @@ def _dashboard_idea_mentions(body: str) -> Iterator[int]:
         match = pattern.search(body, match.end())
 
 
+def _dashboard_body_ideas(message: dict, index: _MessageIndex) -> tuple[int, ...]:
+    """Reuse body references with the archive's existing index lifetime.
+
+    Keep the source strings by reference, without normalized body copies.
+    Receipt changes can reuse results; edits to either body field recompute.
+    Viewer-specific state and published/redacted content are never cached.
+    """
+    text, tldr = message.get("text") or "", message.get("tldr") or ""
+    key = id(message)
+    with index.dashboard_lock:
+        cached = index.dashboard_ideas.get(key)
+        if cached is not None and cached[0] == text and cached[1] == tldr:
+            return cached[2]
+    ideas = tuple(_dashboard_idea_mentions(f"{tldr} {text}"))
+    with index.dashboard_lock:
+        index.dashboard_ideas[key] = (text, tldr, ideas)
+    return ideas
+
+
+def _dashboard_matches(message: dict, title: str, terms: list[str], *, references: bool = False) -> bool:
+    # Lowercase the entire haystack once, including references' historical
+    # Python representation. Every term must occur in this same message.
+    body = f"{title} {message.get('tldr') or ''} {message.get('text') or ''}"
+    if references:
+        body += f" {message.get('references') or ''}"
+    body = body.lower()
+    return all(term in body for term in terms)
+
+
 def dashboard_inbox(
     repo_dir: Path, *, viewer: str | None, aliases: list[str], sent_ids: set[int],
     read_ids: set[int], saved_threads: set[int], view: str = "for_you", q: str = "",
@@ -1391,6 +1422,7 @@ def dashboard_inbox(
         data = _read(repo_dir)
         messages = list(data["messages"])
         metadata = dict(data["threads"])
+        content = _index_locked(data)
     by_id = {m["id"]: m for m in messages}
     mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids)
 
@@ -1462,17 +1494,20 @@ def dashboard_inbox(
         if sender and not any(m.get("from_agent") == sender or m.get("to") == sender
                               or m.get("to") == f"agent:{sender}" for m in group):
             continue
-        matching = group
+        focus = group[-1]
         if terms:
             # Search replies and artifacts/references as well as titles and
             # summaries, before paginating threads (never just the newest page).
             title = f"{meta.get('title') or ''} {meta.get('summary') or ''}".lower()
-            matching = [m for m in group if all(term in
-                f"{title} {m.get('tldr') or ''} {m.get('text') or ''} {m.get('references') or ''}".lower()
-                for term in terms)]
-            if not matching:
+            # Only the newest matching message becomes the focus. Walking
+            # backwards avoids searching the older bodies of busy threads.
+            matching = next((m for m in reversed(group)
+                             if _dashboard_matches(m, title, terms, references=True)), None)
+            if matching is None:
                 continue
-        focus = unread[0] if view == "for_you" else matching[-1]
+            focus = matching
+        if view == "for_you":
+            focus = unread[0]
         saved_message = by_id.get((saved_focus or {}).get(str(tid)))
         if view == "saved" and not terms and saved_message and thread_key(saved_message) == tid:
             focus = saved_message
@@ -1494,9 +1529,7 @@ def dashboard_inbox(
         if unread_only:
             personal = [m for m in personal if m["id"] not in read_ids]
         if terms:
-            personal = [m for m in personal if all(term in
-                f"{titles.get(thread_key(m), '')} {m.get('tldr') or ''} {m.get('text') or ''}".lower()
-                for term in terms)]
+            personal = [m for m in personal if _dashboard_matches(m, titles.get(thread_key(m), ''), terms)]
         personal.sort(key=lambda m: m["id"], reverse=True)
         total = len(personal)
         counts["replies"] = counts["for_you"]
@@ -1551,8 +1584,7 @@ def dashboard_inbox(
                     add_idea(int(rid))
                 elif reference.get("kind") == "experiment" and re.fullmatch(r"\d+\.\d+", rid):
                     add_idea(int(rid.split(".")[0]))
-            body = f"{message.get('tldr') or ''} {message.get('text') or ''}"
-            for ident in _dashboard_idea_mentions(body):
+            for ident in _dashboard_body_ideas(message, content):
                 add_idea(ident)
         participants = set()
         def add_participant(identity):
