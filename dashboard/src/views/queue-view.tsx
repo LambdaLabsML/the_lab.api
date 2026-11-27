@@ -3,13 +3,13 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import {
   cancelExperiment,
   deleteResource,
-  getQueue,
   pauseQueue,
   resumeQueue,
   setExperimentPriority,
   setQueueConfig,
   upsertResource,
 } from "../state/api";
+import { queueSnapshots } from "../state/queue";
 import { navigateToIdea } from "../lib/navigate";
 import { allIdeas, allExperiments, runningProgress, selectedExperiment } from "../state/signals";
 import { selectedMetric, serverDemoMode } from "../state/settings";
@@ -445,21 +445,21 @@ function QueueExperimentCard({ experiment: exp, kind, position, busy, onPriority
 }
 
 export function QueueView() {
-  const [snapshot, setSnapshot] = useState<QueueSnapshot | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const [snapshot, setSnapshot] = useState<QueueSnapshot | null>(() => queueSnapshots.current());
+  const [loaded, setLoaded] = useState(() => snapshot != null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [editingResource, setEditingResource] = useState<string | null>(null);
   const { open: showAddResource, onOpen: openAddResource, onClose: closeAddResource } = useDisclosure(false);
-  const [intervalDraft, setIntervalDraft] = useState<string>("");
+  const [intervalDraft, setIntervalDraft] = useState<string>(() => snapshot ? String(snapshot.config.dispatch_interval_s) : "");
   const [, setTick] = useState(0);
 
   const cancelledRef = useRef(false);
 
-  async function refresh(): Promise<QueueSnapshot | null> {
+  async function refresh(force = false): Promise<QueueSnapshot | null> {
     try {
-      const snap = await getQueue();
-      if (cancelledRef.current) return null;
+      const snap = await queueSnapshots.load(force);
+      if (!snap || cancelledRef.current) return null;
       setSnapshot(snap);
       setLoaded(true);
       setError(null);
@@ -480,13 +480,18 @@ export function QueueView() {
   useLiveRefresh(
     ["queue_changed", "experiment_queued", "experiment_started",
      "experiment_finished", "experiment_cancelled", "experiment_deleted"],
-    refresh, 30_000);
+    () => refresh(), 30_000);
   useEffect(() => {
     cancelledRef.current = false;
+    const unsubscribe = queueSnapshots.subscribe(snap => {
+      setSnapshot(snap); setLoaded(true); setError(null);
+      setIntervalDraft(previous => previous || String(snap.config.dispatch_interval_s));
+    });
     refresh();
     const tick = window.setInterval(() => setTick((n) => n + 1), 30000);
     return () => {
       cancelledRef.current = true;
+      unsubscribe();
       window.clearInterval(tick);
     };
   }, []);
@@ -512,7 +517,7 @@ export function QueueView() {
       } else {
         await pauseQueue();
       }
-      await refresh();
+      await refresh(true);
     });
   }
 
@@ -526,7 +531,7 @@ export function QueueView() {
     if (v === snapshot.config.dispatch_interval_s) return;
     await withBusy(async () => {
       await setQueueConfig({ dispatch_interval_s: v });
-      await refresh();
+      await refresh(true);
     });
   }
 
@@ -534,7 +539,7 @@ export function QueueView() {
     const next = (exp.priority ?? 0) + delta;
     await withBusy(async () => {
       await setExperimentPriority(exp.label, next);
-      await refresh();
+      await refresh(true);
     });
   }
 
@@ -546,7 +551,7 @@ export function QueueView() {
     if (!Number.isFinite(next)) return;
     await withBusy(async () => {
       await setExperimentPriority(exp.label, next);
-      await refresh();
+      await refresh(true);
     });
   }
 
@@ -554,7 +559,7 @@ export function QueueView() {
     if (!window.confirm(`Cancel exp/${exp.label}?`)) return;
     await withBusy(async () => {
       await cancelExperiment(exp.label);
-      await refresh();
+      await refresh(true);
     });
   }
 
@@ -562,7 +567,7 @@ export function QueueView() {
     if (!window.confirm(`Delete resource "${r.name}"?\n\nThis cannot be undone.`)) return;
     await withBusy(async () => {
       await deleteResource(r.name);
-      await refresh();
+      await refresh(true);
     });
   }
 
@@ -571,7 +576,7 @@ export function QueueView() {
       await upsertResource(body.name, body);
       if (isNew) closeAddResource();
       else setEditingResource(null);
-      await refresh();
+      await refresh(true);
     });
   }
 

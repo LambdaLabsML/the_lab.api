@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { allExperiments, allIdeas, runningProgress } from "../../state/signals";
 import { selectedMetric, showCancelled, useSetting } from "../../state/settings";
-import { getQueue } from "../../state/api";
+import { queueSnapshots } from "../../state/queue";
 import { useLiveRefresh } from "../../lib/hooks";
 import { navigateToIdea } from "../../lib/navigate";
 import { fmtScoreShort, ideaTitle } from "../../lib/format";
@@ -32,14 +32,19 @@ function relTime(iso?: string | null): string {
  *  Running rows are one line each (number, idea title, live score · %) over
  *  a thin progress bar; Recent lists the last finished runs. */
 export function ActivityShortlog() {
-  const [snapshot, setSnapshot] = useState<QueueSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<QueueSnapshot | null>(() => queueSnapshots.current());
   const [error, setError] = useState(false);
   const alive = useRef(true);
   const load = useCallback(async () => {
-    try { const next = await getQueue(); if (alive.current) { setSnapshot(next); setError(false); } }
+    try { const next = await queueSnapshots.load(); if (next && alive.current) { setSnapshot(next); setError(false); } }
     catch { if (alive.current) setError(true); }
   }, []);
-  useEffect(() => { alive.current = true; void load(); return () => { alive.current = false; }; }, []);
+  useEffect(() => {
+    alive.current = true;
+    const unsubscribe = queueSnapshots.subscribe(value => { setSnapshot(value); setError(false); });
+    void load();
+    return () => { alive.current = false; unsubscribe(); };
+  }, []);
   useLiveRefresh(["queue_changed", "experiment_started", "experiment_finished", "experiment_cancelled"], load, 30_000);
   const experiments = allExperiments.value;
   const running = snapshot?.running ?? experiments.filter(e => e._running || e.status === "running");
