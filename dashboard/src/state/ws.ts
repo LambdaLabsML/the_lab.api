@@ -98,7 +98,7 @@ const _subscribers = new Map<WsSubscriber, boolean>();
 /** Subscribe to raw stream events. Returns an unsubscribe fn.
  *
  *  By default only LIVE events are delivered: a fresh page load replays the
- *  whole event journal (tens of thousands of frames on a big lab), and
+ *  retained event ring, and
  *  subscribers that refetch on an event (queue_changed -> GET /queue,
  *  agent_changed -> GET /agents, message_received -> GET /messages, ...)
  *  would otherwise fire one request per replayed event. Pass
@@ -191,6 +191,8 @@ function applyEvent(event: WsEvent): void {
  *  so the server can replay any events we missed while disconnected. The
  *  server journal (P4) keeps seq monotonic across restarts. */
 let lastSeq = 0;
+// A known zero cursor is a valid resume point on a newly created lab.
+let hasStreamCursor = false;
 
 /** Events older than this are REPLAY (reconnect-after-sleep, fresh-load ring
  *  replay, journal catch-up), not live truth. Applying them as live patches
@@ -221,6 +223,7 @@ function noteStaleReplay(): void {
 
 function handleRawEvent(event: WsEvent): void {
   wsLastMessageAt.value = Date.now();
+  if (typeof event.seq === "number" && event.seq >= 0) hasStreamCursor = true;
   if (typeof event.seq === "number" && event.seq > lastSeq) {
     lastSeq = event.seq;
   }
@@ -394,7 +397,9 @@ async function longPollLoop(abort: AbortSignal): Promise<void> {
   while (pollActive && started && !abort.aborted) {
     try {
       const resp = await fetch(
-        `/api/v1/events?since=${lastSeq}&timeout=25`,
+        hasStreamCursor
+          ? `/api/v1/events?since=${lastSeq}&timeout=25`
+          : "/api/v1/events?recent=true&timeout=0",
         { signal: abort, headers: { "X-The-Lab-Source": "dashboard" } },
       );
       if (resp.status === 401 || resp.status === 403) {
@@ -407,7 +412,10 @@ async function longPollLoop(abort: AbortSignal): Promise<void> {
       if (!resp.ok) throw new Error(`events ${resp.status}`);
       const data = await resp.json() as { events?: WsEvent[]; seq?: number };
       for (const ev of data.events ?? []) handleRawEvent(ev);
-      if (typeof data.seq === "number" && data.seq > lastSeq) lastSeq = data.seq;
+      if (typeof data.seq === "number" && data.seq >= 0) {
+        hasStreamCursor = true;
+        if (data.seq > lastSeq) lastSeq = data.seq;
+      }
       errorStreak = 0;
       wsConnected.value = true;
       if (transportMode.value !== "ws") transportMode.value = "poll";

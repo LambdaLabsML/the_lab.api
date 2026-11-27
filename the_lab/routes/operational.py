@@ -14,11 +14,11 @@ if TYPE_CHECKING:
 
 from ..client_views import client_data, redact_text
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from .. import jsonio
-from ..response_views import conditional_json
+from ..response_views import conditional_json, json_bytes
 from ..deps import (
     bindings,
     _INTERNAL_META_KEYS,
@@ -307,6 +307,7 @@ async def get_events(
     types: str | None = Query(default=None, description="Comma-separated event types to include (e.g. experiment_finished,message_received). Others are filtered out."),
     after_seq: int | None = Query(default=None, ge=0, description="Resume cursor; takes precedence over since and Last-Event-ID."),
     tail: bool = Query(default=False, description="Start at the current event sequence, without replaying history."),
+    recent: bool = Query(default=False, description="Bootstrap a new snapshot-based client from the retained event ring instead of the journal. Resume subsequent polls with the returned seq."),
 ):
     """Drain the server event stream over plain HTTP — the WS fallback.
 
@@ -317,6 +318,10 @@ async def get_events(
 
         GET /api/v1/events?since=0            -> {"events":[...], "seq": 42, ...}
         GET /api/v1/events?since=42&timeout=25  (blocks until something new)
+
+    A new dashboard with authoritative REST snapshots can bootstrap with
+    ``recent=true&timeout=0`` for the same retained history as a fresh socket.
+    Explicit ``since=0`` / ``after_seq=0`` keep journal replay by default.
 
     Pass the returned ``seq`` as the next ``since``. ``oldest`` is the
     oldest seq still buffered — if your ``since`` is older than that, you
@@ -345,35 +350,48 @@ async def get_events(
             return evs
         return [e for e in evs if e.get("type") in type_filter]
 
-    def _envelope(events: list[dict], last_seq: int) -> dict:
+    async def _envelope(events: list[dict], last_seq: int) -> Response:
         ring = broadcaster.replay_since(0)
-        return {
-            "events": client_data(events),
-            "seq": last_seq,
-            "oldest": ring[0]["seq"] if ring else None,
-            "now": _time.time(),
-        }
+        oldest = ring[0]["seq"] if ring else None
+
+        def publish() -> Response:
+            # Explicit historical resumes can contain the entire journal.
+            # Keep redaction AND JSON encoding off the event loop, and send
+            # the encoded entity directly rather than walking it again in
+            # FastAPI's response encoder.
+            envelope = {"events": client_data(events), "seq": last_seq,
+                        "oldest": oldest, "now": _time.time()}
+            return Response(json_bytes(envelope), media_type="application/json")
+
+        return await asyncio.to_thread(publish)
 
     # Subscribe BEFORE replaying so an event landing in between reaches the
     # queue instead of falling into the gap; dedupe by seq afterwards.
     q = broadcaster.subscribe()
     try:
-        replayed = await asyncio.get_event_loop().run_in_executor(
-            None, broadcaster.replay_with_journal, since)
+        if recent:
+            # Match a fresh WebSocket's bounded bootstrap, including history
+            # used by the activity feed. Snapshot the ring and its high-water
+            # mark together, after subscribing and before yielding the loop.
+            replayed = broadcaster.replay_since(since)
+            last_seq = max(since, broadcaster.sequence)
+        else:
+            replayed = await asyncio.get_event_loop().run_in_executor(
+                None, broadcaster.replay_with_journal, since)
+            last_seq = max([since, *(e.get("seq", 0) for e in replayed)])
         events = _visible(replayed)
-        last_seq = max([since, *(e.get("seq", 0) for e in replayed)])
         if events or timeout <= 0:
-            return _envelope(events, last_seq)
+            return await _envelope(events, last_seq)
 
         deadline = asyncio.get_event_loop().time() + timeout
         while True:
             remaining = deadline - asyncio.get_event_loop().time()
             if remaining <= 0:
-                return _envelope([], last_seq)
+                return await _envelope([], last_seq)
             try:
                 ev = await asyncio.wait_for(q.get(), timeout=remaining)
             except asyncio.TimeoutError:
-                return _envelope([], last_seq)
+                return await _envelope([], last_seq)
             batch = [ev]
             while True:  # drain whatever arrived in the same burst
                 try:
@@ -383,7 +401,7 @@ async def get_events(
             fresh = _visible([e for e in batch if e.get("seq", 0) > last_seq])
             last_seq = max([last_seq, *(e.get("seq", 0) for e in batch)])
             if fresh:
-                return _envelope(fresh, last_seq)
+                return await _envelope(fresh, last_seq)
             # everything was filtered out — keep waiting for a match
     finally:
         broadcaster.unsubscribe(q)
