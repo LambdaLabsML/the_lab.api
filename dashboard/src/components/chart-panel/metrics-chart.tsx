@@ -75,23 +75,27 @@ export function MetricsChart({ instanceId, initialMetric, hideClone, onMetricCha
     if (current && allKeys.includes(current)) return;
     const alreadyPreferred = current && preferred.includes(current);
     if (alreadyPreferred) return; // already on a good metric
-    // Pick best preferred metric: prefer non-zero values AND meaningful variance (not constants)
-    const nonZeroKeys = allKeys.filter(k => {
-      const lower = isLowerBetter(k);
-      const vals = experiments
-        .filter(e => !e._running && typeof e.metrics?.[k] === "number")
-        .map(e => e.metrics![k] as number);
-      if (vals.length === 0) return false;
-      const hasNonZero = lower ? vals.some(v => v < Infinity) : vals.some(v => v > 0);
-      if (!hasNonZero) return false;
-      // Exclude constant metrics (all same value) — they're config params, not performance
-      const hasVariance = vals.some(v => v !== vals[0]);
-      return hasVariance;
-    });
-    const keyPool = nonZeroKeys.length > 0 ? nonZeroKeys : allKeys;
-    const best = preferred.find(k => keyPool.includes(k)) || preferred.find(k => allKeys.includes(k));
-    if (best && best !== current) setMetric(best);
-    else if (!current) setMetric(keyPool[0] || allKeys[0]);
+    // Try preferred metrics first. A sparse table can have hundreds of
+    // other columns that cannot affect the choice once a preferred one wins.
+    const available = preferred.filter(key => allKeys.includes(key));
+    function hasSignal(key: string): boolean {
+      let first: number | undefined;
+      let varied = false;
+      let usable = false;
+      const lower = isLowerBetter(key);
+      for (const exp of experiments) {
+        const value = exp.metrics?.[key];
+        if (exp._running || typeof value !== "number") continue;
+        first ??= value;
+        varied ||= value !== first;
+        usable ||= lower ? value < Infinity : value > 0;
+        if (varied && usable) return true;
+      }
+      return false;
+    }
+    const best = available.find(hasSignal) ?? available[0];
+    if (best) setMetric(best);
+    else if (!current) setMetric(allKeys.find(hasSignal) ?? allKeys[0]);
   }, [allKeysStr, isClone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
