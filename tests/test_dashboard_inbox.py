@@ -430,6 +430,37 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual(index.dashboard_body_bytes,
                          sum(messages._dashboard_body_size(body) for body in index.dashboard_bodies.values()))
 
+    def test_derived_title_is_cached_against_the_source_snapshot_it_uses(self):
+        root = self.msg(1, text='original title')
+        index = messages._MessageIndex([root], 0, {}, {})
+        original = messages._preview
+        def concurrent_edit(snapshot, limit):
+            root['text'] = 'replacement title'
+            return original(snapshot, limit)
+        with patch.object(messages, '_preview', side_effect=concurrent_edit):
+            self.assertEqual(messages._dashboard_title(root, index), 'original title')
+        root['text'] = 'original title'
+        self.assertEqual(messages._dashboard_title(root, index), 'original title')
+
+    def test_deferred_legacy_metadata_preserves_root_addressee_membership(self):
+        self.seed([self.msg(1, to='agent:user:david'), self.msg(2, to='user:other'),
+                   self.msg(3, to='david')])
+        mine = self.query(view='mine')
+        self.assertEqual([row['id'] for row in mine['threads']], [1])
+        self.assertEqual(mine['threads'][0]['member_count'], 2)
+        self.assertTrue(mine['threads'][0]['joined'])
+        self.assertEqual(mine['threads'][0]['visibility'], 'private')
+        raw = self.query(view='mine', viewer='david')['threads']
+        self.assertEqual([row['id'] for row in raw], [3])
+        self.assertFalse(raw[0]['joined'])
+
+    def test_legacy_members_are_derived_only_for_the_returned_page(self):
+        self.seed([self.msg(ident) for ident in range(1, 51)])
+        with patch.object(messages, '_derive_thread', wraps=messages._derive_thread) as derive:
+            result = self.query(view='all', limit=2, viewer=None)
+        self.assertEqual([row['id'] for row in result['threads']], [50, 49])
+        self.assertEqual(derive.call_count, 2)
+
     def test_concurrent_content_memos_preserve_each_viewer_and_query(self):
         self.seed([self.msg(1, text='alpha @David'), self.msg(2, text='beta @Other'),
                    self.msg(3, sender='user:david', text='alpha question'),

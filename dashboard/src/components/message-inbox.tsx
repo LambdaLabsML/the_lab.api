@@ -66,7 +66,6 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const snapshotKey = useRef("");
   const firstPages = useRef(new MessageWindowCache<DashboardInboxPage>());
   const pagesLoaded = useRef(0);
-  const initialLoad = useRef(true);
   const initialReadEffect = useRef(true);
   const view = inboxView.value;
   const filter = inboxFilter.value;
@@ -155,16 +154,12 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
       onMetadata(cached.threads);
     }
     if (list.current) list.current.scrollTop = 0;
-    // Give a newly opened Mine view a short opportunity to be changed to All
-    // before starting server work that aborting a browser fetch cannot stop.
-    const initialDelay = initialLoad.current && view === "mine" && !query ? 180 : 0;
-    initialLoad.current = false;
     // Cached pages are immediately usable, and always revalidated. Search is
     // trailing; clearing it and later view/filter changes fetch immediately.
     const debounce = !!query && query !== previousQuery.current && typingSearch.current;
     previousQuery.current = query; typingSearch.current = false;
     setLoading(true);
-    searchRefresh.current.schedule(() => { void load(false, true); }, debounce, query, initialDelay);
+    searchRefresh.current.schedule(() => { void load(false, true); }, debounce, query);
     return () => searchRefresh.current.cancel();
   }, [view, filter, query, status, sender, name, aliases, unreadOnly]);
   useEffect(() => { if (initialReadEffect.current) { initialReadEffect.current = false; return; } const timer = setTimeout(() => { void load(); }, 600); return () => clearTimeout(timer); }, [read, saved, savedFocus]);

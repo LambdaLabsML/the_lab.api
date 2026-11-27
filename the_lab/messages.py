@@ -1318,8 +1318,8 @@ def _dashboard_addressing(
     messages: list[dict], viewer: str | None, aliases: list[str], sent_ids: set[int],
     index: _MessageIndex | None = None,
 ) -> tuple[set[int], Callable[[dict], bool]]:
-    mine = {m["id"] for m in messages if m["id"] in sent_ids
-            or (viewer and m.get("from_agent") == viewer)}
+    mine = ({m["id"] for m in messages if m["id"] in sent_ids
+             or (viewer and m.get("from_agent") == viewer)} if viewer or sent_ids else set())
     names = [name.strip() for name in aliases if len(name.strip()) >= 2]
     mention = re.compile(r"(?:" + "|".join(re.escape(n) for n in names)
                          + r")(?!\w)", re.I) if names else None
@@ -1328,6 +1328,10 @@ def _dashboard_addressing(
     human_viewer = is_human(viewer)
     # Do not retain arbitrarily large caller-supplied alias collections.
     memoize_mentions = len(names) <= 8 and sum(map(len, names)) <= 64
+    if viewer is None and not mine and mention is None:
+        # No own messages, reply targets or aliases exist in this scope.
+        # Recipient and notify fields still remain live on every request.
+        return mine, lambda m: m.get("to") in recipients or None in m.get('notify', ())
 
     def addressed(m: dict) -> bool:
         if m["id"] in mine:
@@ -1486,7 +1490,9 @@ def _dashboard_title(root: dict, index: _MessageIndex) -> str:
     body = _dashboard_body(root, index)
     if body.title is not None:
         return body.title
-    title = _preview(root, TITLE_MAX_LENGTH)
+    # Associate the result with the exact fields validated above, even if an
+    # importer replaces live source text while the excerpt is being computed.
+    title = _preview({'id': root['id'], 'text': body.text, 'tldr': body.tldr}, TITLE_MAX_LENGTH)
     with index.dashboard_lock:
         if index.dashboard_bodies.get(body.key) is body and body.title is None:
             body.title = title
@@ -1604,16 +1610,21 @@ def dashboard_inbox(
         root = by_id.get(tid) or group[0]
         meta = metadata.get(str(tid))
         if not meta:
-            # Search needs every title; ordinary pages only publish a handful.
-            # Defer their safe excerpts rather than scanning unused bodies.
-            meta = _derive_thread(root, group, include_title=False)
-            if terms:
-                meta['title'] = _dashboard_title(root, content)
+            # Legacy status/summary defaults are known. Derive members and
+            # visibility only when publishing a page, and titles when searched.
+            meta = {'status': 'open', 'title': _dashboard_title(root, content) if terms else ''}
             derived_roots[tid] = root
-        own = [m for m in group if m["id"] in mine]
+        own = [m for m in group if m["id"] in mine] if mine else []
         personal = [m for m in group if addressed(m)]
-        unread = [m for m in personal if m["id"] not in read_ids]
-        is_mine = bool(own or personal or (viewer and viewer in (meta.get("members") or {})))
+        unread = [m for m in personal if m["id"] not in read_ids] if read_ids else personal
+        # Legacy membership also includes the root addressee. All posting
+        # members are already represented by `own`; raw agent names are not
+        # implicit recipients unless they use the historical agent: spelling.
+        legacy_member = (tid in derived_roots and viewer and
+                         (root.get('to') == f'agent:{viewer}' or
+                          (is_human(root.get('to')) and root.get('to') == viewer)))
+        is_mine = bool(own or personal or legacy_member or
+                       (viewer and viewer in (meta.get("members") or {})))
         is_saved = tid in saved_threads
         counts["all"] += 1
         counts["mine"] += int(is_mine)
@@ -1708,8 +1719,11 @@ def dashboard_inbox(
     for item in page:
         group = groups[item["id"]]
         meta = item.pop("_meta")
-        if not terms and item["id"] in derived_roots:
-            meta["title"] = _dashboard_title(derived_roots[item["id"]], content)
+        if item["id"] in derived_roots:
+            root = derived_roots[item['id']]
+            title = meta['title'] if terms else _dashboard_title(root, content)
+            meta = _derive_thread(root, group, include_title=False)
+            meta['title'] = title
         own, unread = item.pop("_own"), item.pop("_unread")
         focus, question, is_saved = item.pop("_focus"), item.pop("_question"), item.pop("_saved")
         last = group[-1]

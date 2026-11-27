@@ -7,9 +7,9 @@ export class SearchRefresh {
 
   get isPending() { return this.pending !== null; }
 
-  schedule(refresh: () => void, typing: boolean, query = "", initialDelay = 0) {
+  schedule(refresh: () => void, typing: boolean, query = "") {
     this.cancel();
-    let delay = initialDelay;
+    let delay = 0;
     if (typing) {
       const now = Date.now();
       const gap = this.lastTypedAt === null ? 0 : now - this.lastTypedAt;

@@ -72,15 +72,3 @@ for (const gap of [80, 200]) test(`continuous typing at ${gap}ms sends one final
   t.mock.timers.tick(500);
   assert.deepEqual(sent, [value]);
 });
-
-test('choosing All while Mine is starting cancels unused server work', t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const refresh = new SearchRefresh();
-  const sent = [];
-  refresh.schedule(() => sent.push('mine'), false, '', 180);
-  assert.equal(refresh.isPending, true);
-  t.mock.timers.tick(80);
-  refresh.schedule(() => sent.push('all'), false);
-  t.mock.timers.tick(1000);
-  assert.deepEqual(sent, ['all']);
-});
