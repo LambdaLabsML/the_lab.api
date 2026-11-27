@@ -959,6 +959,7 @@ class _MessageIndex:
     dashboard_bodies: OrderedDict[int, _DashboardBody] = field(default_factory=OrderedDict)
     dashboard_body_bytes: int = 0
     dashboard_groups: dict[int, tuple[dict, ...]] = field(default_factory=dict)
+    dashboard_narrowing: tuple[tuple[str, ...], tuple[str, ...], bool] | None = None
     dashboard_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -1478,6 +1479,19 @@ def _dashboard_body(message: dict, index: _MessageIndex) -> _DashboardBody:
         return body
 
 
+def _dashboard_narrows(index: _MessageIndex, old: tuple[str, ...], new: tuple[str, ...]) -> bool:
+    """Share the pure query relationship across bodies, retaining one pair."""
+    previous = index.dashboard_narrowing
+    if previous is not None and previous[0] == old and previous[1] == new:
+        return previous[2]
+    result = len(old) <= 8 and len(new) <= 8 and all(any(term in value for value in new) for term in old)
+    # Source signatures cap each query at 2048 characters. No body content,
+    # identity or message search result lives here. Replacements are independent.
+    if len(old) <= 8 and len(new) <= 8:
+        index.dashboard_narrowing = (old, new, result)
+    return result
+
+
 def _dashboard_matches(message: dict, title: str, terms: list[str], *, references: bool = False,
                        index: _MessageIndex | None = None) -> bool:
     cached = signature = None
@@ -1493,9 +1507,8 @@ def _dashboard_matches(message: dict, title: str, terms: list[str], *, reference
             if previous is not None and previous[0] == signature:
                 return previous[1]
             if (previous is not None and not previous[1]
-                    and previous[0][0] == title and previous[0][2:] == signature[2:]
-                    and len(terms) <= 8 and len(previous[0][1]) <= 8
-                    and all(any(old in new for new in terms) for old in previous[0][1])):
+                    and previous[0][0] == title and previous[0][2] == references and previous[0][3] == refs
+                    and _dashboard_narrows(index, previous[0][1], signature[1])):
                 # Typing usually narrows the last query. A body that lacked
                 # an earlier required term also lacks its longer replacement.
                 # Retain no normalized archive copy or additional query list.
