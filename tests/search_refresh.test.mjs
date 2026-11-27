@@ -32,3 +32,16 @@ test('paste and navigation replace pending typing with one immediate request', t
   t.mock.timers.tick(1000);
   assert.deepEqual(sent, ['paste', 'navigation']);
 });
+
+test('typing eventually refreshes once without an explicit commit', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const refresh = new SearchRefresh();
+  let requests = 0;
+  refresh.schedule(() => requests++, true);
+  t.mock.timers.tick(249);
+  assert.equal(requests, 0);
+  t.mock.timers.tick(1);
+  refresh.flush();
+  t.mock.timers.tick(1000);
+  assert.equal(requests, 1);
+});

@@ -1322,15 +1322,18 @@ def _dashboard_addressing(
     mention = re.compile(r"(?:" + "|".join(re.escape(n) for n in names)
                          + r")(?!\w)", re.I) if names else None
     alias_key = tuple(names)
+    recipients = {UI_USER, f"agent:{UI_USER}", viewer} - {None}
+    human_viewer = is_human(viewer)
     # Do not retain arbitrarily large caller-supplied alias collections.
     memoize_mentions = len(names) <= 8 and sum(map(len, names)) <= 64
 
     def addressed(m: dict) -> bool:
         if m["id"] in mine:
             return False
-        if viewer in m.get('notify', []) or (is_human(viewer) and UI_USER in m.get('notify', [])):
+        notified = m.get('notify', ())
+        if viewer in notified or (human_viewer and UI_USER in notified):
             return True
-        if m.get("to") in {UI_USER, f"agent:{UI_USER}", viewer} - {None}:
+        if m.get("to") in recipients:
             return True
         if m.get("in_reply_to") in mine:
             return True
@@ -1478,6 +1481,7 @@ def _dashboard_body(message: dict, index: _MessageIndex) -> _DashboardBody:
 def _dashboard_matches(message: dict, title: str, terms: list[str], *, references: bool = False,
                        index: _MessageIndex | None = None) -> bool:
     cached = signature = None
+    result = None
     if index is not None:
         refs = str(message.get('references') or '') if references else ''
         # One search result per message, shared across viewers. Keep original
@@ -1488,13 +1492,22 @@ def _dashboard_matches(message: dict, title: str, terms: list[str], *, reference
             previous = cached.match
             if previous is not None and previous[0] == signature:
                 return previous[1]
+            if (previous is not None and not previous[1]
+                    and previous[0][0] == title and previous[0][2:] == signature[2:]
+                    and len(terms) <= 8 and len(previous[0][1]) <= 8
+                    and all(any(old in new for new in terms) for old in previous[0][1])):
+                # Typing usually narrows the last query. A body that lacked
+                # an earlier required term also lacks its longer replacement.
+                # Retain no normalized archive copy or additional query list.
+                result = False
     # Lowercase the entire haystack once, including references' historical
     # Python representation. Every term must occur in this same message.
-    body = f"{title} {message.get('tldr') or ''} {message.get('text') or ''}"
-    if references:
-        body += f" {refs if index is not None else message.get('references') or ''}"
-    body = body.lower()
-    result = all(term in body for term in terms)
+    if result is None:
+        body = f"{title} {message.get('tldr') or ''} {message.get('text') or ''}"
+        if references:
+            body += f" {refs if index is not None else message.get('references') or ''}"
+        body = body.lower()
+        result = all(term in body for term in terms)
     if cached is not None and signature is not None and index is not None:
         size = 256 + sys.getsizeof(title) + sys.getsizeof(signature[1]) + sum(map(sys.getsizeof, terms)) + sys.getsizeof(refs)
         with index.dashboard_lock:

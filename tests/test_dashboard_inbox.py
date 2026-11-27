@@ -375,6 +375,26 @@ class DashboardInboxTests(unittest.TestCase):
             self.assertEqual(index.dashboard_body_bytes, 0)
             self.assertEqual(len(index.dashboard_bodies), 0)
 
+    def test_narrowing_search_memo_preserves_new_terms_and_live_content(self):
+        row = {**self.msg(1, text='Alpha cove İstanbul'), 'references': [{'kind': 'idea', 'id': 42}]}
+        index = messages._MessageIndex([row], 0, {}, {})
+        # Negative results may be reused as typing narrows a query. Reordered,
+        # broader and unrelated queries must still search every required term.
+        queries = ('alpha ch', 'alpha che', 'checkpoint alpha', 'alpha c',
+                   'alpha cov', 'alpha cove', 'alpha idea', 'alpha 42',
+                   'alpha missing', 'other missing', '', 'i̇stanbul')
+        for query in queries:
+            terms = query.lower().split()
+            self.assertEqual(messages._dashboard_matches(row, '', terms, references=True, index=index),
+                             messages._dashboard_matches(row, '', terms, references=True), query)
+        self.assertFalse(messages._dashboard_matches(row, '', ['changed'], references=True, index=index))
+        row['references'][0]['id'] = 'changed-reference'
+        self.assertTrue(messages._dashboard_matches(row, '', ['changed-reference'], references=True, index=index))
+        row['text'] += ' newly-present'
+        self.assertTrue(messages._dashboard_matches(row, '', ['newly-present'], references=True, index=index))
+        self.assertEqual(index.dashboard_body_bytes,
+                         sum(messages._dashboard_body_size(body) for body in index.dashboard_bodies.values()))
+
     def test_shared_title_terms_are_removed_once_and_title_edits_take_effect(self):
         self.seed([self.msg(1, text='alpha'), self.msg(2, text='beta', thread=1)],
                   {'1': {'title': 'shared', 'summary': 'context ' * 1000, 'members': {}}})
