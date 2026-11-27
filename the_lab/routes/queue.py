@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timezone
+from heapq import nlargest
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -88,17 +89,15 @@ def get_queue(
 
     recent: list[dict] = []
     if history > 0:
-        finished = [
-            _slim(e) for e in all_exps
-            if e.get("status") in ("completed", "failed", "cancelled")
-        ]
         # Newest first; fall back to created_at when finished_at is missing
-        # (e.g. legacy cancelled rows).
-        finished.sort(
+        # (e.g. legacy cancelled rows). nlargest preserves input order for
+        # ties, like the stable sort, and bounds projection to visible rows.
+        finished = nlargest(
+            history,
+            (e for e in all_exps if e.get("status") in ("completed", "failed", "cancelled")),
             key=lambda e: e.get("finished_at") or e.get("created_at") or "",
-            reverse=True,
         )
-        recent = finished[:history]
+        recent = [_slim(e) for e in finished]
 
     return {
         "queued": queued,
