@@ -71,6 +71,9 @@
 .database-content > #graph-view { min-height: 65vh; }
 .database-search { width: 100%; box-sizing: border-box; padding: 10px; margin-bottom: 12px; background: var(--bg-elev); color: var(--text); border: 1px solid var(--border-soft); }
 .database-idea { display: grid; grid-template-columns: 50px minmax(0,1fr) auto; gap: 12px; width: 100%; text-align: left; background: none; color: var(--text); border: 0; border-bottom: 1px solid var(--border-soft); padding: 14px 6px; cursor: pointer; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Keep every description searchable/selectable while laying out nearby rows.
+   The estimated block size scales with text; visible rows retain natural height. */
+.database-idea { content-visibility: auto; contain-intrinsic-block-size: auto 12em; }
 .database-idea:hover { background: var(--bg-hi); }
 .database-idea-id { color: var(--accent); font-family: var(--font-mono); }
 .database-idea-status { color: var(--text-muted); font-size: var(--text-xs); }
