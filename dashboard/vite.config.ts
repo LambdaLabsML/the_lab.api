@@ -1,8 +1,19 @@
 import { defineConfig } from "vite";
 import preact from "@preact/preset-vite";
+import { RESEARCH_PREVIEW_URL } from "./src/lib/research-preview-url";
 
 export default defineConfig({
-  plugins: [preact()],
+  plugins: [
+    preact(),
+    {
+      name: "overview-preload",
+      transformIndexHtml: () => [{
+        tag: "script",
+        attrs: { async: true, src: "/assets/preload-overview.js", "data-preview": RESEARCH_PREVIEW_URL },
+        injectTo: "head-prepend",
+      }],
+    },
+  ],
   css: {
     preprocessorOptions: {
       scss: {
