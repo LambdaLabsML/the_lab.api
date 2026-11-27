@@ -1,10 +1,13 @@
 """Small initial entity index and safe caching for immutable assets."""
 from contextlib import ExitStack
+import asyncio
+import gzip
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+import brotli
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from the_lab.app_services import bindings
@@ -96,7 +99,7 @@ class ResearchSnapshotTests(TestCase):
                    'context': {'auth_token': 987654321, 'peak': 42}, 'token_count': 17}
         self.store.update_experiment(self.label, description=experiment_description, metrics=metrics)
         expected = None
-        for encoding in ('gzip', 'identity', 'gzip'):
+        for encoding in ('gzip', 'br', 'identity', 'gzip'):
             response = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': encoding})
             self.assertEqual(response.status_code, 200)
             data = response.json()
@@ -111,6 +114,109 @@ class ResearchSnapshotTests(TestCase):
         self.assertEqual(self.store.get_idea(self.idea_id)['description'], idea_description)
         self.assertEqual(self.store.get_experiment(self.label)['description'], experiment_description)
         self.assertEqual(self.store.get_experiment(self.label)['metrics'], metrics)
+
+    def test_brotli_gzip_and_identity_roundtrip_and_compress_only_on_demand(self):
+        from starlette.requests import Request
+        def request(encoding, validator=''):
+            return Request({'type': 'http', 'method': 'GET', 'path': '/api/v1/dashboard/research-data',
+                            'headers': [(b'accept-encoding', encoding.encode()), (b'if-none-match', validator.encode())]})
+
+        with patch.object(overview.brotli, 'compress', wraps=brotli.compress) as br, \
+                patch.object(overview.gzip, 'compress', wraps=gzip.compress) as gz:
+            raw = overview.get_research_data(request('identity'))
+            self.assertGreater(len(raw.body), 1000)
+            br.assert_not_called(); gz.assert_not_called()
+            compressed = overview.get_research_data(request('gzip'))
+            self.assertEqual(gzip.decompress(compressed.body), raw.body)
+            self.assertEqual(gz.call_count, 1); br.assert_not_called()
+            self.assertEqual(overview.get_research_data(request('gzip')).body, compressed.body)
+            self.assertEqual(gz.call_count, 1)
+            # Switching encodings with an unchanged validator needs no new
+            # compressed representation and carries no response body.
+            unchanged = overview.get_research_data(request('br', raw.headers['etag']))
+            self.assertEqual((unchanged.status_code, unchanged.body), (304, b''))
+            br.assert_not_called()
+            compressed = overview.get_research_data(request('br'))
+            self.assertEqual(brotli.decompress(compressed.body), raw.body)
+            self.assertEqual(compressed.headers['content-encoding'], 'br')
+            self.assertEqual(compressed.headers['etag'], raw.headers['etag'])
+            self.assertEqual(compressed.headers['vary'], 'Accept-Encoding')
+            self.assertEqual(int(compressed.headers['content-length']), len(compressed.body))
+            br.assert_called_once_with(raw.body, quality=5)
+            self.assertEqual(overview.get_research_data(request('br')).body, compressed.body)
+            self.assertEqual(br.call_count, 1)
+
+    def test_accept_encoding_weights_vetoes_wildcards_and_invalid_quality(self):
+        cases = [
+            ('', None), ('identity', None), ('br', 'br'), ('gzip', 'gzip'),
+            ('gzip, br', 'br'), ('br;q=0.4, gzip;q=0.8', 'gzip'),
+            ('br;q=0.8, gzip;q=0.4', 'br'), ('br;q=0, gzip', 'gzip'),
+            ('br, gzip;q=0', 'br'), ('br;q=0,gzip;q=0', None),
+            ('br;q=0, *;q=1', 'gzip'), ('gzip;q=0, *;q=1', 'br'),
+            ('*;q=0, gzip;q=0.5', 'gzip'), ('*;q=0, identity;q=1', None),
+            ('br;q=0.4, identity;q=0.8', None), ('gzip;q=1, identity;q=0.5', 'gzip'),
+            ('BR ; Q = 0.8, GZIP ; q=0', 'br'), ('br;q=0,br;q=1,gzip', 'gzip'),
+            ('br;q=NaN,gzip;q=0', None), ('br;q=1.1,gzip;q=0', None),
+            ('br;q=-1,gzip;q=0', None), ('br;q=wrong,gzip;q=0', None),
+            ('br;q=0.1234,gzip;q=0', None), ('br;q=1;q=0,gzip', 'gzip'),
+        ]
+        for value, encoding in cases:
+            with self.subTest(accept_encoding=value):
+                result = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': value})
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.headers.get('content-encoding'), encoding)
+                self.assertEqual(result.headers['vary'], 'Accept-Encoding')
+                self.assertEqual(result.json()['experiments']['metrics'][0]['accuracy'], 0.8)
+        for value in ('*;q=0', 'br;q=0,gzip;q=0,identity;q=0', 'deflate,identity;q=0'):
+            with self.subTest(unacceptable=value):
+                result = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': value})
+                self.assertEqual((result.status_code, result.content), (406, b''))
+                self.assertEqual(result.headers['vary'], 'Accept-Encoding')
+        # Repeated field lines have the same meaning as one comma-separated field.
+        result = self.client.get('/api/v1/dashboard/research-data', headers=[('Accept-Encoding', 'br;q=0'), ('Accept-Encoding', 'gzip')])
+        self.assertEqual(result.headers['content-encoding'], 'gzip')
+
+    def test_cross_encoding_validators_skip_all_serialization_and_compression(self):
+        first = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': 'identity'})
+        etag = first.headers['etag']
+        overview._research_data_last = None
+        with patch.object(overview, '_build_chart_data', side_effect=AssertionError('rebuilt snapshot')), \
+                patch.object(overview.brotli, 'compress', side_effect=AssertionError('compressed 304')), \
+                patch.object(overview.gzip, 'compress', side_effect=AssertionError('compressed 304')):
+            for validator in (etag, etag.removeprefix('W/'), '"other", ' + etag, '*'):
+                for encoding in ('br', 'gzip', 'identity'):
+                    result = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': encoding, 'If-None-Match': validator})
+                    self.assertEqual((result.status_code, result.content), (304, b''))
+                    self.assertEqual(result.headers['etag'], etag)
+                    self.assertEqual(result.headers['vary'], 'Accept-Encoding')
+                    self.assertEqual(result.headers['cache-control'], 'private, no-cache')
+                    self.assertNotIn('content-encoding', result.headers)
+
+    def test_compression_runs_outside_the_event_loop_and_cached_identity_skips_resanitizing(self):
+        compress = brotli.compress
+        def worker_compress(*args, **kwargs):
+            with self.assertRaises(RuntimeError):
+                asyncio.get_running_loop()
+            return compress(*args, **kwargs)
+        with patch.object(overview.brotli, 'compress', side_effect=worker_compress):
+            self.assertEqual(self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': 'br'}).status_code, 200)
+        with patch('the_lab.client_views.client_data', side_effect=AssertionError('resanitized cached identity')):
+            result = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': 'identity'})
+            self.assertEqual(result.status_code, 200)
+
+    def test_private_app_preserves_negotiated_identity_over_global_gzip_middleware(self):
+        from the_lab import private_app
+        client = TestClient(private_app.app, base_url='http://localhost', client=('127.0.0.1', 50001))
+        for value in ('gzip;q=0', 'br;q=0,gzip;q=0', 'br;q=0,gzip;q=0,*;q=0,identity;q=1'):
+            result = client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': value, 'X-The-Lab-Source': 'dashboard'})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertGreater(len(result.content), 1000)
+            self.assertNotIn('content-encoding', result.headers)
+            self.assertEqual(result.headers['vary'], 'Accept-Encoding')
+        for encoding in ('br', 'gzip'):
+            result = client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': encoding, 'X-The-Lab-Source': 'dashboard'})
+            self.assertEqual(result.headers['content-encoding'], encoding)
+            self.assertEqual(result.headers['vary'], 'Accept-Encoding')
 
     def test_progress_and_metric_directions_invalidate_snapshot(self):
         self.store.update_experiment(self.label, status='running')

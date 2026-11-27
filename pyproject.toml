@@ -9,6 +9,7 @@ description = "Experiment management API for AI-driven research loops"
 requires-python = ">=3.10"
 dependencies = [
     "anthropic>=0.52.0",
+    "brotli>=1.2.0,<2",
     "fastapi>=0.135.1",
     "h11>=0.16,<1",
     "httpx>=0.28.1",

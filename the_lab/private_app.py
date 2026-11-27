@@ -26,7 +26,7 @@ from . import token_registry as _token_registry
 from .local_access import is_local_operator
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.gzip import GZipMiddleware
+from .compression import NegotiatedGZipMiddleware
 from starlette.responses import Response
 
 # ---------------------------------------------------------------------------
@@ -917,7 +917,7 @@ def health():
 # level 9 vs ~1 s uncompressed; /chart-data ~2x faster to compress).
 from .api_telemetry import ApiBodySizeMiddleware, ApiTelemetryMiddleware
 app.add_middleware(ApiBodySizeMiddleware)
-app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=4)
+app.add_middleware(NegotiatedGZipMiddleware, minimum_size=1000, compresslevel=4)
 app.add_middleware(ApiTelemetryMiddleware, stats=api_stats, perf=perf_log)
 # Reject untrusted traffic before request-body capture, agent lookup, notifications,
 # and response caching. Browser policy still wraps refusals and preflights.

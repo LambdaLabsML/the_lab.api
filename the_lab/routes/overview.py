@@ -4,12 +4,15 @@ from __future__ import annotations
 import hashlib
 import gzip
 import json
+import re
 import secrets
 import threading
 from dataclasses import dataclass
 from typing import Annotated, Literal, get_args
 
-from ..client_views import ClientViewRoute, client_data, redact_text, redacted_excerpt
+import brotli
+
+from ..client_views import ClientViewRoute, _PublishedJSONResponse, client_data, redact_text, redacted_excerpt
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
@@ -1289,8 +1292,44 @@ def _chart_data_etag() -> str:
 
 
 _chart_data_last: tuple[str, dict] | None = None
-_research_data_last: tuple[str, bytes, bytes] | None = None
+_research_data_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_data_lock = threading.Lock()
+
+
+def _research_encoding(accept_encoding: str) -> str | None:
+    """Prefer Brotli on ties, respecting coding weights and explicit vetoes.
+
+    Identity is the fallback when no supported compression is acceptable;
+    an explicit identity preference also competes with compression weights.
+    """
+    weights: dict[str, float] = {}
+    for coding in accept_encoding.lower().split(","):
+        name, *parameters = (part.strip() for part in coding.split(";"))
+        if not name:
+            continue
+        quality = 1.0
+        quality_seen = False
+        for parameter in parameters:
+            key, separator, value = parameter.partition("=")
+            if key.strip() != "q":
+                continue
+            if quality_seen or not separator or not re.fullmatch(r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", value.strip()):
+                quality = 0.0
+                break
+            quality = float(value)
+            quality_seen = True
+        # Be conservative about contradictory duplicate entries: a q=0
+        # entry must not be undone by a later entry or by the wildcard.
+        weights[name] = min(weights.get(name, quality), quality)
+    options = [(weights.get(name, weights.get("*", 0.0)), name) for name in ("br", "gzip")]
+    if "identity" in weights:
+        options.append((weights["identity"], "identity"))
+    quality, encoding = max(options, key=lambda option: option[0])
+    if quality > 0:
+        return encoding
+    if weights.get("identity", 0.0 if weights.get("*") == 0 else 1.0) > 0:
+        return "identity"
+    return None
 
 
 def _chart_columns(rows: list[dict], *, omit: tuple[str, ...] = ()) -> dict:
@@ -1308,9 +1347,16 @@ def get_research_data(request: Request):
     requests must not repeat JSON encoding and compression on the threadpool.
     """
     global _research_data_last
+    encoding = _research_encoding(",".join(request.headers.getlist("accept-encoding")))
+    headers = {"Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
+    if encoding is None:
+        return Response(status_code=406, headers=headers)
     etag = _chart_data_etag().replace('W/"', 'W/"research-1-')
-    headers = {"ETag": etag, "Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
-    if etag in {tag.strip() for tag in request.headers.get("if-none-match", "").split(",")}:
+    # A common weak ETag is valid across these semantically identical JSON
+    # representations. GET's If-None-Match uses weak comparison.
+    headers["ETag"] = etag
+    validators = {tag.strip().removeprefix("W/") for tag in ",".join(request.headers.getlist("if-none-match")).split(",")}
+    if "*" in validators or etag.removeprefix("W/") in validators:
         return Response(status_code=304, headers=headers)
     with _research_data_lock:
         last = _research_data_last
@@ -1328,22 +1374,20 @@ def get_research_data(request: Request):
             # particular, repeated parent descriptions are omitted above and
             # need no redaction pass for every child experiment.
             raw = json.dumps(client_data(data), separators=(",", ":"), ensure_ascii=False).encode()
-            last = (etag, raw, gzip.compress(raw, compresslevel=6, mtime=0))
+            last = (etag, raw, {})
             _research_data_last = last
-    # Respect an explicit gzip;q=0 (ordinary browsers advertise gzip).
-    accepts_gzip = False
-    for coding in request.headers.get("accept-encoding", "").lower().split(","):
-        parts = [part.strip() for part in coding.split(";")]
-        if parts[0] == "gzip":
-            try:
-                accepts_gzip = all(float(part[2:]) > 0 for part in parts[1:] if part.startswith("q="))
-            except ValueError:
-                accepts_gzip = False
-            break
-    if accepts_gzip:
-        headers["Content-Encoding"] = "gzip"
+        content = last[1]
+        if encoding != "identity":
+            encoded = last[2].get(encoding)
+            if encoded is None:
+                # Build only the requested representation, once per version.
+                # This sync endpoint runs on Starlette's worker threadpool.
+                encoded = brotli.compress(content, quality=5) if encoding == "br" else gzip.compress(content, compresslevel=6, mtime=0)
+                last[2][encoding] = encoded
+            content = encoded
+            headers["Content-Encoding"] = encoding
     headers["X-The-Lab-Uncompressed-Bytes"] = str(len(last[1]))
-    return Response(content=last[2] if accepts_gzip else last[1], media_type="application/json", headers=headers)
+    return _PublishedJSONResponse(content=content, media_type="application/json", headers=headers)
 
 
 @router.get("/chart-data")
