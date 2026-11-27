@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from the_lab import cli
+from the_lab.tls_redirect import https_redirect_target
 
 
 class TransportSecurityTests(unittest.TestCase):
@@ -51,12 +52,12 @@ class TransportSecurityTests(unittest.TestCase):
             self.assertTrue(bridge._event_headers()['Authorization'].startswith('Basic '))
 
     def test_redirect_authority_and_path_validation(self):
-        self.assertEqual(cli._https_redirect_target('lab.example:8080', '/?view=chart', 443), 'https://lab.example/?view=chart')
-        self.assertEqual(cli._https_redirect_target('[::1]:8080', '/docs', 8443), 'https://[::1]:8443/docs')
+        self.assertEqual(https_redirect_target('lab.example:8080', '/?view=chart', 443), 'https://lab.example/?view=chart')
+        self.assertEqual(https_redirect_target('[::1]:8080', '/docs', 8443), 'https://[::1]:8443/docs')
         for host, path in (('user@lab.example', '/'), ('lab.example/path', '/'),
                            ('lab.example', '//foreign.example'), ('lab.example', '/\r\nInjected: value')):
             with self.assertRaises(ValueError):
-                cli._https_redirect_target(host, path, 443)
+                https_redirect_target(host, path, 443)
 
     def test_public_http_and_generated_certificate_are_refused(self):
         for flags in ([], ['--https'], ['--demo'], ['--insecure-public']):
@@ -85,6 +86,36 @@ class TransportSecurityTests(unittest.TestCase):
         self.assertEqual(os.environ['THE_LAB_HSTS'], '1')
         redirect.assert_called_once_with('0.0.0.0', 8080, 8443)
         generate.assert_not_called()
+
+    def test_tls_defaults_to_same_port_redirect_listener(self):
+        cert, key = self.repo.parent / 'chain.pem', self.repo.parent / 'key.pem'
+        with patch('ssl.SSLContext.load_cert_chain'), \
+             patch('uvicorn.run') as run, \
+             patch('the_lab.tls_redirect.RedirectingTLSServer') as server, \
+             patch.object(cli, '_start_http_redirect') as redirect, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.run_cli('--demo', '--port', '8443', '--tls-cert', str(cert), '--tls-key', str(key))
+        config = server.call_args.args[0]
+        self.assertEqual(config.app, 'the_lab.app:app')
+        self.assertEqual(config.port, 8443)
+        self.assertEqual(config.ssl_certfile, str(cert))
+        self.assertEqual(config.ssl_keyfile, str(key))
+        server.return_value.run.assert_called_once_with()
+        redirect.assert_not_called()
+        run.assert_not_called()
+
+    def test_explicit_zero_uses_tls_without_a_redirect_listener(self):
+        cert, key = self.repo.parent / 'chain.pem', self.repo.parent / 'key.pem'
+        with patch('ssl.SSLContext.load_cert_chain'), \
+             patch('uvicorn.run') as run, \
+             patch('the_lab.tls_redirect.RedirectingTLSServer') as server, \
+             patch.object(cli, '_start_http_redirect') as redirect, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.run_cli('--demo', '--port', '8443', '--tls-cert', str(cert), '--tls-key', str(key),
+                         '--http-redirect-port', '0')
+        self.assertEqual(run.call_args.kwargs['ssl_certfile'], str(cert))
+        server.assert_not_called()
+        redirect.assert_not_called()
 
     def test_loopback_proxy_can_enable_https_redirect_and_hsts(self):
         with patch('uvicorn.run') as run, contextlib.redirect_stdout(io.StringIO()):

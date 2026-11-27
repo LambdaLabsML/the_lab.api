@@ -1166,6 +1166,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "fastapi" },
+    { name = "h11" },
     { name = "httpx" },
     { name = "prompt-toolkit" },
     { name = "pydantic" },
@@ -1193,6 +1194,7 @@ dev = [
 requires-dist = [
     { name = "anthropic", specifier = ">=0.52.0" },
     { name = "fastapi", specifier = ">=0.135.1" },
+    { name = "h11", specifier = ">=0.16,<1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "prompt-toolkit", specifier = ">=3.0.48,<4" },
     { name = "pydantic", specifier = ">=2.7,<3" },

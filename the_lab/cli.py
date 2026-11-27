@@ -20,6 +20,14 @@ class _TLSOptions(TypedDict, total=False):
     ssl_keyfile: str
 
 
+class _ServerOptions(_TLSOptions):
+    host: str
+    port: int
+    log_level: str
+    access_log: bool
+    use_colors: bool
+
+
 # ---------------------------------------------------------------------------
 # Color helpers (ANSI, auto-disabled when stdout is not a TTY)
 # ---------------------------------------------------------------------------
@@ -700,35 +708,20 @@ def _start_vite(dashboard_dir: Path, api_port: int) -> subprocess.Popen | None:
     return proc
 
 
-def _https_redirect_target(host_header: str, path: str, https_port: int) -> str:
-    """Construct a redirect authority safely, including bracketed IPv6."""
-    from urllib.parse import urlsplit
-    if (not host_header or any(char.isspace() or char in '/\\?#@' for char in host_header)
-            or not path.startswith('/') or path.startswith('//')
-            or any(char in path for char in ('\r', '\n'))):
-        raise ValueError("Invalid redirect target")
-    parsed = urlsplit('//' + host_header)
-    if not parsed.hostname or parsed.netloc != host_header:
-        raise ValueError("Invalid redirect host")
-    parsed.port  # Validate an incoming port before replacing it.
-    hostname = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
-    port = f':{https_port}' if https_port != 443 else ''
-    return f'https://{hostname}{port}{path}'
-
-
 def _start_http_redirect(host: str, http_port: int, https_port: int):
     """Run a tiny plain-HTTP server (daemon thread) that 308-redirects every
     request to the HTTPS port. Lets people/agents that hit http:// get bounced
     to https:// instead of a confusing TLS connection error. Returns the server
     (kept alive for the process lifetime) or None if the port couldn't bind.
     """
+    from .tls_redirect import https_redirect_target
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
 
     class _Redirect(BaseHTTPRequestHandler):
         def _do(self):
             try:
-                target = _https_redirect_target(self.headers.get("Host", ""), self.path, https_port)
+                target = https_redirect_target(self.headers.get("Host", ""), self.path, https_port)
             except ValueError:
                 self.send_error(400, "Invalid redirect target")
                 return
@@ -1918,7 +1911,7 @@ def main(argv=None):
         type=int,
         default=None,
         metavar="PORT",
-        help=server_help("HTTP → HTTPS redirect port (default: port+1; 0 disables)"),
+        help=server_help("HTTP → HTTPS redirect port (defaults to the HTTPS port; 0 disables)"),
     )
     server.add_argument(
         "--perf",
@@ -2021,7 +2014,8 @@ def main(argv=None):
             os.environ.pop("THE_LAB_HSTS", None)
 
     ssl_kwargs: _TLSOptions = {}
-    redirect_url = None
+    redirect_port = 0
+    shared_port = False
     if args.https:
         if args.tls_cert:
             import ssl
@@ -2035,13 +2029,12 @@ def main(argv=None):
             cert_file, key_file = _ensure_self_signed_cert(repo_path)
         ssl_kwargs = {"ssl_certfile": cert_file, "ssl_keyfile": key_file}
         scheme = "https"
-        # Plain-HTTP → HTTPS redirect on a sibling port (default: <port>+1).
-        redirect_port = args.http_redirect_port if args.http_redirect_port is not None else args.port + 1
+        redirect_port = args.port if args.http_redirect_port is None else args.http_redirect_port
         if not 0 <= redirect_port <= 65535:
             parser.error("HTTP redirect port must be between 0 and 65535")
-        if redirect_port and redirect_port != args.port:
-            if _start_http_redirect(args.host, redirect_port, args.port):
-                redirect_url = f"http://{args.host}:{redirect_port}"
+        shared_port = redirect_port == args.port
+        if redirect_port and not shared_port and not _start_http_redirect(args.host, redirect_port, args.port):
+            redirect_port = 0
     else:
         scheme = "http"
 
@@ -2064,8 +2057,8 @@ def main(argv=None):
     rows = [("Dashboard", dashboard_url), ("Project", str(repo_path)),
             ("Mode", 'read-only demo' if args.demo else 'development' if args.dev else 'normal'),
             ("Auth", f'enabled · {_auth_user}' if _auth_on else 'off')]
-    if redirect_url:
-        rows.append(("Redirect", f"{redirect_url} → HTTPS"))
+    if redirect_port:
+        rows.append(("Redirect", f"http://{display_host}:{redirect_port} → HTTPS"))
     if args.serve_git:
         rows.append(("Git", f"{dashboard_url}/git/repository.git"))
     if args.perf is not None:
@@ -2081,9 +2074,18 @@ def main(argv=None):
 
     _apply_log_filters()
 
+    import uvicorn
+    options = _ServerOptions(host=args.host, port=args.port,
+                             log_level="info" if args.verbose else "warning",
+                             access_log=args.verbose, use_colors=ui.color_enabled(sys.stderr),
+                             **ssl_kwargs)
+    server_class = uvicorn.Server
+    if shared_port:
+        from .tls_redirect import RedirectingTLSServer
+        server_class = RedirectingTLSServer
+
     if args.dev:
         import asyncio
-        import uvicorn
         from .dev_proxy import DevProxy
 
         watch_dir = Path(__file__).parent
@@ -2101,15 +2103,7 @@ def main(argv=None):
 
         async def run_dev():
             await proxy.run()
-            config = uvicorn.Config(
-                proxy.asgi_app(),
-                host=args.host,
-                port=args.port,
-                log_level="info" if args.verbose else "warning",
-                access_log=args.verbose, use_colors=ui.color_enabled(sys.stderr),
-                **ssl_kwargs,
-            )
-            server = uvicorn.Server(config)
+            server = server_class(uvicorn.Config(proxy.asgi_app(), **options))
             await server.serve()
 
         try:
@@ -2118,11 +2112,19 @@ def main(argv=None):
             if vite_proc and vite_proc.poll() is None:
                 vite_proc.terminate()
                 vite_proc.wait(timeout=5)
+    elif shared_port:
+        config = uvicorn.Config("the_lab.app:app", **options)
+        tls_server = server_class(config)
+        if config.workers > 1:
+            from uvicorn.supervisors import Multiprocess
+            with config.bind_socket() as listener:
+                Multiprocess(config, target=tls_server.run, sockets=[listener]).run()
+        else:
+            tls_server.run()
+            if not tls_server.started:
+                raise SystemExit(3)  # Uvicorn startup failure
     else:
-        import uvicorn
-        uvicorn.run("the_lab.app:app", host=args.host, port=args.port,
-                    log_level="info" if args.verbose else "warning",
-                    access_log=args.verbose, use_colors=ui.color_enabled(sys.stderr), **ssl_kwargs)
+        uvicorn.run("the_lab.app:app", **options)
 
 
 if __name__ == "__main__":

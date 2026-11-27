@@ -69,8 +69,9 @@ the-lab serve --host 0.0.0.0 --port 443 \
   --http-redirect-port 80
 ```
 
-These flags enable HTTPS and HSTS. The separate HTTP listener serves redirects
-only. Binding privileged ports needs appropriate system service configuration.
+This example serves HTTPS on port 443 and redirects HTTP on port 80. Omit
+`--http-redirect-port` to serve HTTPS and redirect plain HTTP on a single port,
+or set it to `0` to accept TLS only. The supplied certificate enables HSTS. Binding privileged ports needs appropriate system service configuration.
 `--https` alone generates a local self-signed certificate for development; it
 is refused on a public bind. Do not disable certificate verification or fall
 back to HTTP for public clients. Reversing this policy requires changing the

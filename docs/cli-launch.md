@@ -79,6 +79,7 @@ the-lab agent roles --json      # configured prompts without launching
 
 Public listeners require `--tls-cert` and `--tls-key` for a certificate valid
 for the public hostname. `--https` alone creates a local development certificate.
+By default a plain HTTP request on the HTTPS port receives a 308 redirect to the same host, port, path and query over HTTPS. Set `--http-redirect-port 0` for TLS only, or specify a different port for a dedicated redirect listener.
 For a loopback backend behind a trusted TLS proxy, use `--https-only --hsts`.
 See [public deployment](public-deployment.md) for certificate, HTTP redirect,
 proxy trust and HSTS setup.

@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = [
     "anthropic>=0.52.0",
     "fastapi>=0.135.1",
+    "h11>=0.16,<1",
     "httpx>=0.28.1",
     "prompt-toolkit>=3.0.48,<4",
     "pydantic>=2.7,<3",
