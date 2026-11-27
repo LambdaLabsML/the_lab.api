@@ -25,7 +25,30 @@ jobs:
       - name: Check Python types
         run: uv run --no-sync mypy
       - name: Run the complete Python suite
+        if: matrix.python != '3.10'
         run: uv run --no-sync pytest -q
+      - name: Run the complete Python suite with branch coverage
+        if: matrix.python == '3.10'
+        run: |
+          uv run --no-sync coverage erase
+          uv run --no-sync coverage run -m pytest -q
+      - name: Report Python branch coverage
+        if: matrix.python == '3.10'
+        run: |
+          uv run --no-sync coverage combine
+          uv run --no-sync coverage report
+          uv run --no-sync coverage json
+          uv run --no-sync coverage html
+      - name: Upload Python coverage reports
+        if: matrix.python == '3.10'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-coverage-${{ matrix.python }}
+          include-hidden-files: true
+          path: |
+            .pytest_cache/coverage/coverage.json
+            .pytest_cache/coverage/html/
+          if-no-files-found: error
 
   dashboard-tests:
     runs-on: ubuntu-latest

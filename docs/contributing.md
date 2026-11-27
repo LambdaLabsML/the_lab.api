@@ -19,6 +19,25 @@ Run pytest from the project root so it collects both `unittest.TestCase` and pyt
 
 The session bootstrap in `tests/conftest.py` creates a disposable project, state directory, home and configuration directory before collection imports the server. Use synthetic records and temporary project paths for new tests. When testing an endpoint with a custom store or runner, inject it through `bindings.override(...)`. Any fixture that clears the environment and then calls user-setting discovery should retain the temporary home and configuration paths.
 
+### Branch coverage
+
+Coverage is an opt-in development tool. After `uv sync --locked --group dev`, run the complete suite from the repository root:
+
+```bash
+uv run --no-sync coverage erase
+uv run --no-sync coverage run -m pytest -q
+uv run --no-sync coverage combine
+uv run --no-sync coverage report
+uv run --no-sync coverage json
+uv run --no-sync coverage html
+```
+
+Reports and raw data stay under `.pytest_cache/coverage/`. Open `html/index.html` there for missing statements and branch destinations, or inspect `coverage.json` for separate statement and branch totals. The terminal's `Cover` percentage combines statements and branch destinations. Compare the same Python version and full-suite command across revisions.
+
+Coverage measures shipped Python modules under `the_lab`, including unimported modules, and omits only the generated artifact tree excluded from packaging. Python subprocesses using the same interpreter environment contribute parallel data files that `coverage combine` merges. Children that replace their environment or interpreter, or are forcibly killed before saving data, can be absent. Ordinary `pytest` runs do not enable coverage.
+
+After a successful Python 3.10 suite, CI uploads HTML and JSON in the `python-coverage-3.10` artifact. The other Python environment runs the ordinary suite. Reports expose gaps without a project-wide threshold. Coverage.py is locked in the development group and absent from runtime-only installs.
+
 ## Type checks
 
 Mypy checks the shipped Python modules under `the_lab`, including bodies of functions with unannotated signatures. Stricter checks apply to application services, caching, browser security, local access, client data publication and projection, JSON persistence, and the public demo. The module list and flags live in `pyproject.toml`.

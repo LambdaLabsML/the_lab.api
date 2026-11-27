@@ -35,6 +35,7 @@ the_lab = ["artifacts/*", "artifacts/**/*"]
 [dependency-groups]
 dev = [
     "build>=1.2.2,<2",
+    "coverage[toml]>=7.16.2,<8",
     "mypy>=1.19,<2",
     "pytest>=9.1,<10",
     "setuptools>=68",
@@ -47,6 +48,24 @@ the-lab-agent = "the_lab.agent_cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+data_file = ".pytest_cache/coverage/.coverage"
+branch = true
+source = ["the_lab"]
+relative_files = true
+patch = ["subprocess"]
+# This generated artifact tree is excluded from the Python distribution.
+omit = ["the_lab/artifacts/*"]
+
+[tool.coverage.report]
+show_missing = true
+
+[tool.coverage.json]
+output = ".pytest_cache/coverage/coverage.json"
+
+[tool.coverage.html]
+directory = ".pytest_cache/coverage/html"
 
 [tool.mypy]
 python_version = "3.10"
