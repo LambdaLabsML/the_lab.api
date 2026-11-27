@@ -1315,8 +1315,8 @@ def get_research_data(request: Request):
     with _research_data_lock:
         last = _research_data_last
         if last is None or last[0] != etag:
-            graph = client_data(get_graph())
-            chart = client_data(_build_chart_data())
+            graph = get_graph()
+            chart = _build_chart_data()
             data = {
                 "nodes": _chart_columns(graph["nodes"]),
                 "edges": [[edge["from"], edge["to"]] for edge in graph["edges"]],
@@ -1324,6 +1324,9 @@ def get_research_data(request: Request):
                 "running": _chart_columns(chart["running"], omit=("idea_description", "idea_status")),
                 "metric_directions": chart["metric_directions"],
             }
+            # Sanitize the complete published structure after projection. In
+            # particular, repeated parent descriptions are omitted above and
+            # need no redaction pass for every child experiment.
             raw = json.dumps(client_data(data), separators=(",", ":"), ensure_ascii=False).encode()
             last = (etag, raw, gzip.compress(raw, compresslevel=6, mtime=0))
             _research_data_last = last

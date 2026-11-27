@@ -88,6 +88,30 @@ class ResearchSnapshotTests(TestCase):
             self.assertNotEqual(changed.headers['etag'], first.headers['etag'])
             self.assertEqual(changed.json()['experiments']['metrics'][0]['accuracy'], 0.9)
 
+    def test_column_snapshot_redacts_text_and_metric_keys_without_changing_source(self):
+        idea_description = 'Full idea password="private-idea"'
+        experiment_description = 'Experiment Bearer private-experiment'
+        self.store.update_idea(self.idea_id, description=idea_description)
+        metrics = {'accuracy': 0.8, 'api_key': 123456789,
+                   'context': {'auth_token': 987654321, 'peak': 42}, 'token_count': 17}
+        self.store.update_experiment(self.label, description=experiment_description, metrics=metrics)
+        expected = None
+        for encoding in ('gzip', 'identity', 'gzip'):
+            response = self.client.get('/api/v1/dashboard/research-data', headers={'Accept-Encoding': encoding})
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertEqual(data['nodes']['description'], ['Full idea password="[REDACTED]"'])
+            self.assertEqual(data['experiments']['description'], ['Experiment Bearer [REDACTED]'])
+            self.assertEqual(data['experiments']['metrics'], [{'accuracy': 0.8, 'context.peak': 42, 'token_count': 17}])
+            for secret in ('private-idea', 'private-experiment', '123456789', '987654321'):
+                self.assertNotIn(secret, response.text)
+            if expected is not None:
+                self.assertEqual(data, expected)
+            expected = data
+        self.assertEqual(self.store.get_idea(self.idea_id)['description'], idea_description)
+        self.assertEqual(self.store.get_experiment(self.label)['description'], experiment_description)
+        self.assertEqual(self.store.get_experiment(self.label)['metrics'], metrics)
+
     def test_progress_and_metric_directions_invalidate_snapshot(self):
         self.store.update_experiment(self.label, status='running')
         script = self.store.get_experiment(self.label)['script']
