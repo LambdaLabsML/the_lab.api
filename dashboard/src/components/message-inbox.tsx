@@ -157,7 +157,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     if (list.current) list.current.scrollTop = 0;
     // Give a newly opened Mine view a short opportunity to be changed to All
     // before starting server work that aborting a browser fetch cannot stop.
-    const initialDelay = initialLoad.current && view === "mine" && !query ? 120 : 0;
+    const initialDelay = initialLoad.current && view === "mine" && !query ? 180 : 0;
     initialLoad.current = false;
     // Cached pages are immediately usable, and always revalidated. Search is
     // trailing; clearing it and later view/filter changes fetch immediately.

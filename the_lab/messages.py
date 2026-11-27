@@ -942,6 +942,7 @@ class _DashboardBody:
     mention: tuple[tuple[str, ...], bool] | None = None
     match: tuple[tuple, bool] | None = None
     memo_bytes: int = 0
+    title: str | None = None
 
 
 _DASHBOARD_BODY_BYTES = 128 * 1024 * 1024
@@ -1449,7 +1450,8 @@ def _dashboard_body_ideas(message: dict, index: _MessageIndex) -> tuple[int, ...
 def _dashboard_body_size(body: _DashboardBody) -> int:
     # Charge retained source references too: an edit must not leave an
     # unaccounted old body. The fixed allowance covers the small alias memo.
-    return 2048 + sys.getsizeof(body.text) + sys.getsizeof(body.tldr) + body.memo_bytes
+    return (2048 + sys.getsizeof(body.text) + sys.getsizeof(body.tldr) + body.memo_bytes
+            + (sys.getsizeof(body.title) if body.title is not None else 0))
 
 
 def _dashboard_trim(index: _MessageIndex) -> None:
@@ -1477,6 +1479,20 @@ def _dashboard_body(message: dict, index: _MessageIndex) -> _DashboardBody:
         index.dashboard_body_bytes += _dashboard_body_size(body)
         _dashboard_trim(index)
         return body
+
+
+def _dashboard_title(root: dict, index: _MessageIndex) -> str:
+    """Reuse a bounded, viewer-independent title while both source fields match."""
+    body = _dashboard_body(root, index)
+    if body.title is not None:
+        return body.title
+    title = _preview(root, TITLE_MAX_LENGTH)
+    with index.dashboard_lock:
+        if index.dashboard_bodies.get(body.key) is body and body.title is None:
+            body.title = title
+            index.dashboard_body_bytes += sys.getsizeof(title)
+            _dashboard_trim(index)
+    return title
 
 
 def _dashboard_narrows(index: _MessageIndex, old: tuple[str, ...], new: tuple[str, ...]) -> bool:
@@ -1590,7 +1606,9 @@ def dashboard_inbox(
         if not meta:
             # Search needs every title; ordinary pages only publish a handful.
             # Defer their safe excerpts rather than scanning unused bodies.
-            meta = _derive_thread(root, group, include_title=bool(terms))
+            meta = _derive_thread(root, group, include_title=False)
+            if terms:
+                meta['title'] = _dashboard_title(root, content)
             derived_roots[tid] = root
         own = [m for m in group if m["id"] in mine]
         personal = [m for m in group if addressed(m)]
@@ -1674,7 +1692,7 @@ def dashboard_inbox(
             parent = by_id.get(m.get("in_reply_to"))
             tid = thread_key(m)
             if not terms and tid in derived_roots:
-                titles[tid] = _preview(derived_roots.pop(tid), TITLE_MAX_LENGTH)
+                titles[tid] = _dashboard_title(derived_roots.pop(tid), content)
             items.append({**(preview(m) or {}), "read": m["id"] in read_ids,
                           "thread_title": titles.get(tid, ""),
                           "question": preview(parent) if parent and parent["id"] in mine else None})
@@ -1691,7 +1709,7 @@ def dashboard_inbox(
         group = groups[item["id"]]
         meta = item.pop("_meta")
         if not terms and item["id"] in derived_roots:
-            meta["title"] = _preview(derived_roots[item["id"]], TITLE_MAX_LENGTH)
+            meta["title"] = _dashboard_title(derived_roots[item["id"]], content)
         own, unread = item.pop("_own"), item.pop("_unread")
         focus, question, is_saved = item.pop("_focus"), item.pop("_question"), item.pop("_saved")
         last = group[-1]

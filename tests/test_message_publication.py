@@ -118,7 +118,9 @@ class MessagePublicationTests(TestCase):
             with self.subTest(view=view), patch.object(messages, '_preview', wraps=messages._preview) as preview:
                 result = messages.dashboard_inbox(self.repo, viewer='user:david', aliases=[], sent_ids=set(),
                     read_ids=set(), saved_threads=set(), view=view, limit=2)
-            self.assertEqual(preview.call_count, 2)
+            self.assertLessEqual(preview.call_count, 2)
+            self.assertTrue(all(call.args[0]['id'] in {29, 30} for call in preview.call_args_list),
+                            'off-page roots must not be scanned; returned titles may already be cached')
             rows = result['threads'] if view == 'all' else result['replies']
             key = 'title' if view == 'all' else 'thread_title'
             self.assertEqual([row[key] for row in rows], ['Result 30', 'Result 29'])

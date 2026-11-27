@@ -408,6 +408,28 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual(self.query(view='all', q='alpha beta')['threads'][0]['focus']['id'], 2)
         self.assertEqual(self.query(view='all', q='shared beta')['total'], 0)
 
+    def test_derived_title_reuses_safe_excerpt_and_tracks_both_source_fields(self):
+        self.seed([self.msg(1, text='alpha beta api_key="sk-private-value"')])
+        with patch.object(messages, '_preview', wraps=messages._preview) as preview:
+            first = self.query(view='all', q='alpha')
+            second = self.query(view='all', q='beta', viewer='user:other')
+            self.assertEqual(first['threads'][0]['title'], second['threads'][0]['title'])
+            self.assertNotIn('sk-private-value', json.dumps(second))
+            self.assertEqual(preview.call_count, 1)
+            root = messages._cache['messages'][0]
+            root['read_by'].append('reader')
+            self.query(view='all', q='alpha')
+            self.assertEqual(preview.call_count, 1)
+            root['tldr'] = 'new summary'
+            self.assertEqual(self.query(view='all', q='summary')['threads'][0]['title'], 'new summary')
+            root['tldr'] = ''
+            root['text'] = 'replacement title'
+            self.assertEqual(self.query(view='all', q='replacement')['threads'][0]['title'], 'replacement title')
+            self.assertEqual(preview.call_count, 3)
+        index = messages._message_index
+        self.assertEqual(index.dashboard_body_bytes,
+                         sum(messages._dashboard_body_size(body) for body in index.dashboard_bodies.values()))
+
     def test_concurrent_content_memos_preserve_each_viewer_and_query(self):
         self.seed([self.msg(1, text='alpha @David'), self.msg(2, text='beta @Other'),
                    self.msg(3, sender='user:david', text='alpha question'),
