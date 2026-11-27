@@ -1,6 +1,7 @@
 import type { ChartDataResponse, Experiment, GraphResponse, IdeaNode } from "./types";
 
 type Columns = Record<string, unknown[]>;
+type MetricColumns = Record<string, [number[], unknown[]]>;
 export interface ResearchData {
   nodes: Columns;
   edges: [number, number][];
@@ -9,6 +10,8 @@ export interface ResearchData {
   metric_directions: Record<string, string>;
   text_complete?: boolean;
   text_version?: string;
+  preview_format?: "display-v1";
+  metric_columns?: { experiments: MetricColumns; running: MetricColumns };
 }
 export interface ResearchText {
   nodes: Columns;
@@ -22,6 +25,7 @@ export interface ResearchSnapshot {
   chart: ChartDataResponse;
   textComplete: boolean;
   textVersion?: string;
+  previewFormat?: "display-v1";
 }
 
 function rows<T>(columns: Columns): T[] {
@@ -31,20 +35,45 @@ function rows<T>(columns: Columns): T[] {
     Object.fromEntries(entries.map(([field, values]) => [field, values[index]])) as T);
 }
 
+/** Sparse metric columns restore every numeric/bool value without rounding. */
+function metricRows(columns: MetricColumns, count: number): Record<string, unknown>[] {
+  const metrics: Record<string, unknown>[] = Array.from({ length: count }, () => ({}));
+  for (const [key, [gaps, values]] of Object.entries(columns)) {
+    if (gaps.length !== values.length) throw new Error("Invalid metric column lengths");
+    let index = 0;
+    for (let offset = 0; offset < gaps.length; offset++) {
+      const gap = gaps[offset];
+      if (!Number.isSafeInteger(gap) || gap < (offset ? 1 : 0)) throw new Error("Invalid metric row delta");
+      index += gap;
+      if (index >= count) throw new Error("Metric row is outside the snapshot");
+      // JSON allows this metric name as an ordinary own property.
+      if (key === "__proto__") Object.defineProperty(metrics[index], key, { value: values[offset], enumerable: true, writable: true, configurable: true });
+      else metrics[index][key] = values[offset];
+    }
+  }
+  return metrics;
+}
+
 /** Restore the existing UI model without transmitting idea text per run. */
 export function decodeResearchData(data: ResearchData): ResearchSnapshot {
   const nodes = rows<IdeaNode>(data.nodes);
   const ideas = new Map(nodes.map(node => [node.id, node]));
-  const experiments = (columns: Columns) => rows<Experiment>(columns).map(exp => ({
-    ...exp,
-    idea_description: ideas.get(exp.idea_id)?.description ?? "",
-    idea_status: ideas.get(exp.idea_id)?.status,
-  }));
+  const experiments = (columns: Columns, metricColumns?: MetricColumns) => {
+    const source = rows<Experiment>(columns);
+    const metrics = metricColumns ? metricRows(metricColumns, source.length) : null;
+    return source.map((exp, index) => ({
+      ...exp,
+      ...(metrics ? { metrics: metrics[index] as Experiment["metrics"] } : {}),
+      idea_description: ideas.get(exp.idea_id)?.description ?? "",
+      idea_status: ideas.get(exp.idea_id)?.status,
+    }));
+  };
   return {
     graph: { nodes, edges: data.edges.map(([from, to]) => ({ from, to })) },
-    chart: { experiments: experiments(data.experiments), running: experiments(data.running), metric_directions: data.metric_directions },
+    chart: { experiments: experiments(data.experiments, data.metric_columns?.experiments), running: experiments(data.running, data.metric_columns?.running), metric_directions: data.metric_directions },
     textComplete: data.text_complete !== false,
     textVersion: data.text_version,
+    previewFormat: data.preview_format,
   };
 }
 

@@ -27,6 +27,7 @@ import type {
 } from "../lib/types";
 import { myName, messagesMyNames } from "./settings";
 import { nameToSlug } from "../lib/identity";
+import { RESEARCH_PREVIEW_URL } from "../lib/research-preview-url";
 import { completeResearchText, decodeResearchData, type ResearchData, type ResearchSnapshot, type ResearchText } from "../lib/research-data";
 
 /** This browser's `as_user` slug, or {} once there's no name set — spread
@@ -80,7 +81,7 @@ const previewFullValidators = new WeakMap<ResearchSnapshot, string>();
 export async function getResearchData(preview = false): Promise<ResearchSnapshot> {
   const headers: Record<string, string> = { "X-The-Lab-Source": "dashboard" };
   if (!preview && researchSnapshot) headers["If-None-Match"] = researchSnapshot.etag;
-  const response = await fetch(`/api/v1/dashboard/research-data${preview ? "?view=preview" : ""}`, { headers });
+  const response = await fetch(preview ? RESEARCH_PREVIEW_URL : "/api/v1/dashboard/research-data", { headers });
   if (response.status === 304 && researchSnapshot) return researchSnapshot.data;
   // Allow cached/new frontend assets to work during a rolling server restart.
   if (response.status === 404) {
@@ -106,7 +107,7 @@ export async function getResearchData(preview = false): Promise<ResearchSnapshot
 /** Finish the one cold preview without downloading graph metrics twice. */
 export async function getResearchText(snapshot: ResearchSnapshot, onFullRefresh?: () => void): Promise<ResearchSnapshot> {
   if (snapshot.textComplete) return snapshot;
-  const response = await fetch(`/api/v1/dashboard/research-data?view=text&text_format=suffix-v1&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
+  const response = await fetch(`/api/v1/dashboard/research-data?view=text&text_format=suffix-v1${snapshot.previewFormat ? `&preview_format=${snapshot.previewFormat}` : ""}&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
     headers: { "X-The-Lab-Source": "dashboard" },
   });
   const fullRefresh = () => { onFullRefresh?.(); return getResearchData(); };

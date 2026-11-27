@@ -37,7 +37,7 @@ const previewHeaders = { ETag: 'W/"preview-1"', 'X-The-Lab-Full-ETag': 'W/"full-
 test('cold Overview publishes populated graph before text; live changes win upgrade and next poll uses full 304', () => fixture(async (module, requests) => {
   module.setResearchDataVisible(true, true);
   const first = module.refreshChartData();
-  assert.equal(requests[0].url, '/api/v1/dashboard/research-data?view=preview');
+  assert.equal(requests[0].url, '/api/v1/dashboard/research-data?view=preview&preview_format=display-v1');
   module.patchIdea({ id: 7, description: 'live idea during preview' });
   module.patchExperiment({ id: 12, label: '7.1', idea_id: 7, status: 'completed', description: 'live experiment during preview', metrics: { accuracy: 0.91 } });
   respond(requests[0], wire(), 200, previewHeaders);
@@ -159,4 +159,26 @@ test('suffix companion restores exact text before marking the graph searchable',
   assert.equal(module.researchTextReady.value, true);
   assert.equal(module.graphData.value.nodes[0].description, 'exact idea tail');
   assert.equal(module.allExperiments.value.find(row => row.id === 12).description, 'exact experiment tail');
+}));
+
+test('display preview hydrates omitted experiment text with the matching prefix contract', () => fixture(async (module, requests) => {
+  module.setResearchDataVisible(true, true);
+  const first = module.refreshChartData();
+  const display = wire();
+  display.preview_format = 'display-v1';
+  delete display.experiments.metrics; delete display.running.metrics;
+  display.metric_columns = { experiments: { accuracy: [[0], [0.8]] }, running: { accuracy: [[0], [0.5]], pct_complete: [[0], [20]] } };
+  display.experiments.description = ['']; display.running.description = [''];
+  respond(requests[0], display, 200, previewHeaders);
+  await flush();
+  assert.equal(module.allExperiments.value.find(row => row.id === 12).metrics.accuracy, 0.8);
+  assert.equal(module.graphData.value.nodes[0].description, 'idea preview');
+  assert.equal(requests[1].url, '/api/v1/dashboard/research-data?view=text&text_format=suffix-v1&preview_format=display-v1&version=store-1');
+  const text = companion(); text.text_format = 'suffix-v1';
+  for (const key of ['nodes', 'experiments', 'running']) text[key].description = [[0, text[key].description[0]]];
+  respond(requests[1], text);
+  await first;
+  assert.equal(module.allExperiments.value.find(row => row.id === 12).description, 'exact experiment tail');
+  assert.equal(module.allExperiments.value.find(row => row.id === 12).metrics.accuracy, 0.8);
+  assert.equal(module.researchTextReady.value, true);
 }));

@@ -59,6 +59,8 @@ class ResearchSnapshotTests(TestCase):
         cache.clear()
         overview._research_data_last = None
         overview._research_preview_last = None
+        overview._research_display_last = None
+        overview._research_display_suffix_last = None
         overview._research_text_last = None
         overview._research_text_suffix_last = None
         app = FastAPI()
@@ -212,6 +214,65 @@ class ResearchSnapshotTests(TestCase):
             self.assertTrue(preview.json()['text_complete'])
             self.assertEqual(preview.json(), full.json())
             self.assertEqual(preview.headers['x-the-lab-full-etag'], full.headers['etag'])
+
+    def test_display_preview_retains_nodes_and_every_sparse_metric_then_hydrates_exact_text(self):
+        self.store.update_experiment(self.label, metrics={
+            'accuracy': 0.12345678901234568, 'zero': 0, 'enabled': False,
+            'nested': {'loss': -2.5}, 'api_key': 987654321, '__proto__': 7})
+        first = self.client.get('/api/v1/dashboard/research-data?view=preview')
+        full = self.client.get('/api/v1/dashboard/research-data')
+        params = {'view': 'preview', 'preview_format': 'display-v1'}
+        result = None
+        for encoding in ('br', 'gzip', 'identity'):
+            response = self.client.get('/api/v1/dashboard/research-data', params=params, headers={'Accept-Encoding': encoding})
+            data = response.json()
+            self.assertEqual(data['nodes'], first.json()['nodes'])
+            self.assertEqual(data['edges'], first.json()['edges'])
+            self.assertEqual(data['preview_format'], 'display-v1')
+            self.assertEqual(response.headers['x-the-lab-full-etag'], full.headers['etag'])
+            self.assertNotEqual(response.headers['etag'], first.headers['etag'])
+            for section in ('experiments', 'running'):
+                expected = full.json()[section]
+                self.assertNotIn('metrics', data[section])
+                restored = [{} for _ in expected.get('id', [])]
+                for key, (gaps, values) in data['metric_columns'][section].items():
+                    index = 0
+                    for gap, value in zip(gaps, values):
+                        index += gap
+                        restored[index][key] = value
+                self.assertEqual(restored, expected.get('metrics', []))
+                self.assertEqual(data[section].get('description', []), [''] * len(restored))
+                self.assertEqual({key: value for key, value in data[section].items() if key != 'description'},
+                                 {key: value for key, value in expected.items() if key not in ('description', 'metrics')})
+            self.assertNotIn('987654321', response.text)
+            if result is not None:
+                self.assertEqual(data, result.json())
+            result = response
+        text = self.client.get('/api/v1/dashboard/research-data', params={
+            'view': 'text', 'text_format': 'suffix-v1', 'preview_format': 'display-v1', 'version': result.json()['text_version']})
+        self.assertEqual(text.status_code, 200)
+        self.assertEqual(text.json()['experiments']['description'], [[0, full.json()['experiments']['description'][0]]])
+        for section in ('nodes', 'experiments', 'running'):
+            prefixes = dict(zip(result.json()[section].get('id', []), result.json()[section].get('description', [])))
+            restored = [prefixes[row_id][:value[0]] + value[1] for row_id, value in zip(
+                text.json()[section].get('id', []), text.json()[section].get('description', []))]
+            self.assertEqual(restored, full.json()[section].get('description', []))
+        self.assertEqual(self.client.get('/api/v1/dashboard/research-data', params=params,
+                         headers={'If-None-Match': result.headers['etag']}).status_code, 304)
+        self.assertEqual(self.client.get('/api/v1/dashboard/research-data?view=preview',
+                         headers={'If-None-Match': result.headers['etag']}).status_code, 200)
+        legacy_text = self.client.get('/api/v1/dashboard/research-data?view=text&text_format=suffix-v1')
+        self.assertNotEqual(text.headers['etag'], legacy_text.headers['etag'])
+        self.assertEqual(legacy_text.json()['experiments']['description'][0][0], 160)
+
+    def test_display_preview_keeps_complete_short_labs_in_one_response(self):
+        self.store.update_idea(self.idea_id, description='short visible idea')
+        self.store.update_experiment(self.label, description='short experiment')
+        response = self.client.get('/api/v1/dashboard/research-data?view=preview&preview_format=display-v1')
+        data = response.json()
+        self.assertTrue(data['text_complete'])
+        self.assertEqual(data['experiments']['description'], ['short experiment'])
+        self.assertEqual(data['metric_columns']['experiments'], {'accuracy': [[0], [0.8]], 'nested.score': [[0], [0.7]]})
 
     def test_cached_gzip_identity_304_and_store_changes(self):
         with patch.object(overview, '_build_chart_data', wraps=overview._build_chart_data) as build:

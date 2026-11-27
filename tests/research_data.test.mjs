@@ -75,3 +75,21 @@ test('suffix companion reuses Unicode code points and preserves exact nullable a
   }
   assert.equal(completeResearchText(preview, { ...text, text_format: 'unknown-future-version' }), null);
 });
+
+test('display preview restores sparse metric columns exactly, including boolean, zero and prototype-shaped keys', () => {
+  const metricColumns = JSON.parse('{"score":[[0,2],[0,0.12345678901234568]],"enabled":[[1],[false]],"__proto__":[[0],[7]],"nested.loss":[[2],[-2.5]]}');
+  const result = decodeResearchData({
+    nodes: { id: [7], description: ['same visible title'], status: ['active'] }, edges: [],
+    experiments: { id: [1, 2, 3], idea_id: [7, 7, 7], description: ['', '', ''] },
+    running: { id: [4], idea_id: [7] }, metric_directions: {},
+    metric_columns: { experiments: metricColumns, running: {} }, preview_format: 'display-v1', text_complete: false,
+  });
+  assert.deepEqual(result.chart.experiments.map(row => row.metrics), [JSON.parse('{"score":0,"__proto__":7}'), { enabled: false }, { score: 0.12345678901234568, 'nested.loss': -2.5 }]);
+  assert.deepEqual(result.chart.running[0].metrics, {});
+  assert.equal(result.previewFormat, 'display-v1');
+  assert.equal(result.chart.experiments[0].idea_description, 'same visible title');
+  const data = { nodes: {}, edges: [], experiments: { id: [1] }, running: {}, metric_directions: {} };
+  for (const values of [[[0, 0], [1, 2]], [[-1], [1]], [[2], [1]], [[0], []]]) {
+    assert.throws(() => decodeResearchData({ ...data, metric_columns: { experiments: { score: values }, running: {} } }));
+  }
+});
