@@ -19,6 +19,11 @@ export interface ResearchText {
   running: Columns;
   text_version: string;
   text_format?: "suffix-v1";
+  nodes_omitted?: boolean;
+}
+export interface KnownIdeaText {
+  textVersion: string;
+  descriptions: ReadonlyMap<number, string | null>;
 }
 export interface ResearchSnapshot {
   graph: GraphResponse;
@@ -77,8 +82,15 @@ export function decodeResearchData(data: ResearchData): ResearchSnapshot {
   };
 }
 
+/** Exact idea text is reusable only for the complete matching graph generation. */
+export function canReuseKnownIdeaText(snapshot: ResearchSnapshot, known?: KnownIdeaText): known is KnownIdeaText {
+  return !!known && !!snapshot.textVersion && known.textVersion === snapshot.textVersion &&
+    known.descriptions.size === snapshot.graph.nodes.length && snapshot.graph.nodes.every(node =>
+      known.descriptions.has(node.id) && (known.descriptions.get(node.id) === null || typeof known.descriptions.get(node.id) === "string"));
+}
+
 /** Join only exact, complete companion text; a mismatch needs a full refresh. */
-export function completeResearchText(snapshot: ResearchSnapshot, text: ResearchText): ResearchSnapshot | null {
+export function completeResearchText(snapshot: ResearchSnapshot, text: ResearchText, known?: KnownIdeaText): ResearchSnapshot | null {
   if (!snapshot.textVersion || snapshot.textVersion !== text.text_version) return null;
   if (text.text_format !== undefined && text.text_format !== "suffix-v1") return null;
   function restore<T extends { id: number; description?: string }>(source: T[], columns: Columns): T[] | null {
@@ -102,7 +114,9 @@ export function completeResearchText(snapshot: ResearchSnapshot, text: ResearchT
     }
     return restored;
   }
-  const nodes = restore(snapshot.graph.nodes, text.nodes);
+  const nodes = text.nodes_omitted === true
+    ? canReuseKnownIdeaText(snapshot, known) ? snapshot.graph.nodes.map(node => ({ ...node, description: known.descriptions.get(node.id) } as IdeaNode)) : null
+    : restore(snapshot.graph.nodes, text.nodes);
   const experiments = restore(snapshot.chart.experiments, text.experiments);
   const running = restore(snapshot.chart.running, text.running);
   if (!nodes || !experiments || !running) return null;

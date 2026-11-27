@@ -6,6 +6,7 @@ publish into a new generation. Completed flights need no cleanup threads.
 """
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future
@@ -50,6 +51,17 @@ def _namespace() -> CacheNamespace:
     from . import deps
 
     return deps.cache_namespace()
+
+
+def store_generation_token() -> str:
+    """Shared opaque generation for compatible projections of one Store.
+
+    The binding identity changes across process/service lifetimes, while the
+    version covers every renderable idea and experiment change.
+    """
+    from .app_services import bindings
+    value = f"{bindings.identity}:{bindings.store.version}"
+    return hashlib.blake2b(value.encode(), digest_size=12).hexdigest()
 
 
 def cached_response(

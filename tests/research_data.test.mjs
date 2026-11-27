@@ -93,3 +93,24 @@ test('display preview restores sparse metric columns exactly, including boolean,
     assert.throws(() => decodeResearchData({ ...data, metric_columns: { experiments: { score: values }, running: {} } }));
   }
 });
+
+test('matching complete focused idea text restores omitted nodes without trusting live model mutations', async () => {
+  const { canReuseKnownIdeaText, completeResearchText } = await import('../dashboard/src/lib/research-data.ts');
+  const snapshot = decodeResearchData({ nodes: { id: [7, 8], description: ['preview', ''], status: ['active', 'active'] }, edges: [[7, 8]],
+    experiments: { id: [12], idea_id: [7], description: [''], metrics: [{ score: 0.9 }] }, running: {}, metric_directions: {}, text_complete: false, text_version: 'same-store' });
+  const known = { textVersion: 'same-store', descriptions: new Map([[7, 'exact published idea 😀'], [8, '']]) };
+  const companion = { nodes: {}, nodes_omitted: true, experiments: { id: [12], description: [[0, 'exact experiment']] }, running: {}, text_format: 'suffix-v1', text_version: 'same-store' };
+  assert.equal(canReuseKnownIdeaText(snapshot, known), true);
+  const result = completeResearchText(snapshot, companion, known);
+  assert.equal(result.graph.nodes[0].description, 'exact published idea 😀');
+  assert.equal(result.graph.nodes[1].description, '');
+  assert.equal(result.chart.experiments[0].idea_description, 'exact published idea 😀');
+  assert.equal(result.chart.experiments[0].description, 'exact experiment');
+  assert.equal(snapshot.graph.nodes[0].description, 'preview');
+  for (const invalid of [undefined, { ...known, textVersion: 'other-store' }, { ...known, descriptions: new Map([[7, 'only one']]) }, { ...known, descriptions: new Map([...known.descriptions, [9, 'extra']]) }, { ...known, descriptions: new Map([[7, 'text'], [9, 'wrong ID']]) }]) {
+    assert.equal(canReuseKnownIdeaText(snapshot, invalid), false);
+    assert.equal(completeResearchText(snapshot, companion, invalid), null);
+  }
+  const legacy = { ...companion, nodes_omitted: undefined, nodes: { id: [7, 8], description: [[0, 'legacy full idea'], [0, '']] } };
+  assert.equal(completeResearchText(snapshot, legacy, known).graph.nodes[0].description, 'legacy full idea');
+});

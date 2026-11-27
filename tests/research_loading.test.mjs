@@ -182,3 +182,22 @@ test('display preview hydrates omitted experiment text with the matching prefix 
   assert.equal(module.allExperiments.value.find(row => row.id === 12).metrics.accuracy, 0.8);
   assert.equal(module.researchTextReady.value, true);
 }));
+
+test('API requests experiment-only hydration for exact focused idea text and seeds the full conditional cache', () => fixture(async (module, requests) => {
+  const pending = module.getResearchData(true);
+  respond(requests[0], wire(), 200, previewHeaders);
+  const snapshot = await pending;
+  const known = { textVersion: 'store-1', descriptions: new Map([[7, 'already downloaded exact idea']]) };
+  const hydration = module.getResearchText(snapshot, undefined, known);
+  assert.ok(requests[1].url.includes('&nodes=known'));
+  const text = companion(); text.nodes = {}; text.nodes_omitted = true;
+  respond(requests[1], text);
+  const result = await hydration;
+  assert.equal(result.graph.nodes[0].description, 'already downloaded exact idea');
+  assert.equal(result.chart.experiments[0].idea_description, 'already downloaded exact idea');
+  assert.equal(result.chart.experiments[0].description, 'exact experiment tail');
+  const next = module.getResearchData();
+  assert.equal(requests[2].options.headers['If-None-Match'], 'W/"full-1"');
+  respond(requests[2], null, 304);
+  assert.equal(await next, result);
+}));

@@ -92,6 +92,8 @@ class ResearchSnapshotTests(TestCase):
         overview._research_preview_last = None
         overview._research_display_last = None
         overview._research_display_suffix_last = None
+        overview._research_known_suffix_last = None
+        overview._research_display_known_suffix_last = None
         overview._research_text_last = None
         overview._research_text_suffix_last = None
         app = FastAPI()
@@ -304,6 +306,50 @@ class ResearchSnapshotTests(TestCase):
         self.assertTrue(data['text_complete'])
         self.assertEqual(data['experiments']['description'], ['short experiment'])
         self.assertEqual(data['metric_columns']['experiments'], {'accuracy': [[0], [0.8]], 'nested.score': [[0], [0.7]]})
+
+    def test_focused_ideas_generation_matches_preview_and_omits_only_known_node_text(self):
+        from the_lab.routes import ideas
+        self.client.app.include_router(ideas.router)
+        headers = {'X-The-Lab-Source': 'dashboard'}
+        focused = self.client.get('/api/v1/ideas?fields=id,status,description', headers=headers)
+        preview = self.client.get('/api/v1/dashboard/research-data?view=preview&preview_format=display-v1')
+        self.assertEqual(focused.headers['x-the-lab-text-version'], preview.json()['text_version'])
+        params = {'view': 'text', 'text_format': 'suffix-v1', 'preview_format': 'display-v1', 'version': preview.json()['text_version']}
+        normal = self.client.get('/api/v1/dashboard/research-data', params=params)
+        omitted = self.client.get('/api/v1/dashboard/research-data', params={**params, 'nodes': 'known'})
+        self.assertTrue(omitted.json()['nodes_omitted'])
+        self.assertEqual(omitted.json()['nodes'], {})
+        self.assertEqual(omitted.json()['experiments'], normal.json()['experiments'])
+        self.assertEqual(omitted.json()['running'], normal.json()['running'])
+        self.assertNotEqual(omitted.headers['etag'], normal.headers['etag'])
+        self.assertEqual(self.client.get('/api/v1/dashboard/research-data', params={**params, 'nodes': 'known'},
+                         headers={'If-None-Match': omitted.headers['etag']}).status_code, 304)
+        self.assertEqual(self.client.get('/api/v1/dashboard/research-data', params=params,
+                         headers={'If-None-Match': omitted.headers['etag']}).status_code, 200)
+        cached = self.client.get('/api/v1/ideas?fields=id,status,description', headers={**headers, 'If-None-Match': focused.headers['etag']})
+        self.assertEqual(cached.status_code, 304)
+        self.assertEqual(cached.headers['x-the-lab-text-version'], focused.headers['x-the-lab-text-version'])
+        self.store.update_idea(self.idea_id, description='newer published idea')
+        self.assertEqual(self.client.get('/api/v1/dashboard/research-data', params={**params, 'nodes': 'known'}).status_code, 409)
+
+    def test_focused_ideas_does_not_label_a_racing_list_with_the_old_generation(self):
+        from the_lab.routes import ideas
+        from the_lab import cache
+        self.client.app.include_router(ideas.router)
+        cache.clear()
+        original = self.store.list_ideas
+        def racing_list(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.store.update_idea(self.idea_id, description='writer during focused listing')
+            return result
+        with patch.object(self.store, 'list_ideas', side_effect=racing_list):
+            response = self.client.get('/api/v1/ideas?fields=id,status,description', headers={'X-The-Lab-Source': 'dashboard'})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('x-the-lab-text-version', response.headers)
+        stable = self.client.get('/api/v1/ideas?fields=id,status,description', headers={'X-The-Lab-Source': 'dashboard'})
+        preview = self.client.get('/api/v1/dashboard/research-data?view=preview')
+        self.assertEqual(stable.headers['x-the-lab-text-version'], preview.json()['text_version'])
+        self.assertEqual(stable.json()[0]['description'], 'writer during focused listing')
 
     def test_cached_gzip_identity_304_and_store_changes(self):
         with patch.object(overview, '_build_chart_data', wraps=overview._build_chart_data) as build:

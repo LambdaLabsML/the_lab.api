@@ -9,7 +9,7 @@ from ..client_views import ClientViewRoute, redact_text
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from ..cache import cached_response
+from ..cache import cached_response, store_generation_token
 from ..deps import (
     bindings,
     sanitize_error,
@@ -234,20 +234,22 @@ async def _validate_dashboard_ideas(request: Request, response: Response) -> Non
     if (request.headers.get("x-the-lab-source") != "dashboard" or request.headers.get("x-agent-id")
             or set(request.query_params) != {"fields"}):
         return
-    generation = f"{bindings.identity}:{bindings.store.version}:{request.query_params['fields']}"
+    text_version = store_generation_token()
+    request.state.dashboard_ideas_text_version = text_version
+    generation = f"{text_version}:{request.query_params['fields']}"
     token = hashlib.blake2b(generation.encode(), digest_size=12).hexdigest()
     tag = f'"ideas-{token}"'
     headers = {"ETag": "W/" + tag, "Cache-Control": "private, no-cache",
-               "Vary": "Authorization, X-Agent-Id, X-The-Lab-Source, Accept-Encoding"}
+               "Vary": "Authorization, X-Agent-Id, X-The-Lab-Source, Accept-Encoding",
+               "X-The-Lab-Text-Version": text_version}
     for line in request.headers.getlist("if-none-match"):
         if any(candidate.strip().removeprefix("W/") in (tag, "*") for candidate in line.split(",")):
             raise HTTPException(status_code=304, headers=headers)
     response.headers.update(headers)
 
 
-@router.get("/ideas", dependencies=[Depends(_validate_dashboard_ideas)])
 @cached_response(lambda status=None, source=None, fields=None, page=None, page_size=10: (status, source, fields, page, page_size))
-def list_ideas(
+def _list_ideas(
     status: str | None = None,
     source: str | None = None,
     fields: str | None = Query(
@@ -327,6 +329,36 @@ def list_ideas(
         if task:
             return {"ideas": [], "current_task": task}
     return project_fields(ideas, fields)
+
+
+@router.get("/ideas", dependencies=[Depends(_validate_dashboard_ideas)], description=_list_ideas.__doc__)
+def list_ideas(
+    request: Request,
+    response: Response,
+    status: str | None = None,
+    source: str | None = None,
+    fields: str | None = Query(
+        default=None,
+        description="Comma-separated field projection (e.g. 'id,status,description_short'). "
+                    "Use 'description_short' for the first line truncated to 120 chars. "
+                    "Reduces response size dramatically for agents under a context budget.",
+    ),
+    page: int | None = Query(
+        default=None,
+        description="1-based page number. OPT-IN: omit for the existing bare-list "
+                    "shape (dashboard-safe); supply to get a paged envelope.",
+    ),
+    page_size: int = Query(default=10, description="Items per page when paginating."),
+):
+    """List ideas with projected fields, optional filters, notes and experiment summaries."""
+    generation = getattr(request.state, "dashboard_ideas_text_version", None)
+    result = _list_ideas(status, source, fields, page, page_size)
+    # Copy-on-write Store rows and projected copies keep this result stable
+    # after the read. A racing write must not label mixed/new rows as the old
+    # generation captured by the conditional validator dependency.
+    if generation is not None and generation != store_generation_token():
+        del response.headers["X-The-Lab-Text-Version"]
+    return result
 
 
 @router.get("/ideas/search")

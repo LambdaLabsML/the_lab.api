@@ -17,7 +17,7 @@ from ..client_views import ClientViewRoute, _PublishedJSONResponse, client_data,
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from ..cache import cached_response
+from ..cache import cached_response, store_generation_token
 from ..response_views import FIELDS_HELP, field_names, select, key_catalog, conditional_json
 from ..deps import (
     bindings,
@@ -1298,14 +1298,14 @@ _research_display_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_text_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_text_suffix_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_display_suffix_last: tuple[str, bytes, dict[str, bytes]] | None = None
+_research_known_suffix_last: tuple[str, bytes, dict[str, bytes]] | None = None
+_research_display_known_suffix_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_data_lock = threading.Lock()
 _RESEARCH_PREVIEW_CHARS = 160
 
 
 def _research_text_version() -> str:
-    # Progress files change frequently but do not change descriptions.
-    parts = [_ETAG_PROCESS_NONCE, bindings.identity, str(bindings.store.version)]
-    return hashlib.blake2b("|".join(parts).encode(), digest_size=12).hexdigest()
+    return store_generation_token()
 
 
 def _research_description_suffix(description: str | None, *, omitted: bool = False):
@@ -1387,7 +1387,7 @@ def _research_metric_columns(rows: list[dict]) -> dict:
 
 
 @router.get("/dashboard/research-data")
-def get_research_data(request: Request, view: Literal["full", "preview", "text"] = "full", version: str | None = None, text_format: Literal["full", "suffix-v1"] = "full", preview_format: Literal["standard", "display-v1"] = "standard"):
+def get_research_data(request: Request, view: Literal["full", "preview", "text"] = "full", version: str | None = None, text_format: Literal["full", "suffix-v1"] = "full", preview_format: Literal["standard", "display-v1"] = "standard", nodes: Literal["full", "known"] = "full"):
     """Columnar dashboard snapshot, lossless by default.
 
     ``view=preview`` bounds descriptions while preserving every graph/chart
@@ -1397,12 +1397,15 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
     default text representation remains compatible with older dashboards.
     ``preview_format=display-v1`` keeps visible idea previews, transposes all
     metric values, and hydrates experiment text that first paint does not use.
+    ``nodes=known`` on a versioned suffix request omits idea text that the
+    focused Ideas list already supplied for that same complete Store generation.
     The regular graph/chart APIs retain their existing agent-facing contract.
     Cache the serialized/compressed representation as well as the data: warm
     requests must not repeat JSON encoding and compression on the threadpool.
     """
     global _research_data_last, _research_preview_last, _research_text_last, _research_text_suffix_last
     global _research_display_last, _research_display_suffix_last
+    global _research_known_suffix_last, _research_display_known_suffix_last
     encoding = _research_encoding(",".join(request.headers.getlist("accept-encoding")))
     headers = {"Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
     if encoding is None:
@@ -1412,8 +1415,11 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
         return Response(status_code=409, headers=headers)
     suffix = view == "text" and text_format == "suffix-v1"
     display = preview_format == "display-v1" and (view == "preview" or suffix)
+    known_nodes = suffix and nodes == "known" and version is not None
     if view == "text":
         representation = "text-display-suffix-1" if display else "text-suffix-1" if suffix else "text-1"
+        if known_nodes:
+            representation += "-known"
         etag = f'W/"research-{representation}-{text_version}"'
     else:
         snapshot_etag = _chart_data_etag()
@@ -1430,7 +1436,8 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
     with _research_data_lock:
         last = {"full": _research_data_last,
                 "preview": _research_display_last if display else _research_preview_last,
-                "text": _research_display_suffix_last if display else _research_text_suffix_last if suffix else _research_text_last}[view]
+                "text": (_research_display_known_suffix_last if display else _research_known_suffix_last) if known_nodes else
+                _research_display_suffix_last if display else _research_text_suffix_last if suffix else _research_text_last}[view]
         if last is None or last[0] != etag:
             graph = get_graph()
             chart = _build_chart_data()
@@ -1445,10 +1452,13 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
             if view == "text":
                 data = {"text_version": text_version, **{
                     key: _chart_columns([{"id": row["id"], "description": _research_description_suffix(row.get("description"), omitted=omit_experiment_text and key != "nodes") if suffix else row.get("description")} for row in rows])
-                    for key, rows in sections
+                    for key, rows in sections if not (known_nodes and key == "nodes")
                 }}
                 if suffix:
                     data["text_format"] = "suffix-v1"
+                if known_nodes:
+                    data["nodes"] = {}
+                    data["nodes_omitted"] = True
             else:
                 text_complete = True
                 def descriptions(rows, *, experiment=False):
@@ -1495,6 +1505,11 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
                     _research_display_last = last
                 else:
                     _research_preview_last = last
+            elif known_nodes:
+                if display:
+                    _research_display_known_suffix_last = last
+                else:
+                    _research_known_suffix_last = last
             elif suffix:
                 if display:
                     _research_display_suffix_last = last

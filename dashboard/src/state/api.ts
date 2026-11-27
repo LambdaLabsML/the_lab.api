@@ -28,7 +28,9 @@ import type {
 import { myName, messagesMyNames } from "./settings";
 import { nameToSlug } from "../lib/identity";
 import { RESEARCH_PREVIEW_URL } from "../lib/research-preview-url";
-import { completeResearchText, decodeResearchData, type ResearchData, type ResearchSnapshot, type ResearchText } from "../lib/research-data";
+import { canReuseKnownIdeaText, completeResearchText, decodeResearchData, type ResearchData, type ResearchSnapshot, type ResearchText, type KnownIdeaText } from "../lib/research-data";
+
+export type { KnownIdeaText } from "../lib/research-data";
 
 /** This browser's `as_user` slug, or {} once there's no name set — spread
  *  into a POST body so every composer identifies the same way automatically. */
@@ -105,15 +107,16 @@ export async function getResearchData(preview = false): Promise<ResearchSnapshot
 }
 
 /** Finish the one cold preview without downloading graph metrics twice. */
-export async function getResearchText(snapshot: ResearchSnapshot, onFullRefresh?: () => void): Promise<ResearchSnapshot> {
+export async function getResearchText(snapshot: ResearchSnapshot, onFullRefresh?: () => void, known?: KnownIdeaText): Promise<ResearchSnapshot> {
   if (snapshot.textComplete) return snapshot;
-  const response = await fetch(`/api/v1/dashboard/research-data?view=text&text_format=suffix-v1${snapshot.previewFormat ? `&preview_format=${snapshot.previewFormat}` : ""}&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
+  const reuseIdeas = canReuseKnownIdeaText(snapshot, known);
+  const response = await fetch(`/api/v1/dashboard/research-data?view=text&text_format=suffix-v1${reuseIdeas ? "&nodes=known" : ""}${snapshot.previewFormat ? `&preview_format=${snapshot.previewFormat}` : ""}&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
     headers: { "X-The-Lab-Source": "dashboard" },
   });
   const fullRefresh = () => { onFullRefresh?.(); return getResearchData(); };
   if (response.status === 409 || response.status === 404) return fullRefresh();
   if (!response.ok) throw new Error(`Research text returned ${response.status}`);
-  const result = completeResearchText(snapshot, await response.json() as ResearchText);
+  const result = completeResearchText(snapshot, await response.json() as ResearchText, reuseIdeas ? known : undefined);
   if (!result) return fullRefresh();
   const etag = previewFullValidators.get(snapshot);
   if (etag) researchSnapshot = { etag, data: result };
