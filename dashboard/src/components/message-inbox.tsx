@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { MessageWindowCache } from "../lib/message-window-cache";
+import { SearchRefresh } from "../lib/search-refresh";
 import { getDashboardInbox } from "../state/api";
 import { RequestInbox } from "./request-inbox";
 import { inboxView, inboxFilter, inboxUnreadCount, savedConversations, savedConversationFocus, inboxQuery, inboxStatus, inboxSender, repliesUnreadOnly } from "../state/inbox";
@@ -43,7 +44,10 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const [next, setNext] = useState<number | null>(null);
   const [total, setTotal] = useState(0);
   const query = inboxQuery.value, status = inboxStatus.value, sender = inboxSender.value;
-  const setQuery = (value: string) => { if (value && !inboxQuery.peek()) { inboxView.value = "all"; inboxFilter.value = "all"; inboxStatus.value = "all"; inboxSender.value = ""; } inboxQuery.value = value; };
+  const typingSearch = useRef(false);
+  const previousQuery = useRef(query);
+  const searchRefresh = useRef(new SearchRefresh());
+  const setQuery = (value: string, typing = false) => { typingSearch.current = typing; if (value && !inboxQuery.peek()) { inboxView.value = "all"; inboxFilter.value = "all"; inboxStatus.value = "all"; inboxSender.value = ""; } inboxQuery.value = value; };
   const setStatus = (value: "all" | "open" | "closed") => { inboxStatus.value = value; };
   const setSender = (value: string) => { inboxSender.value = value; };
   const [loading, setLoading] = useState(false);
@@ -151,10 +155,11 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     if (list.current) list.current.scrollTop = 0;
     // Cached pages are immediately usable, and always revalidated. Debounce
     // typing only; clearing search and changing views start their fetch now.
-    if (!query) { void load(false, true); return; }
+    const debounce = !!query && query !== previousQuery.current && typingSearch.current;
+    previousQuery.current = query; typingSearch.current = false;
     setLoading(true);
-    const timer = setTimeout(() => { void load(false, true); }, 250);
-    return () => clearTimeout(timer);
+    searchRefresh.current.schedule(() => { void load(false, true); }, debounce);
+    return () => searchRefresh.current.cancel();
   }, [view, filter, query, status, sender, name, aliases, unreadOnly]);
   useEffect(() => { if (initialReadEffect.current) { initialReadEffect.current = false; return; } const timer = setTimeout(() => { void load(); }, 600); return () => clearTimeout(timer); }, [read, saved, savedFocus]);
   useEffect(() => {
@@ -195,7 +200,9 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   return <aside class="thread-sidebar message-inbox" aria-label="Conversations">
     <div class="inbox-heading"><strong>Messages</strong><button class="ui-btn" onClick={onNew}>+ New conversation</button></div>
     <div class="inbox-views" role="tablist" aria-label="Conversation views">{(["mine", "all"] as const).map(id => <button role="tab" aria-label={labels[id]} aria-selected={view === id} title={titles[id]} class={view === id ? "is-active" : ""} onClick={() => { inboxView.value = id; }}><ViewIcon id={id} /><span class="inbox-view-label">{labels[id]}</span><span class="inbox-view-count">{counts[id]}</span></button>)}</div>
-    {view !== "requests" && <div class="inbox-search"><input type="search" aria-label="Search all threads" placeholder="Search all threads…" value={query} onInput={e => setQuery(e.currentTarget.value)} /></div>}
+    {view !== "requests" && <div class="inbox-search"><input type="search" aria-label="Search all threads" placeholder="Search all threads…" value={query}
+      onInput={e => setQuery(e.currentTarget.value, e.inputType !== "insertFromPaste" && e.inputType !== "insertFromDrop")}
+      onKeyDown={e => { if (e.key === "Enter") searchRefresh.current.flush(); }} /></div>}
     <div class="inbox-shortcuts">
       {view !== "mine" && view !== "all" && <button class="ui-btn" onClick={() => { inboxView.value = "mine"; inboxFilter.value = "all"; }}>Show my threads</button>}
       <select class="inbox-show" aria-label="Show threads" value={filter} onChange={event => { inboxFilter.value = event.currentTarget.value as typeof filter; if (view !== "mine" && view !== "all") inboxView.value = "mine"; }}><option value="all">Everything</option><option value="unread">Unread for me</option><option value="waiting">Awaiting answers</option><option value="answered">Answered</option><option value="saved">Saved · {saved.length}</option></select>
