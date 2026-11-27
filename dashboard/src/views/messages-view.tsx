@@ -497,7 +497,10 @@ export function MessagesView() {
       const cached = windows.current.get(windowKey(selectedThread));
       anchorRef.current ??= threadLocation.value.message;
       const anchor = anchorRef.current;
-      if (cached && (anchor == null || cached.messages.some(message => message.id === anchor))) {
+      // Grouped windows render the latest reply from the group summary too;
+      // that message need not occur among the top-level thread messages.
+      if (cached && (anchor == null || cached.messages.some(message => message.id === anchor)
+        || Object.values(cached.groups ?? {}).some(group => group.latest?.id === anchor))) {
         setThreadMessages(cached.messages);
         setReplyGroups(cached.groups ?? {}); setReplyContexts(cached.contexts ?? {});
         currentMessages.current = cached.messages;
@@ -576,7 +579,9 @@ export function MessagesView() {
         .catch((e) => { if (!cancelled.current) setError(String(e)); });
   }, [focusId]);
   useEffect(() => {
-    if (pendingFocus == null || threadLoading || threadError || !threadMessages.length || threadKey(threadMessages[0]) !== selectedThread) return;
+    // A cached target is already readable while revalidation is in flight.
+    // Missing targets naturally wait until their message/branch arrives.
+    if (pendingFocus == null || !threadMessages.length || threadKey(threadMessages[0]) !== selectedThread) return;
     const element = document.getElementById(`thread-message-${pendingFocus}`);
     if (element) {
       const fullMessage = element.querySelector<HTMLDetailsElement>("details.thread-message-full");
