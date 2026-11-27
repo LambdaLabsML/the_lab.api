@@ -1,9 +1,9 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { databaseTab, databaseScope } from "../state/database";
 import { useSetting } from "../state/settings";
 import { getIdea } from "../state/api";
 import type { Experiment } from "../lib/types";
-import { allIdeas } from "../state/signals";
+import { allIdeas, researchTextReady } from "../state/signals";
 import { navigateToIdea } from "../lib/navigate";
 import { TablePanel } from "../components/table-panel";
 import { DagView } from "./dag-view";
@@ -31,7 +31,11 @@ export function DatabaseView() {
     }, 200);
     return () => clearTimeout(timer);
   }, [tab, scope]);
-  const ideas = Object.values(allIdeas.value).filter(i => `${i.id} ${i.description} ${i.status}`.toLowerCase().includes(ideaQuery.value.toLowerCase())).sort((a,b) => b.id - a.id);
+  const ideaSource = tab === "ideas" ? allIdeas.value : undefined;
+  const query = tab === "ideas" ? ideaQuery.value.toLowerCase() : "";
+  const ideas = useMemo(() => ideaSource
+    ? Object.values(ideaSource).filter(i => `${i.id} ${i.description} ${i.status}`.toLowerCase().includes(query)).sort((a,b) => b.id - a.id)
+    : [], [ideaSource, query]);
   return <main class="database-view">
     <div class="database-header"><div><h1>Database</h1><p>Browse experiments, ideas, and their history.</p></div></div>
     <div class="database-tabs" role="tablist" aria-label="Database view">{([ ["experiments", "Experiments"], ["ideas", "Ideas"], ["graph", "Idea graph"], ["log", "Log"] ] as const).map(([id, label]) => <button role="tab" aria-selected={tab === id} class="ui-btn" onClick={() => { databaseTab.value = id; }}>{label}</button>)}</div>
@@ -39,10 +43,11 @@ export function DatabaseView() {
     {!scope && <FilterBar />}
     {scopeError && <p role="status">Could not load the selected experiment. Showing available records.</p>}
     <section class={`database-content${tab === "experiments" ? " database-content--table" : ""}`} role="tabpanel" aria-label={tab}>
-      {tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
-      {tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} /><div class="database-ideas">{ideas.length ? ideas.map(idea => <button class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>) : <p>No matching ideas.</p>}</div></>}
-      {tab === "graph" && <DagView />}
-      {tab === "log" && <LogView />}
+      {!textReady && <p role="status">Loading complete research text…</p>}
+      {textReady && tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
+      {textReady && tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} /><div class="database-ideas">{ideas.length ? ideas.map(idea => <button class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>) : <p>No matching ideas.</p>}</div></>}
+      {textReady && tab === "graph" && <DagView />}
+      {textReady && tab === "log" && <LogView />}
     </section>
   </main>;
 }

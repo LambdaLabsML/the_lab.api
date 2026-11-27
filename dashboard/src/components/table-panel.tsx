@@ -16,6 +16,7 @@ import { Badge, EmptyState, type BadgeTone } from "./ui";
 import { ExperimentStart, ExperimentRuntime } from "./experiment-timing";
 import { jobStart, jobRuntimeSeconds } from "../lib/experiment-timing";
 import type { Experiment } from "../lib/types";
+import { compactMetricCells } from "../lib/table-cells";
 
 // ---------------------------------------------------------------------------
 // Number formatting
@@ -85,6 +86,16 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
   const [dragOverCol, setDragOverCol] = useState<string | null>(null);
   const tableWrapRef = useRef<HTMLDivElement>(null);
   const [scrollWindow, setScrollWindow] = useState({ top: 0, height: 640, header: 30, rowHeight: 28 });
+  // Match the existing compact CSS layout. Do not construct hundreds of metric
+  // columns which it hides; restore them when the viewport becomes wider.
+  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 600px)").matches);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 600px)");
+    const update = () => setCompact(query.matches);
+    query.addEventListener("change", update);
+    update();
+    return () => query.removeEventListener("change", update);
+  }, []);
 
   const allRows = records ?? (experimentLabel ? allExperiments.value : plotExperiments.value);
   const experiments = useMemo(() => allRows.filter(e => (ideaId == null || e.idea_id === ideaId) && (!experimentLabel || String(e.label ?? e.id) === experimentLabel)), [allRows, ideaId, experimentLabel]);
@@ -420,7 +431,7 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
   return (
     <div class="table-panel">
       <div class="table-wrap" ref={tableWrapRef}>
-        <table aria-rowcount={sorted.length + 1}>
+        <table aria-rowcount={sorted.length + 1} aria-colcount={tableColumnCount}>
           <thead>
             <tr>
               <th style="width: 16px"></th>
@@ -448,11 +459,12 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
               >
                 Status{sortArrow("status")}
               </th>
-              <th class={thClass("started")} onClick={() => handleSort("started")}>Started{sortArrow("started")}</th>
-              <th class={thClass("runtime")} onClick={() => handleSort("runtime")}>Runtime{sortArrow("runtime")}</th>
-              {visibleMetrics.map((mk) => (
+              {!compact && <th class={thClass("started")} onClick={() => handleSort("started")}>Started{sortArrow("started")}</th>}
+              {!compact && <th class={thClass("runtime")} onClick={() => handleSort("runtime")}>Runtime{sortArrow("runtime")}</th>}
+              {!compact && visibleMetrics.map((mk, index) => (
                 <th
                   key={mk}
+                  aria-colindex={index + 8}
                   class={`metric-val${thClass(mk, true)}`}
                   onClick={() => handleSort(mk)}
                   title={mk}
@@ -489,7 +501,7 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
                   {fmtMetricName(mk)}{sortArrow(mk)}
                 </th>
               ))}
-              {hiddenCols.size > 0 && (
+              {!compact && hiddenCols.size > 0 && (
                 <th class="table-colmenu-th">
                   <button
                     type="button"
@@ -568,10 +580,9 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
                       </Badge>
                     )}
                   </td>
-                  <td class="experiment-timing-cell">{!exp._ideaMean && <ExperimentStart exp={exp} />}</td>
-                  <td class="experiment-timing-cell">{!exp._ideaMean && <ExperimentRuntime exp={exp} />}</td>
-                  {visibleMetrics.map((mk) => {
-                    const v = resolveNumericValue(exp, mk);
+                  {!compact && <td class="experiment-timing-cell">{!exp._ideaMean && <ExperimentStart exp={exp} />}</td>}
+                  {!compact && <td class="experiment-timing-cell">{!exp._ideaMean && <ExperimentRuntime exp={exp} />}</td>}
+                  {!compact && compactMetricCells(visibleMetrics, metric, mk => resolveNumericValue(exp, mk)).map(({ key: mk, index, span, value: v }) => {
                     const isSelected = mk === metric;
                     // Color-code selected metric column by value quality
                     let valColor: string | undefined;
@@ -591,6 +602,8 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
                     return (
                       <td
                         key={mk}
+                        colspan={span}
+                        aria-colindex={index + 8}
                         class={`metric-val${isSelected ? " metric-selected" : ""}`}
                         style={valColor ? { color: valColor, fontWeight: valColor === "var(--green)" ? "700" : undefined } : undefined}
                       >
@@ -598,7 +611,7 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
                       </td>
                     );
                   })}
-                  {hiddenCols.size > 0 && <td />}
+                  {!compact && hiddenCols.size > 0 && <td aria-colindex={tableColumnCount} />}
                 </tr>
               );
             })}
