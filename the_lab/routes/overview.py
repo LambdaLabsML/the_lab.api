@@ -1381,6 +1381,7 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
         if last is None or last[0] != etag:
             graph = get_graph()
             chart = _build_chart_data()
+            data: dict[str, object]
             if view == "text":
                 data = {"text_version": text_version, **{
                     key: _chart_columns([{"id": row["id"], "description": row.get("description")} for row in rows])
