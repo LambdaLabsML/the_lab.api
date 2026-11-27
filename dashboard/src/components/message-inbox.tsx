@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { MessageWindowCache } from "../lib/message-window-cache";
 import { getDashboardInbox } from "../state/api";
 import { RequestInbox } from "./request-inbox";
 import { inboxView, inboxFilter, inboxUnreadCount, savedConversations, savedConversationFocus, inboxQuery, inboxStatus, inboxSender, repliesUnreadOnly } from "../state/inbox";
@@ -58,6 +59,8 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   const refreshPending = useRef(false);
   const nextRef = useRef<number | null>(null);
   const snapshot = useRef<Parameters<typeof getDashboardInbox>[0] | null>(null);
+  const snapshotKey = useRef("");
+  const firstPages = useRef(new MessageWindowCache<DashboardInboxPage>());
   const pagesLoaded = useRef(0);
   const initialReadEffect = useRef(true);
   const view = inboxView.value;
@@ -73,6 +76,9 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     sent_ids: dashboardSentMessageIds(), read_ids: Object.keys(read).filter(id => read[id]).map(Number),
     saved_threads: saved, saved_focus: savedFocus,
   };
+  // Include the implicit API identity as well as every explicit filter/read
+  // input. A return to another person's inbox must never reuse these rows.
+  snapshotKey.current = JSON.stringify([name, snapshot.current]);
   const load = useCallback(async (append = false, replace = false) => {
     if (inboxView.peek() === "requests") return;
     if (!snapshot.current || (append && nextRef.current == null)) return;
@@ -81,13 +87,18 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
     const abort = new AbortController(); controller.current = abort;
     busy.current = true; setLoading(true); setError(null);
     const body = { ...snapshot.current, sent_ids: dashboardSentMessageIds(), ...(append ? { before_id: nextRef.current! } : {}) };
+    const key = snapshotKey.current;
     try {
       const page = await getDashboardInbox(body, abort.signal);
       if (!alive.current || token !== request.current) return;
+      // Read state can change while the request is running, before the reset
+      // effect gets a chance to abort it. Reconcile the latest scope instead.
+      if (key !== snapshotKey.current) { refreshPending.current = true; return; }
+      if (!append) firstPages.current.set(key, page);
       // A refreshed first page updates loaded rows without deleting older
       // pages. Their query/identity is unchanged; filtering resets separately.
       setRows(previous => {
-        const state = snapshot.current!;
+        const state = body;
         const readSet = new Set(state.read_ids);
         const keep = previous.filter(row => {
           if (state.view === "saved") return state.saved_threads.includes(row.id);
@@ -98,7 +109,7 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
         for (const row of page.threads) merged.set(row.id, row);
         return [...merged.values()].sort((a,b) => b.cursor_id - a.cursor_id);
       });
-      if (snapshot.current?.view === "replies") {
+      if (body.view === "replies") {
         setReplies(previous => {
           const merged = new Map((replace || !append ? [] : previous).map(r => [r.id, r]));
           if (!append && !replace) for (const r of previous) merged.set(r.id, r);
@@ -125,21 +136,36 @@ export function MessageInbox({ selectedId, agents, onSelect, onNew, onMetadata, 
   useEffect(() => { alive.current = true; return () => { alive.current = false; request.current++; controller.current?.abort(); }; }, []);
   // Query and identity changes reset the cursor. Read-state updates refresh
   // counts without scrolling the list back to the top.
-  useEffect(() => {
+  useLayoutEffect(() => {
     controller.current?.abort(); refreshPending.current = false;
     request.current++; busy.current = false; nextRef.current = null; pagesLoaded.current = 0;
-    setRows([]); setReplies([]); setNext(null);
+    const cached = firstPages.current.get(snapshotKey.current);
+    setRows(cached?.threads ?? []); setReplies(cached?.replies ?? []);
+    setNext(cached?.next_before_id ?? null); nextRef.current = cached?.next_before_id ?? null;
+    setTotal(cached?.total ?? 0); setError(null); setLoading(false);
+    if (cached) {
+      pagesLoaded.current = 1;
+      setCounts(cached.counts); inboxUnreadCount.value = cached.counts.for_you;
+      onMetadata(cached.threads);
+    }
     if (list.current) list.current.scrollTop = 0;
-    const timer = setTimeout(() => { void load(false, true); }, query ? 250 : 0);
+    // Cached pages are immediately usable, and always revalidated. Debounce
+    // typing only; clearing search and changing views start their fetch now.
+    if (!query) { void load(false, true); return; }
+    setLoading(true);
+    const timer = setTimeout(() => { void load(false, true); }, 250);
     return () => clearTimeout(timer);
   }, [view, filter, query, status, sender, name, aliases, unreadOnly]);
   useEffect(() => { if (initialReadEffect.current) { initialReadEffect.current = false; return; } const timer = setTimeout(() => { void load(); }, 600); return () => clearTimeout(timer); }, [read, saved, savedFocus]);
   useEffect(() => {
     const refresh = () => { void load(); };
     const showPersonal = () => {
+      const generation = request.current;
       setQuery(""); setStatus("all"); setSender("");
       if (list.current) list.current.scrollTop = 0;
-      setTimeout(() => { if (alive.current) void load(false, true); }, 0);
+      // A changed filter already starts a replacement request in the reset
+      // effect. Only request explicitly when that effect did not run.
+      setTimeout(() => { if (alive.current && request.current === generation) void load(false, true); }, 0);
     };
     window.addEventListener("the-lab:refresh-inbox", refresh);
     window.addEventListener("the-lab:show-inbox", showPersonal);
