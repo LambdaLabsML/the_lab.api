@@ -87,12 +87,6 @@ class SavedFilter(_FilterIdentity, total=False):
     archived: bool
 
 
-class IdeaRecord(TypedDict):
-    id: int
-    parent_ids: list[int]
-
-
-
 class FilterError(ValueError):
     """A filter expression that does not parse, or refers to an unknown filter."""
 
@@ -305,16 +299,6 @@ def refs(node: Node) -> set[str]:
     return set()
 
 
-def _uses_ancestry(node: Node) -> bool:
-    if node[0] == "under":
-        return True
-    if node[0] in ("and", "or"):
-        return _uses_ancestry(node[1]) or _uses_ancestry(node[2])
-    if node[0] == "not":
-        return _uses_ancestry(node[1])
-    return False
-
-
 # ── Evaluation ───────────────────────────────────────────────────────────────
 
 _MISSING = object()
@@ -418,10 +402,6 @@ def compile_expr(expr: str, ctx: Context, *, exclude: list[str] | None = None,
     if _depth > MAX_REF_DEPTH:
         raise FilterError("saved filters refer to each other too deeply")
     node = parse(expr)
-    # Capture ancestry while the caller's services are bound. Predicates can
-    # outlive that binding and must keep selecting from the original graph.
-    if _uses_ancestry(node):
-        ctx.idea_children()
     under_cache: dict[int, set[int]] = {}
 
     def descendants(root: int) -> set[int]:
@@ -464,6 +444,9 @@ def compile_expr(expr: str, ctx: Context, *, exclude: list[str] | None = None,
         if n[0] == "ref":
             return ref_preds[n[1]]
         if n[0] == "under":
+            # Capture the graph while the caller's services are bound, even
+            # when this branch will later be skipped by short-circuiting.
+            ctx.idea_children()
             root = n[1]
             return lambda exp: exp.get("idea_id") in descendants(root)
         field = n[1]
@@ -509,11 +492,16 @@ def compile_expr(expr: str, ctx: Context, *, exclude: list[str] | None = None,
     return pred
 
 
-def idea_children(ideas: Iterable[IdeaRecord]) -> dict[int, list[int]]:
+def idea_children(ideas: Iterable[Mapping[str, object]]) -> dict[int, list[int]]:
+    """Index valid edges; malformed legacy rows must not hide valid ancestry."""
     out: dict[int, list[int]] = {}
     for idea in ideas:
-        for pid in idea.get("parent_ids") or []:
-            out.setdefault(pid, []).append(idea["id"])
+        idea_id, parents = idea.get("id"), idea.get("parent_ids")
+        if not isinstance(idea_id, int) or not isinstance(parents, (list, tuple)):
+            continue
+        for parent_id in parents:
+            if isinstance(parent_id, int):
+                out.setdefault(parent_id, []).append(idea_id)
     return out
 
 

@@ -172,6 +172,14 @@ class FilterEdgeTests(unittest.TestCase):
         self.assertTrue(self.pred("idea under 99", children=children)({"idea_id": 99}))
         self.assertFalse(pred({}))
 
+    def test_idea_records_keep_valid_edges_among_malformed_legacy_rows(self):
+        ideas = [{}, {"parent_ids": None}, {"id": 1}, {"id": 2, "parent_ids": []},
+                 {"id": 3, "parent_ids": (1, 2)}, {"id": 4, "parent_ids": [1]},
+                 {"id": "child", "parent_ids": [1]}, {"id": 5, "parent_ids": 1},
+                 {"id": 6, "parent_ids": "1"}, {"id": 7, "parent_ids": {1: "bad"}},
+                 {"id": 8, "parent_ids": [1, "parent", None, 2]}]
+        self.assertEqual(F.idea_children(ideas), {1: [3, 4, 8], 2: [3, 8]})
+
     def test_lazy_ancestry_is_resolved_once_across_saved_predicates(self):
         calls = []
         def load_children():
