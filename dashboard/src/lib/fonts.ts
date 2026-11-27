@@ -20,8 +20,10 @@ export const DEFAULT_PAIRING: FontPairing = {
   uiFont: "'JetBrains Mono', 'SF Mono', 'Fira Code', monospace",
   monoFont: "'JetBrains Mono', monospace",
   load: async () => {
-    await import("@fontsource/jetbrains-mono/400.css");
-    await import("@fontsource/jetbrains-mono/700.css");
+    await Promise.all([
+      import("@fontsource/jetbrains-mono/400.css"),
+      import("@fontsource/jetbrains-mono/700.css"),
+    ]);
   },
 };
 
@@ -43,10 +45,12 @@ export const FONT_PAIRINGS: FontPairing[] = [
     uiFont: "'IBM Plex Sans', Helvetica, sans-serif",
     monoFont: "'IBM Plex Mono', 'Fira Code', monospace",
     load: async () => {
-      await import("@fontsource/ibm-plex-sans/400.css");
-      await import("@fontsource/ibm-plex-sans/600.css");
-      await import("@fontsource/ibm-plex-mono/400.css");
-      await import("@fontsource/ibm-plex-mono/600.css");
+      await Promise.all([
+        import("@fontsource/ibm-plex-sans/400.css"),
+        import("@fontsource/ibm-plex-sans/600.css"),
+        import("@fontsource/ibm-plex-mono/400.css"),
+        import("@fontsource/ibm-plex-mono/600.css"),
+      ]);
     },
   },
   {
@@ -55,9 +59,11 @@ export const FONT_PAIRINGS: FontPairing[] = [
     uiFont: "'Mona Sans', system-ui, sans-serif",
     monoFont: "'JetBrains Mono', monospace",
     load: async () => {
-      await import("@fontsource/mona-sans/400.css");
-      await import("@fontsource/mona-sans/600.css");
-      await import("@fontsource/jetbrains-mono/400.css");
+      await Promise.all([
+        import("@fontsource/mona-sans/400.css"),
+        import("@fontsource/mona-sans/600.css"),
+        import("@fontsource/jetbrains-mono/400.css"),
+      ]);
     },
   },
   {
@@ -66,9 +72,11 @@ export const FONT_PAIRINGS: FontPairing[] = [
     uiFont: "'Sora', system-ui, sans-serif",
     monoFont: "'JetBrains Mono', monospace",
     load: async () => {
-      await import("@fontsource/sora/400.css");
-      await import("@fontsource/sora/600.css");
-      await import("@fontsource/jetbrains-mono/400.css");
+      await Promise.all([
+        import("@fontsource/sora/400.css"),
+        import("@fontsource/sora/600.css"),
+        import("@fontsource/jetbrains-mono/400.css"),
+      ]);
     },
   },
   {
@@ -77,9 +85,11 @@ export const FONT_PAIRINGS: FontPairing[] = [
     uiFont: "'Space Grotesk', system-ui, sans-serif",
     monoFont: "'IBM Plex Mono', 'Fira Code', monospace",
     load: async () => {
-      await import("@fontsource/space-grotesk/400.css");
-      await import("@fontsource/space-grotesk/600.css");
-      await import("@fontsource/ibm-plex-mono/400.css");
+      await Promise.all([
+        import("@fontsource/space-grotesk/400.css"),
+        import("@fontsource/space-grotesk/600.css"),
+        import("@fontsource/ibm-plex-mono/400.css"),
+      ]);
     },
   },
 ];

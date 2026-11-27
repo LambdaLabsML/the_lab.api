@@ -31,6 +31,9 @@ export default defineConfig({
   build: {
     outDir: "../the_lab/static",
     emptyOutDir: true,
+    // Keep font subsets behind their @font-face unicode-range. Inlining
+    // makes every visitor download them when the font stylesheet loads.
+    assetsInlineLimit: (path) => /\.woff2?$/.test(path) ? false : undefined,
     rollupOptions: {
       output: {
         // Stable vendor chunk: app deploys (several a day) no longer
