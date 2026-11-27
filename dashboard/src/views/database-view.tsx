@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { databaseTab, databaseScope } from "../state/database";
-import { useSetting } from "../state/settings";
+import { filterText, useSetting } from "../state/settings";
 import { getIdea } from "../state/api";
 import type { Experiment } from "../lib/types";
 import { allIdeas, researchTextReady } from "../state/signals";
@@ -31,6 +31,8 @@ export function DatabaseView() {
     }, 200);
     return () => clearTimeout(timer);
   }, [tab, scope]);
+  const textReady = researchTextReady.value;
+  const tableReady = textReady || !filterText.value.trim();
   const ideaSource = tab === "ideas" ? allIdeas.value : undefined;
   const query = tab === "ideas" ? ideaQuery.value.toLowerCase() : "";
   const ideas = useMemo(() => ideaSource
@@ -43,10 +45,10 @@ export function DatabaseView() {
     {!scope && <FilterBar />}
     {scopeError && <p role="status">Could not load the selected experiment. Showing available records.</p>}
     <section class={`database-content${tab === "experiments" ? " database-content--table" : ""}`} role="tabpanel" aria-label={tab}>
-      {!textReady && <p role="status">Loading complete research text…</p>}
-      {textReady && tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
+      {!textReady && <p role="status">{tab === "experiments" && tableReady ? "Descriptions show previews while complete text loads." : "Loading complete research text…"}</p>}
+      {tableReady && tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
       {textReady && tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} /><div class="database-ideas">{ideas.length ? ideas.map(idea => <button class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>) : <p>No matching ideas.</p>}</div></>}
-      {textReady && tab === "graph" && <DagView />}
+      {tab === "graph" && <DagView />}
       {textReady && tab === "log" && <LogView />}
     </section>
   </main>;

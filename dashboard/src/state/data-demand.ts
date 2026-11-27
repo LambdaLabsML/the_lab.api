@@ -1,7 +1,9 @@
 /** Heavy research data is requested only while a research view is visible. */
 export let researchDataVisible = false;
+export let researchPreviewAllowed = false;
 let onChange: (() => void) | null = null;
-export function setResearchDataVisible(value: boolean): void {
+export function setResearchDataVisible(value: boolean, previewAllowed = false): void {
+  researchPreviewAllowed = previewAllowed;
   if (value === researchDataVisible) return;
   researchDataVisible = value;
   onChange?.();

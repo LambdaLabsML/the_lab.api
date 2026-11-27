@@ -11,7 +11,7 @@ import { useRef, useEffect, useLayoutEffect, useState } from "preact/hooks";
 import { navigateToIdea } from "../lib/navigate";
 import { SearchFilter, type FilterItem } from "../components/search-filter/search-filter";
 import type { IdeaNode, StationPos, SubwayLayout } from "../lib/types";
-import { graphData, currentLayout, highlightedIdea, allIdeas, allExperiments, runningProgress } from "../state/signals";
+import { graphData, researchTextReady, currentLayout, highlightedIdea, allIdeas, allExperiments, runningProgress } from "../state/signals";
 import { colorMode, selectedIdea, selectedMetric, activeTagFilters, tagFilterMode, reverseTime, showAbandoned, showConcluded, showRunning, colorTheme, showNodeText } from "../state/settings";
 import { useSetting } from "../state/settings";
 import { _ideaHasGlobalImprovement, resetGlobalBestBeforeCache, isLowerBetter } from "../lib/colors";
@@ -882,13 +882,14 @@ export function DagView() {
           TEXT flips showNodeText (off → compact node-only map, labels hidden);
           MINI flips improvementsOnly (the existing compact-only mode). */}
       <div class="subway-toolbar" role="group" aria-label="Graph controls">
+        {!researchTextReady.value && <span role="status">Loading searchable idea text…</span>}
         <SearchFilter
           class="subway-search"
           placeholder="find idea…"
           applied={[]}
           suggest={(q, category) => {
             // graph only has ideas; "idea:" lists all, other prefixes match nothing
-            if (category && category !== "idea") return [];
+            if (!researchTextReady.value || (category && category !== "idea")) return [];
             const query = q.trim().toLowerCase();
             if (!query && !category) return [];
             const out: FilterItem[] = [];

@@ -1,4 +1,4 @@
-import { researchDataVisible, subscribeDataDemand } from "./data-demand";
+import { researchDataVisible, researchPreviewAllowed, subscribeDataDemand } from "./data-demand";
 import { knownExperimentLabels } from "./references";
 // ------------------------------------------------------------
 // Centralized polling setup.
@@ -27,13 +27,14 @@ import { knownExperimentLabels } from "./references";
 //   costs       60 s         60 s   (pull-sampled server-side; no events)
 // ------------------------------------------------------------
 
-import { getBacklog, getResearchData, getAllIdeas, getExperimentProgress } from "./api";
+import { getBacklog, getResearchData, getResearchText, getAllIdeas, getExperimentProgress } from "./api";
 import { batch } from "@preact/signals";
 import { progressPct } from "../lib/progress";
 import { resetGlobalBestBeforeCache, setMetricDirectionOverrides } from "../lib/colors";
 import {
   backlogData,
   graphData,
+  researchTextReady,
   allExperiments,
   allIdeas,
   logEntries,
@@ -70,6 +71,19 @@ export function _setStreamHealthProbe(fn: () => boolean): void {
 
 let backlogInflight: Promise<void> | null = null;
 let chartInflight: Promise<void> | null = null;
+let reconcileRequested = false;
+let initialPreviewRequested = false;
+let researchPatchOverflow = false;
+// Live events received while a snapshot travels must win when it arrives.
+let researchPatches: (() => void)[] | null = null;
+function recordResearchPatch(replay: () => void): void {
+  if (!researchPatches || researchPatchOverflow) return;
+  if (researchPatches.length >= 4096) {
+    // Bound memory even on a stalled connection with a busy event stream.
+    researchPatchOverflow = true;
+    researchPatches = [];
+  } else researchPatches.push(replay);
+}
 let appliedResearch: Awaited<ReturnType<typeof getResearchData>> | null = null;
 let logInflight: Promise<void> | null = null;
 let agentCostInflight: Promise<void> | null = null;
@@ -120,61 +134,84 @@ function pollGraph(): Promise<void> {
   return pollChartData();
 }
 
+function applyResearchSnapshot(snapshot: Awaited<ReturnType<typeof getResearchData>>): boolean {
+  const patches = researchPatches ?? [];
+  researchPatches = null;
+  if (researchPatchOverflow) {
+    researchPatchOverflow = false;
+    reconcileRequested = true;
+    return false;
+  }
+  if (snapshot === appliedResearch) return true;
+  const { graph, chart: data } = snapshot;
+  const running: Experiment[] = data.running.map(e => ({ ...e, _running: true }));
+  const merged = [...data.experiments, ...running];
+  merged.sort(compareExps);
+  setMetricDirectionOverrides(data.metric_directions);
+  resetGlobalBestBeforeCache();
+  const progress: Record<string, number> = {};
+  for (const e of running) {
+    const pct = progressPct(e.metrics as Record<string, unknown> | undefined);
+    if (typeof pct === "number") progress[e.label || String(e.id)] = pct;
+  }
+  batch(() => {
+    const updated = { ...allIdeas.value };
+    for (const node of graph.nodes) updated[node.id] = { ...updated[node.id], ...node };
+    graphData.value = graph;
+    allIdeas.value = updated;
+    allExperiments.value = merged;
+    runningProgress.value = progress;
+    researchTextReady.value = snapshot.textComplete;
+    for (const replay of patches) replay();
+  });
+  appliedResearch = snapshot;
+  return true;
+}
+
 function pollChartData(): Promise<void> {
   if (!researchDataVisible) return Promise.resolve();
   if (chartInflight) return chartInflight;
   chartInflight = (async () => {
     try {
-      const snapshot = await getResearchData();
-      if (snapshot === appliedResearch) return;
-      const { graph, chart: data } = snapshot;
-      // Mark running experiments with a synthetic flag (matches dashboard.html behaviour).
-      const running: Experiment[] = data.running.map((e) => ({
-        ...e,
-        _running: true,
-      }));
-      const merged = [...data.experiments, ...running];
-      merged.sort(compareExps);
-      setMetricDirectionOverrides(data.metric_directions);
-      resetGlobalBestBeforeCache();
-      batch(() => {
-        const updated = { ...allIdeas.value };
-        for (const node of graph.nodes) updated[node.id] = { ...updated[node.id], ...node };
-        graphData.value = graph;
-        allIdeas.value = updated;
-        allExperiments.value = merged;
-      });
-      appliedResearch = snapshot;
-
-      // Progress pct for running experiments. /chart-data already embeds the
-      // flattened progress body in each running row's metrics (pct_complete
-      // included), so only rows WITHOUT it need a per-experiment request —
-      // previously every chart poll fired one GET /progress per running exp.
-      const progress: Record<string, number> = {};
-      const missing: string[] = [];
-      for (const e of running) {
+      researchPatches = [];
+      const preview = appliedResearch == null && !initialPreviewRequested && researchPreviewAllowed;
+      initialPreviewRequested = true;
+      const snapshot = await getResearchData(preview);
+      const previewPatches = researchPatches;
+      if (!applyResearchSnapshot(snapshot)) return;
+      if (!snapshot.textComplete) {
+        // Hydration reconstructs the original wire preview. Carry its in-flight
+        // event patches forward as well as events received during text transfer.
+        researchPatches = previewPatches ?? [];
+        // Begin the text transfer after publishing all graph nodes, edges and
+        // metric rows. Direct Database opens request the full snapshot first.
+        if (!applyResearchSnapshot(await getResearchText(snapshot, () => {
+          // A version mismatch starts a new authoritative request; earlier
+          // events are already included in that server generation.
+          researchPatches = [];
+          researchPatchOverflow = false;
+        }))) return;
+      }
+      const missing = allExperiments.value.filter(e => e._running &&
+        progressPct(e.metrics as Record<string, unknown> | undefined) == null);
+      await Promise.all(missing.map(async e => {
         const label = e.label || String(e.id);
-        const m = e.metrics as Record<string, unknown> | undefined;
-        const pct = progressPct(m);
-        if (typeof pct === "number") progress[label] = pct;
-        else if (label) missing.push(label);
-      }
-      if (missing.length > 0) {
-        await Promise.all(
-          missing.map(async (label) => {
-            try {
-              const resp = await getExperimentProgress(label);
-              const pct = progressPct(resp.progress as Record<string, unknown> | undefined);
-              if (typeof pct === "number") progress[label] = pct;
-            } catch { /* ignore */ }
-          }),
-        );
-      }
-      runningProgress.value = progress;
+        try {
+          const response = await getExperimentProgress(label);
+          // A newer live progress report always wins over this fallback read.
+          if (runningProgress.value[label] == null && allExperiments.value.some(row => row._running && (row.label || String(row.id)) === label)) {
+            const pct = progressPct(response.progress as Record<string, unknown> | undefined);
+            if (typeof pct === "number") runningProgress.value = { ...runningProgress.value, [label]: pct };
+          }
+        } catch { /* Keep metrics already loaded. */ }
+      }));
     } catch {
-      // Network error — keep stale data.
+      // Keep the populated graph; retry the exact text/full snapshot next poll.
     } finally {
+      researchPatches = null;
+      researchPatchOverflow = false;
       chartInflight = null;
+      if (reconcileRequested) { reconcileRequested = false; void pollChartData(); }
     }
   })();
   return chartInflight;
@@ -338,6 +375,7 @@ function compareExps(a: Experiment, b: Experiment): number {
  * Returns false when the caller should fall back to a full refresh.
  */
 export function patchExperiment(row: Partial<Experiment>): boolean {
+  recordResearchPatch(() => patchExperiment(row));
   if (!row || (!row.label && row.id == null)) return false;
   const key = row.label ?? String(row.id);
   const list = allExperiments.value;
@@ -383,6 +421,7 @@ export function patchExperiment(row: Partial<Experiment>): boolean {
 
 /** Remove an experiment row entirely (experiment_deleted). */
 export function removeExperiment(key: string): void {
+  recordResearchPatch(() => removeExperiment(key));
   const list = allExperiments.value;
   const next = list.filter((e) => (e.label || String(e.id)) !== key);
   if (next.length !== list.length) {
@@ -396,6 +435,7 @@ export function removeExperiment(key: string): void {
  *  Returns false for unknown nodes — new ideas need a full graph fetch
  *  (edges/layout). Computed graph flags (has_running, …) are preserved. */
 export function patchIdea(idea: Partial<IdeaNode> & { id: number }): boolean {
+  recordResearchPatch(() => patchIdea(idea));
   if (!idea || idea.id == null) return false;
   const cur = allIdeas.value[idea.id];
   allIdeas.value = { ...allIdeas.value, [idea.id]: { ...cur, ...idea } as IdeaNode };
@@ -427,6 +467,7 @@ function numericMetrics(obj: Record<string, unknown>, prefix = ""): Record<strin
  *  first progress report and moves live (the old 30s /chart-data poll did
  *  this; as a slow reconcile it no longer can). */
 export function patchProgress(label: string, prog: Record<string, unknown>): void {
+  recordResearchPatch(() => patchProgress(label, prog));
   if (!label || !prog || typeof prog !== "object") return;
   const pct = progressPct(prog);
   if (typeof pct === "number") {
@@ -457,11 +498,13 @@ function clearProgress(label: string): void {
 
 /** Re-fetch graph data immediately (e.g. after suggesting an idea). */
 export function refreshGraphData(): Promise<void> {
+  if (chartInflight) reconcileRequested = true;
   return pollGraph();
 }
 
 /** Re-fetch chart data immediately regardless of the chartOpen setting. */
 export function refreshChartData(): Promise<void> {
+  if (chartInflight) reconcileRequested = true;
   return pollChartData();
 }
 

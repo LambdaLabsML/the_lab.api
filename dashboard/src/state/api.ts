@@ -27,7 +27,7 @@ import type {
 } from "../lib/types";
 import { myName, messagesMyNames } from "./settings";
 import { nameToSlug } from "../lib/identity";
-import { decodeResearchData, type ResearchData } from "../lib/research-data";
+import { completeResearchText, decodeResearchData, type ResearchData, type ResearchSnapshot, type ResearchText } from "../lib/research-data";
 
 /** This browser's `as_user` slug, or {} once there's no name set — spread
  *  into a POST body so every composer identifies the same way automatically. */
@@ -73,26 +73,47 @@ export async function getChartData(): Promise<ChartDataResponse> {
   return fetchJson<ChartDataResponse>("/api/v1/chart-data");
 }
 
-let researchSnapshot: { etag: string; data: ReturnType<typeof decodeResearchData> } | null = null;
-export async function getResearchData() {
+let researchSnapshot: { etag: string; data: ResearchSnapshot } | null = null;
+const previewFullValidators = new WeakMap<ResearchSnapshot, string>();
+
+/** Full snapshots remain the conditional polling/reconciliation contract. */
+export async function getResearchData(preview = false): Promise<ResearchSnapshot> {
   const headers: Record<string, string> = { "X-The-Lab-Source": "dashboard" };
-  if (researchSnapshot) headers["If-None-Match"] = researchSnapshot.etag;
-  const response = await fetch("/api/v1/dashboard/research-data", { headers });
+  if (!preview && researchSnapshot) headers["If-None-Match"] = researchSnapshot.etag;
+  const response = await fetch(`/api/v1/dashboard/research-data${preview ? "?view=preview" : ""}`, { headers });
   if (response.status === 304 && researchSnapshot) return researchSnapshot.data;
   // Allow cached/new frontend assets to work during a rolling server restart.
   if (response.status === 404) {
     const [graph, chart] = await Promise.all([getGraph(), getChartData()]);
-    return { graph, chart };
+    return { graph, chart, textComplete: true };
   }
   if (!response.ok) throw new Error(`Research data returned ${response.status}`);
   const etag = response.headers.get("ETag");
-  if (etag && researchSnapshot?.etag === etag) {
+  if (!preview && etag && researchSnapshot?.etag === etag) {
     void response.body?.cancel();
     return researchSnapshot.data;
   }
   const data = decodeResearchData(await response.json() as ResearchData);
-  if (etag) researchSnapshot = { etag, data };
+  if (!preview && etag) researchSnapshot = { etag, data };
+  const fullValidator = response.headers.get("X-The-Lab-Full-ETag");
+  if (preview && fullValidator) previewFullValidators.set(data, fullValidator);
   return data;
+}
+
+/** Finish the one cold preview without downloading graph metrics twice. */
+export async function getResearchText(snapshot: ResearchSnapshot, onFullRefresh?: () => void): Promise<ResearchSnapshot> {
+  if (snapshot.textComplete) return snapshot;
+  const response = await fetch(`/api/v1/dashboard/research-data?view=text&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
+    headers: { "X-The-Lab-Source": "dashboard" },
+  });
+  const fullRefresh = () => { onFullRefresh?.(); return getResearchData(); };
+  if (response.status === 409 || response.status === 404) return fullRefresh();
+  if (!response.ok) throw new Error(`Research text returned ${response.status}`);
+  const result = completeResearchText(snapshot, await response.json() as ResearchText);
+  if (!result) return fullRefresh();
+  const etag = previewFullValidators.get(snapshot);
+  if (etag) researchSnapshot = { etag, data: result };
+  return result;
 }
 
 // ---------------------------------------------------------------------------

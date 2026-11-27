@@ -1293,7 +1293,16 @@ def _chart_data_etag() -> str:
 
 _chart_data_last: tuple[str, dict] | None = None
 _research_data_last: tuple[str, bytes, dict[str, bytes]] | None = None
+_research_preview_last: tuple[str, bytes, dict[str, bytes]] | None = None
+_research_text_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_data_lock = threading.Lock()
+_RESEARCH_PREVIEW_CHARS = 160
+
+
+def _research_text_version() -> str:
+    # Progress files change frequently but do not change descriptions.
+    parts = [_ETAG_PROCESS_NONCE, bindings.identity, str(bindings.store.version)]
+    return hashlib.blake2b("|".join(parts).encode(), digest_size=12).hexdigest()
 
 
 def _research_encoding(accept_encoding: str) -> str | None:
@@ -1339,43 +1348,74 @@ def _chart_columns(rows: list[dict], *, omit: tuple[str, ...] = ()) -> dict:
 
 
 @router.get("/dashboard/research-data")
-def get_research_data(request: Request):
-    """Lossless dashboard snapshot: shared idea text, columnar experiment data.
+def get_research_data(request: Request, view: Literal["full", "preview", "text"] = "full", version: str | None = None):
+    """Columnar dashboard snapshot, lossless by default.
 
+    ``view=preview`` bounds descriptions while preserving every graph/chart
+    field. ``view=text&version=...`` supplies the exact complementary text for
+    that store generation, or returns 409 so callers reconcile a full snapshot.
     The regular graph/chart APIs retain their existing agent-facing contract.
     Cache the serialized/compressed representation as well as the data: warm
     requests must not repeat JSON encoding and compression on the threadpool.
     """
-    global _research_data_last
+    global _research_data_last, _research_preview_last, _research_text_last
     encoding = _research_encoding(",".join(request.headers.getlist("accept-encoding")))
     headers = {"Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
     if encoding is None:
         return Response(status_code=406, headers=headers)
-    etag = _chart_data_etag().replace('W/"', 'W/"research-1-')
+    text_version = _research_text_version()
+    if view == "text" and version is not None and version != text_version:
+        return Response(status_code=409, headers=headers)
+    etag = (f'W/"research-text-1-{text_version}"' if view == "text" else
+            _chart_data_etag().replace('W/"', f'W/"research-{view}-2-'))
     # A common weak ETag is valid across these semantically identical JSON
     # representations. GET's If-None-Match uses weak comparison.
     headers["ETag"] = etag
+    if view == "preview":
+        headers["X-The-Lab-Full-ETag"] = etag.replace("research-preview-2-", "research-full-2-")
     validators = {tag.strip().removeprefix("W/") for tag in ",".join(request.headers.getlist("if-none-match")).split(",")}
     if "*" in validators or etag.removeprefix("W/") in validators:
         return Response(status_code=304, headers=headers)
     with _research_data_lock:
-        last = _research_data_last
+        last = {"full": _research_data_last, "preview": _research_preview_last, "text": _research_text_last}[view]
         if last is None or last[0] != etag:
             graph = get_graph()
             chart = _build_chart_data()
-            data = {
-                "nodes": _chart_columns(graph["nodes"]),
-                "edges": [[edge["from"], edge["to"]] for edge in graph["edges"]],
-                "experiments": _chart_columns(chart["experiments"], omit=("idea_description", "idea_status")),
-                "running": _chart_columns(chart["running"], omit=("idea_description", "idea_status")),
-                "metric_directions": chart["metric_directions"],
-            }
-            # Sanitize the complete published structure after projection. In
-            # particular, repeated parent descriptions are omitted above and
-            # need no redaction pass for every child experiment.
+            if view == "text":
+                data = {"text_version": text_version, **{
+                    key: _chart_columns([{"id": row["id"], "description": row.get("description")} for row in rows])
+                    for key, rows in (("nodes", graph["nodes"]), ("experiments", chart["experiments"]), ("running", chart["running"]))
+                }}
+            else:
+                def descriptions(rows):
+                    if view == "full":
+                        return rows
+                    # Complete credential patterns are redacted before clipping.
+                    # Never clip raw quoted secrets and then sanitize the prefix.
+                    return [{**row, "description": redacted_excerpt(row.get("description") or "", _RESEARCH_PREVIEW_CHARS)}
+                            for row in rows]
+                data = {
+                    "nodes": _chart_columns(descriptions(graph["nodes"])),
+                    "edges": [[edge["from"], edge["to"]] for edge in graph["edges"]],
+                    "experiments": _chart_columns(descriptions(chart["experiments"]), omit=("idea_description", "idea_status")),
+                    "running": _chart_columns(descriptions(chart["running"]), omit=("idea_description", "idea_status")),
+                    "metric_directions": chart["metric_directions"],
+                    "text_complete": view == "full",
+                    "text_version": text_version,
+                }
+            # A text response must belong to exactly one store generation. If
+            # a writer raced the read, the client reconciles with a fresh full
+            # snapshot instead of joining descriptions from different versions.
+            if view == "text" and _research_text_version() != text_version:
+                return Response(status_code=409, headers=headers)
             raw = json.dumps(client_data(data), separators=(",", ":"), ensure_ascii=False).encode()
             last = (etag, raw, {})
-            _research_data_last = last
+            if view == "full":
+                _research_data_last = last
+            elif view == "preview":
+                _research_preview_last = last
+            else:
+                _research_text_last = last
         content = last[1]
         if encoding != "identity":
             encoded = last[2].get(encoding)

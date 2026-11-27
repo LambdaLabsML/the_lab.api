@@ -4,7 +4,7 @@ import { registerExperimentSurface } from "../experiment-actions";
 import { useRef, useEffect, useMemo, useState } from "preact/hooks";
 import { Chart } from "chart.js/auto";
 import type { ChartEvent, ChartType, PointStyle } from "chart.js";
-import { allExperiments, allIdeas, currentLayout, highlightedIdea, cloneChartPanel, updatePanelTitle, runningProgress } from "../../state/signals";
+import { allExperiments, allIdeas, researchTextReady, currentLayout, highlightedIdea, cloneChartPanel, updatePanelTitle, runningProgress } from "../../state/signals";
 import { chartNavClick } from "../../lib/hooks";
 import { IconButton, experimentTipContent } from "../ui";
 import { CtlIcon, CtlSearch, CtlToggle, MetricPicker } from "./chart-controls";
@@ -172,7 +172,8 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
   const localQuery = plotFilter.value;
   const globalQuery = filterText.value;
   const ideaMap = allIdeas.value;
-  const experiments = useMemo(() => allRows.filter(e => inSelection(e) && matchesPlotSearch(e, ideaMap[e.idea_id]?.description ?? "", localQuery)), [allRows, selection, localQuery, globalQuery, ideaMap]);
+  const searchPending = !researchTextReady.value && !!(localQuery.trim() || globalQuery.trim());
+  const experiments = useMemo(() => searchPending ? [] : allRows.filter(e => inSelection(e) && matchesPlotSearch(e, ideaMap[e.idea_id]?.description ?? "", localQuery)), [allRows, selection, localQuery, globalQuery, ideaMap, searchPending]);
 
   // Compute chartable keys grouped by source
   const grouped = useMemo(() => collectChartKeys(allRows), [allRows]);
@@ -410,6 +411,8 @@ export function ScatterChart({ instanceId, initialXMetric, initialYMetric, hideC
     }
     chart.update("none");
   }, [highlighted]);
+
+  if (searchPending) return <p role="status">Loading complete text for search…</p>;
 
   return (
     <div class="chart-col" style={{ height: "100%", display: "flex", flexDirection: "column" }}>

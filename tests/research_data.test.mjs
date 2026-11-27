@@ -24,3 +24,30 @@ test('a new lab with no ideas or experiments decodes without phantom rows', () =
   assert.deepEqual(graph, { nodes: [], edges: [] });
   assert.deepEqual(chart, { experiments: [], running: [], metric_directions: {} });
 });
+
+test('complementary text upgrades descriptions exactly while retaining every metric and edge', async () => {
+  const { completeResearchText } = await import('../dashboard/src/lib/research-data.ts');
+  const snapshot = decodeResearchData({
+    nodes: { id: [7], description: ['preview'], status: ['active'] }, edges: [[7, 8]],
+    experiments: { id: [12], idea_id: [7], description: ['run preview'], metrics: [{ accuracy: 0.8 }], attempt: [2] },
+    running: { id: [13], idea_id: [7], description: ['running preview'], metrics: [{ pct_complete: 42 }] },
+    metric_directions: { accuracy: 'maximize' }, text_complete: false, text_version: 'generation-1',
+  });
+  const text = { text_version: 'generation-1',
+    nodes: { id: [7], description: ['full idea searchable tail'] },
+    experiments: { id: [12], description: ['full experiment searchable tail'] },
+    running: { id: [13], description: ['full running searchable tail'] },
+  };
+  const complete = completeResearchText(snapshot, text);
+  assert.equal(snapshot.textComplete, false);
+  assert.equal(complete.textComplete, true);
+  assert.equal(complete.graph.nodes[0].description, text.nodes.description[0]);
+  assert.equal(complete.chart.experiments[0].idea_description, text.nodes.description[0]);
+  assert.equal(complete.chart.running[0].description, text.running.description[0]);
+  assert.equal(complete.chart.experiments[0].metrics, snapshot.chart.experiments[0].metrics);
+  assert.equal(complete.graph.edges, snapshot.graph.edges);
+  assert.equal(completeResearchText(snapshot, { ...text, text_version: 'generation-2' }), null);
+  assert.equal(completeResearchText(snapshot, { ...text, experiments: {} }), null);
+  assert.equal(completeResearchText(snapshot, { ...text, nodes: { id: [8], description: ['unrelated'] } }), null);
+  assert.equal(completeResearchText(snapshot, { ...text, running: { id: [13], description: [] } }), null);
+});

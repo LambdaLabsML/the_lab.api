@@ -7,6 +7,20 @@ export interface ResearchData {
   experiments: Columns;
   running: Columns;
   metric_directions: Record<string, string>;
+  text_complete?: boolean;
+  text_version?: string;
+}
+export interface ResearchText {
+  nodes: Columns;
+  experiments: Columns;
+  running: Columns;
+  text_version: string;
+}
+export interface ResearchSnapshot {
+  graph: GraphResponse;
+  chart: ChartDataResponse;
+  textComplete: boolean;
+  textVersion?: string;
 }
 
 function rows<T>(columns: Columns): T[] {
@@ -17,7 +31,7 @@ function rows<T>(columns: Columns): T[] {
 }
 
 /** Restore the existing UI model without transmitting idea text per run. */
-export function decodeResearchData(data: ResearchData): { graph: GraphResponse; chart: ChartDataResponse } {
+export function decodeResearchData(data: ResearchData): ResearchSnapshot {
   const nodes = rows<IdeaNode>(data.nodes);
   const ideas = new Map(nodes.map(node => [node.id, node]));
   const experiments = (columns: Columns) => rows<Experiment>(columns).map(exp => ({
@@ -28,5 +42,29 @@ export function decodeResearchData(data: ResearchData): { graph: GraphResponse; 
   return {
     graph: { nodes, edges: data.edges.map(([from, to]) => ({ from, to })) },
     chart: { experiments: experiments(data.experiments), running: experiments(data.running), metric_directions: data.metric_directions },
+    textComplete: data.text_complete !== false,
+    textVersion: data.text_version,
+  };
+}
+
+/** Join only exact, complete companion text; a mismatch needs a full refresh. */
+export function completeResearchText(snapshot: ResearchSnapshot, text: ResearchText): ResearchSnapshot | null {
+  if (!snapshot.textVersion || snapshot.textVersion !== text.text_version) return null;
+  function restore<T extends { id: number; description?: string }>(source: T[], columns: Columns): T[] | null {
+    const descriptions = new Map(rows<{ id: number; description: string }>(columns).map(row => [row.id, row.description]));
+    if (descriptions.size !== source.length || source.some(row => typeof descriptions.get(row.id) !== "string")) return null;
+    return source.map(row => ({ ...row, description: descriptions.get(row.id)! }));
+  }
+  const nodes = restore(snapshot.graph.nodes, text.nodes);
+  const experiments = restore(snapshot.chart.experiments, text.experiments);
+  const running = restore(snapshot.chart.running, text.running);
+  if (!nodes || !experiments || !running) return null;
+  const ideas = new Map(nodes.map(node => [node.id, node.description]));
+  const parentText = (source: Experiment[]) => source.map(exp => ({ ...exp, idea_description: ideas.get(exp.idea_id) ?? "" }));
+  return {
+    ...snapshot,
+    graph: { ...snapshot.graph, nodes },
+    chart: { ...snapshot.chart, experiments: parentText(experiments), running: parentText(running) },
+    textComplete: true,
   };
 }

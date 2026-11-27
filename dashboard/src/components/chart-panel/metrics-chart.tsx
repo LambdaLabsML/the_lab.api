@@ -2,7 +2,7 @@ import { usePlotControls, matchesPlotSearch } from "../../lib/hooks/use-plot-con
 import { CtlDivider, CtlSearch, CtlSeg, CtlToggle, MetricPicker } from "./chart-controls";
 import { inSelection, selectionLabels } from "../../state/filters";
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { allExperiments, allIdeas, currentLayout, cloneChartPanel, updatePanelTitle } from "../../state/signals";
+import { allExperiments, allIdeas, researchTextReady, currentLayout, cloneChartPanel, updatePanelTitle } from "../../state/signals";
 import {
   selectedMetric, filterText, activeTagFilters, tagFilterMode,
   showAbandoned, showConcluded, showRunning, colorblindMode, chartPointLabels } from "../../state/settings";
@@ -26,7 +26,8 @@ export function MetricsChart({ instanceId, initialMetric, hideClone, onMetricCha
   const localQuery = plotFilter.value;
   const globalQuery = filterText.value;
   const ideaMap = allIdeas.value;
-  const experiments = useMemo(() => allRows.filter(e => inSelection(e) && matchesPlotSearch(e, ideaMap[e.idea_id]?.description ?? "", localQuery)), [allRows, selection, localQuery, globalQuery, ideaMap]);
+  const searchPending = !researchTextReady.value && !!(localQuery.trim() || globalQuery.trim());
+  const experiments = useMemo(() => searchPending ? [] : allRows.filter(e => inSelection(e) && matchesPlotSearch(e, ideaMap[e.idea_id]?.description ?? "", localQuery)), [allRows, selection, localQuery, globalQuery, ideaMap, searchPending]);
   const ideas = allIdeas.value;
   const layout = currentLayout.value;
   const metric = isClone ? localMetric : selectedMetric.value;
@@ -97,6 +98,8 @@ export function MetricsChart({ instanceId, initialMetric, hideClone, onMetricCha
     if (best) setMetric(best);
     else if (!current) setMetric(allKeys.find(hasSignal) ?? allKeys[0]);
   }, [allKeysStr, isClone]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (searchPending) return <p role="status">Loading complete text for search…</p>;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>

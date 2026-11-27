@@ -28,6 +28,9 @@ export const backlogData = signal<BacklogResponse | null>(null);
 /** Latest response from GET /api/v1/graph. */
 export const graphData = signal<GraphResponse | null>(null);
 
+/** False only while a cold graph preview is awaiting its exact descriptions. */
+export const researchTextReady = signal(true);
+
 /** Merged list of completed + running experiments from chart-data. */
 export const allExperiments = signal<Experiment[]>([]);
 

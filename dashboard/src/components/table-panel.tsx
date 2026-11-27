@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useSignalEffect } from "@preact/signals";
 import { plotExperiments } from "../state/filters";
-import { allExperiments, allIdeas, currentLayout, highlightedIdea, runningProgress } from "../state/signals";
+import { allExperiments, allIdeas, researchTextReady, currentLayout, highlightedIdea, runningProgress } from "../state/signals";
 import {
   selectedMetric, colorMode, activeTagFilters, tagFilterMode,
   showAbandoned, showConcluded, showRunning,
@@ -75,6 +75,7 @@ const TABLE_ROW_OVERSCAN = 10;
 export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: number; experimentLabel?: string; records?: Experiment[] } = {}) {
   // Default: sort by selected metric descending so best experiments are first
   const defaultMetric = selectedMetric.value;
+  const textReady = records !== undefined || researchTextReady.value;
   const [sortKey, setSortKey] = useState<string>(defaultMetric || "label");
   const [sortDir, setSortDir] = useState<SortDir>(defaultMetric ? "desc" : "asc");
   // column visibility — Set-backed multi-selection (the "hidden" set)
@@ -400,6 +401,7 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
 
   // Toggle sort on column header click
   function handleSort(key: string) {
+    if (key === "idea" && !textReady) return;
     if (sortKey === key) {
       setSortDir(sortDir === "asc" ? "desc" : "asc");
     } else {
@@ -449,6 +451,8 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
               </th>
               <th
                 class={thClass("idea")}
+                aria-disabled={!textReady}
+                title={textReady ? undefined : "Idea text sorting is available when complete descriptions load"}
                 onClick={() => handleSort("idea")}
               >
                 Idea{sortArrow("idea")}

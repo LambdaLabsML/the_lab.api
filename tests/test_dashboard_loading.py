@@ -58,6 +58,8 @@ class ResearchSnapshotTests(TestCase):
         contexts.enter_context(bindings.override(store=self.store, repo_dir=self.root))
         cache.clear()
         overview._research_data_last = None
+        overview._research_preview_last = None
+        overview._research_text_last = None
         app = FastAPI()
         app.include_router(overview.router)
         self.client = TestClient(app)
@@ -74,6 +76,73 @@ class ResearchSnapshotTests(TestCase):
         self.assertEqual(data['running'], {})
         self.assertEqual(response.headers['cache-control'], 'private, no-cache')
         self.assertEqual(response.headers['vary'], 'Accept-Encoding')
+
+    def test_preview_and_complementary_text_restore_the_lossless_snapshot(self):
+        full = self.client.get('/api/v1/dashboard/research-data')
+        preview = self.client.get('/api/v1/dashboard/research-data?view=preview')
+        data = preview.json()
+        self.assertFalse(data['text_complete'])
+        self.assertTrue(full.json()['text_complete'])
+        self.assertEqual(preview.headers['x-the-lab-full-etag'], full.headers['etag'])
+        self.assertNotEqual(preview.headers['etag'], full.headers['etag'])
+        for section in ('nodes', 'experiments', 'running'):
+            self.assertTrue(all(len(description) <= 160 for description in data[section].get('description', [])))
+            self.assertEqual({key: values for key, values in data[section].items() if key != 'description'},
+                             {key: values for key, values in full.json()[section].items() if key != 'description'})
+        text = self.client.get('/api/v1/dashboard/research-data', params={'view': 'text', 'version': data['text_version']})
+        self.assertEqual(text.status_code, 200)
+        self.assertEqual(text.json()['text_version'], data['text_version'])
+        for section in ('nodes', 'experiments', 'running'):
+            self.assertEqual(text.json()[section].get('description'), full.json()[section].get('description'))
+            self.assertLessEqual(set(text.json()[section]), {'id', 'description'})
+        self.assertLess(len(preview.content), len(full.content) / 2)
+        for view in ('preview', 'text'):
+            first = self.client.get('/api/v1/dashboard/research-data', params={'view': view})
+            self.assertEqual(self.client.get('/api/v1/dashboard/research-data', params={'view': view},
+                             headers={'If-None-Match': first.headers['etag']}).status_code, 304)
+            # A partial representation never validates a full one.
+            self.assertEqual(self.client.get('/api/v1/dashboard/research-data',
+                             headers={'If-None-Match': first.headers['etag']}).status_code, 200)
+
+    def test_preview_redacts_credentials_before_clipping_and_keeps_store_unchanged(self):
+        description = 'a' * 125 + ' password="' + 'sensitive-' * 100 + '" searchable tail'
+        self.store.update_idea(self.idea_id, description=description)
+        self.store.update_experiment(self.label, description=description)
+        for encoding in ('identity', 'br', 'gzip'):
+            result = self.client.get('/api/v1/dashboard/research-data?view=preview', headers={'Accept-Encoding': encoding})
+            self.assertNotIn('sensitive-', result.text)
+            self.assertIn('[REDACTED]', result.text)
+        self.assertEqual(self.store.get_idea(self.idea_id)['description'], description)
+        self.assertEqual(self.store.get_experiment(self.label)['description'], description)
+
+    def test_text_rejects_changed_store_and_racing_writes_but_ignores_progress_mtimes(self):
+        preview = self.client.get('/api/v1/dashboard/research-data?view=preview').json()
+        self.store.update_idea(self.idea_id, description='new text')
+        with patch.object(overview, '_build_chart_data', side_effect=AssertionError('built stale text')):
+            result = self.client.get('/api/v1/dashboard/research-data', params={'view': 'text', 'version': preview['text_version']})
+            self.assertEqual(result.status_code, 409)
+        version = overview._research_text_version()
+        original = overview._build_chart_data
+        def racing_build():
+            result = original()
+            self.store.update_idea(self.idea_id, description='writer during text build')
+            return result
+        with patch.object(overview, '_build_chart_data', side_effect=racing_build):
+            result = self.client.get('/api/v1/dashboard/research-data', params={'view': 'text', 'version': version})
+            self.assertEqual(result.status_code, 409)
+        self.store.update_experiment(self.label, status='running')
+        script = self.store.get_experiment(self.label)['script']
+        progress = self.root / script.replace('.sh', '.progress')
+        progress.parent.mkdir(parents=True, exist_ok=True)
+        progress.write_text('{"accuracy": 0.5}')
+        preview = self.client.get('/api/v1/dashboard/research-data?view=preview')
+        progress.write_text('{"accuracy": 0.75}')
+        result = self.client.get('/api/v1/dashboard/research-data', params={'view': 'text', 'version': preview.json()['text_version']})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()['text_version'], preview.json()['text_version'])
+        full = self.client.get('/api/v1/dashboard/research-data', headers={'If-None-Match': preview.headers['x-the-lab-full-etag']})
+        self.assertEqual(full.status_code, 200)
+        self.assertEqual(full.json()['running']['metrics'][0]['accuracy'], 0.75)
 
     def test_cached_gzip_identity_304_and_store_changes(self):
         with patch.object(overview, '_build_chart_data', wraps=overview._build_chart_data) as build:

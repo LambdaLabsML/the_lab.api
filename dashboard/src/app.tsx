@@ -26,7 +26,7 @@ import {
   clipOutliers, ideaMean, scatterXMetric, scatterYMetric, applyServerDefaults,
   filterText, useSetting,
 } from "./state/settings";
-import { allExperiments, allIdeas, selectedExperiment, setActivatePanel, totalAgentCost, agentCostMap } from "./state/signals";
+import { allExperiments, allIdeas, researchTextReady, selectedExperiment, setActivatePanel, totalAgentCost, agentCostMap } from "./state/signals";
 import { reviewSearchPills, activeHighlights, isIdeaHighlighted, toggleIdeaHighlight, type ReviewPill } from "./state/review-filter";
 import { plotExperiments, selectionLabels, activeSelection, activeFilter } from "./state/filters";
 import { FilterPicker } from "./components/filter-picker";
@@ -98,7 +98,7 @@ export function App() {
     setVisited(previous => previous.has(section) ? previous : new Set([...previous, section]));
     requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
   }, [section, artifact, settingsOpen, utility, messagesDocked, detailsOpen]);
-  useEffect(() => { setResearchDataVisible(!settingsOpen && (section === "review" || section === "database")); }, [section, settingsOpen]);
+  useEffect(() => { setResearchDataVisible(!settingsOpen && (section === "review" || section === "database"), section === "review"); }, [section, settingsOpen]);
   useEffect(() => {
     let disposed = false;
     let disposeUrl = () => {};
@@ -321,7 +321,7 @@ function ReviewSearchFilter({ experiments, ideas }: {
     const cap = category ? 50 : 8;
 
     // ideas — by #id and description
-    if (wantIdeas) {
+    if (wantIdeas && researchTextReady.value) {
       let n = 0;
       for (const idea of ideaArr) {
         const desc = (idea.description ?? "").split("\n")[0];
@@ -381,6 +381,7 @@ function ReviewSearchFilter({ experiments, ideas }: {
 
   return (
     <div class="review-search">
+      {!researchTextReady.value && <span role="status">Loading searchable idea text…</span>}
       <SearchFilter
         class="review-search-field"
         placeholder="Search & filter experiments — text, tag, #idea, exp…"
