@@ -27,6 +27,9 @@ import re
 import shutil
 import subprocess
 import threading
+from copy import deepcopy
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlparse
 
 from . import jsonio
@@ -42,7 +45,7 @@ class Resource:
     capacity: int = 1
     jobs_per_unit: float = 1.0
     tags: list[str] = field(default_factory=list)
-    executor_config: dict = field(default_factory=dict)
+    executor_config: dict[str, Any] = field(default_factory=dict)
 
     @property
     def default_units_per_job(self) -> int:
@@ -54,7 +57,7 @@ class Resource:
     def max_parallel_jobs(self) -> int:
         return max(1, math.floor(self.capacity * self.jobs_per_unit))
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["default_units_per_job"] = self.default_units_per_job
         d["max_parallel_jobs"] = self.max_parallel_jobs
@@ -101,19 +104,20 @@ def _default_local_resource() -> Resource:
 
 
 # The scheduler calls load_config every tick (default 2s) from the event
-# loop — cache the parsed config keyed on the file's mtime so the NFS read
-# + parse happens only when queue.json actually changed.
-_config_cache: tuple[int, list, QueueConfig] | None = None
+# loop — cache one parsed config keyed on its path and file metadata so the
+# NFS read + parse happens only when queue.json actually changed. Include
+# replacement identity so a write preserving mtime still refreshes the cache.
+_config_cache: tuple[Path, tuple[int, int, int, int], list[Resource], QueueConfig] | None = None
 _config_cache_lock = threading.Lock()
 
 
 def load_config(repo_dir: Path) -> tuple[list[Resource], QueueConfig]:
     """Load resources + queue config; auto-create on first run.
 
-    mtime-cached: re-reads only when queue.json changed on disk.
+    Metadata-cached; each caller receives an independent mutable snapshot.
     """
     global _config_cache
-    path = _config_path(repo_dir)
+    path = _config_path(repo_dir).absolute()
     if not path.exists():
         # First run: write a default with a single auto-detected resource.
         # (In read-only demo mode, serve the default without persisting it.)
@@ -122,13 +126,14 @@ def load_config(repo_dir: Path) -> tuple[list[Resource], QueueConfig]:
             save_config(repo_dir, [default], QueueConfig())
         return [default], QueueConfig()
     try:
-        mtime = path.stat().st_mtime_ns
+        stat = path.stat()
+        version = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size)
     except OSError:
-        mtime = -1
+        version = (-1, -1, -1, -1)
     with _config_cache_lock:
-        if _config_cache is not None and _config_cache[0] == mtime:
-            _, resources, qc = _config_cache
-            return list(resources), qc
+        if _config_cache is not None and _config_cache[:2] == (path, version):
+            _, _, resources, qc = _config_cache
+            return deepcopy(resources), deepcopy(qc)
     try:
         data = json.loads(path.read_text())
     except (json.JSONDecodeError, OSError):
@@ -136,8 +141,8 @@ def load_config(repo_dir: Path) -> tuple[list[Resource], QueueConfig]:
     resources = [Resource(**r) for r in data.get("resources", [])]
     qc = QueueConfig(**data.get("queue", {}))
     with _config_cache_lock:
-        _config_cache = (mtime, resources, qc)
-    return list(resources), qc
+        _config_cache = (path, version, resources, qc)
+    return deepcopy(resources), deepcopy(qc)
 
 
 def save_config(repo_dir: Path, resources: list[Resource], qc: QueueConfig) -> None:
@@ -154,6 +159,31 @@ def save_config(repo_dir: Path, resources: list[Resource], qc: QueueConfig) -> N
 # Runtime allocator
 # ---------------------------------------------------------------------------
 
+class Allocation(TypedDict):
+    resource: str
+    units: list[int]
+
+
+class AllocationHolder(TypedDict):
+    experiment_label: str
+    units: list[int]
+
+
+class Utilization(TypedDict):
+    name: str
+    capacity: int
+    in_use_units: int
+    free_units: int
+    running_jobs: int
+    max_parallel_jobs: int
+    default_units_per_job: int
+    holders: list[AllocationHolder]
+
+
+def _allocation_snapshot(allocation: Allocation) -> Allocation:
+    return {"resource": allocation["resource"], "units": list(allocation["units"])}
+
+
 class Allocator:
     """In-memory record of which experiment holds which units on which resource.
 
@@ -163,7 +193,7 @@ class Allocator:
 
     def __init__(self) -> None:
         # exp_label -> {"resource": str, "units": [int]}
-        self._allocations: dict[str, dict] = {}
+        self._allocations: dict[str, Allocation] = {}
         self._lock = threading.Lock()
 
     def reserve(self, exp_label: str, resource: Resource, count: int) -> list[int] | None:
@@ -171,11 +201,14 @@ class Allocator:
 
         Returns the chosen unit ids (e.g., [4,5,6,7]) on success, or None if
         not enough free units exist. Honors the resource's max_parallel_jobs
-        (refuses if the resource already has that many holders).
+        (refuses if the resource already has that many holders). An existing
+        label must be released before it can reserve again.
         """
         if type(count) is not int or count < 1:
             raise ValueError("reservation count must be a positive integer")
         with self._lock:
+            if exp_label in self._allocations:
+                return None
             held_on_resource = [
                 a for a in self._allocations.values() if a["resource"] == resource.name
             ]
@@ -188,26 +221,27 @@ class Allocator:
             if len(free) < count:
                 return None
             chosen = free[:count]
-            self._allocations[exp_label] = {"resource": resource.name, "units": chosen}
+            self._allocations[exp_label] = {"resource": resource.name, "units": list(chosen)}
             return chosen
 
-    def release(self, exp_label: str) -> dict | None:
+    def release(self, exp_label: str) -> Allocation | None:
         with self._lock:
             return self._allocations.pop(exp_label, None)
 
-    def get(self, exp_label: str) -> dict | None:
+    def get(self, exp_label: str) -> Allocation | None:
         with self._lock:
-            return self._allocations.get(exp_label)
+            allocation = self._allocations.get(exp_label)
+            return _allocation_snapshot(allocation) if allocation is not None else None
 
-    def all(self) -> dict[str, dict]:
+    def all(self) -> dict[str, Allocation]:
         with self._lock:
-            return dict(self._allocations)
+            return {label: _allocation_snapshot(a) for label, a in self._allocations.items()}
 
-    def utilization(self, resource: Resource) -> dict:
+    def utilization(self, resource: Resource) -> Utilization:
         """Return free / in-use unit counts and holder labels for a resource."""
         with self._lock:
             held = [
-                (label, a) for label, a in self._allocations.items()
+                (label, _allocation_snapshot(a)) for label, a in self._allocations.items()
                 if a["resource"] == resource.name
             ]
         in_use_units = sum(len(a["units"]) for _, a in held)
@@ -222,30 +256,49 @@ class Allocator:
             "holders": [{"experiment_label": label, "units": a["units"]} for label, a in held],
         }
 
-    def restore_from_running(self, running_exps: list[dict]) -> None:
+    def restore_from_running(self, running_exps: Sequence[Mapping[str, object]]) -> None:
         """On startup, rebuild allocations from each running exp's stored meta.
 
         Each running exp may have ``meta.assigned_resource`` and
-        ``meta.assigned_units`` from when it was scheduled. Skips entries
-        without that data (older experiments started before the queue
-        existed, etc.) — those run "outside" the allocator.
+        ``meta.assigned_units`` from when it was scheduled. Preserve all
+        distinct nonnegative integer units from legacy lists, including
+        partially malformed lists. Empty lists still retain a holder for
+        the parallel-job limit. Entries without a resource, unit list, or
+        experiment identifier run "outside" the allocator.
         """
         with self._lock:
             self._allocations.clear()
             for exp in running_exps:
                 meta = exp.get("meta") or {}
+                if not isinstance(meta, dict):
+                    continue
                 resource = meta.get("assigned_resource")
                 units = meta.get("assigned_units")
-                label = exp.get("label") or str(exp.get("id"))
-                if resource and isinstance(units, list):
-                    self._allocations[label] = {"resource": resource, "units": list(units)}
+                label = exp.get("label")
+                if not isinstance(label, str) or not label:
+                    identifier = exp.get("id")
+                    if identifier is None:
+                        continue
+                    label = str(identifier)
+                if (label and isinstance(resource, str) and resource
+                        and isinstance(units, list)):
+                    valid_units = list(dict.fromkeys(
+                        unit for unit in units if type(unit) is int and unit >= 0
+                    ))
+                    self._allocations[label] = {"resource": resource, "units": valid_units}
 
 
 # ---------------------------------------------------------------------------
 # Matching
 # ---------------------------------------------------------------------------
 
-def validate_requirements(requirements: object) -> dict:
+class Requirements(TypedDict, total=False):
+    units: int | None
+    kind: Literal["gpu", "cpu", "none", "any"] | None
+    tags: list[str] | None
+
+
+def validate_requirements(requirements: object) -> Requirements:
     """Validate API or persisted per-experiment scheduling requirements.
 
     Zero is the documented legacy spelling of the pool default. Allocation
@@ -267,14 +320,23 @@ def validate_requirements(requirements: object) -> dict:
     tags = requirements.get("tags")
     if tags is not None and (not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)):
         raise ValueError("requirements.tags must be a list of strings")
-    return dict(requirements)
+    # Copy mutable tags as well: callers may keep the validated request while
+    # the original API/persisted dictionary is edited elsewhere.
+    result: Requirements = {}
+    if "units" in requirements:
+        result["units"] = units
+    if "kind" in requirements:
+        result["kind"] = kind
+    if "tags" in requirements:
+        result["tags"] = list(tags) if tags is not None else None
+    return result
 
 
 def match_resource(
     resources: list[Resource],
-    requirements: dict,
+    requirements: Requirements,
 ) -> Resource | None:
-    """Pick the most-idle resource that satisfies *requirements*.
+    """Pick the largest resource that can satisfy *requirements*.
 
     requirements:
       kind:  "gpu" | "cpu" | "none" | "any" (matches Resource.unit_kind; when
@@ -305,12 +367,15 @@ def match_resource(
         defaults = [r for r in candidates if "capability-default" in r.tags]
         if defaults:
             candidates = defaults
-    # Prefer the resource whose default sizing fits the request best, then
-    # the one with most absolute capacity. The allocator does the actual
-    # free-unit check at reservation time.
-    requested = requirements.get("units")
-    if requested:
-        candidates = [r for r in candidates if r.capacity >= requested] or candidates
+    # Capacity filtering follows the default-pool policy: generic work must
+    # wait for an eligible default pool rather than switch hardware kinds.
+    candidates = [
+        r for r in candidates
+        if r.capacity >= (requirements.get("units") or r.default_units_per_job)
+    ]
+    if not candidates:
+        return None
+    # The allocator does the actual free-unit check at reservation time.
     candidates.sort(key=lambda r: r.capacity, reverse=True)
     return candidates[0]
 
@@ -375,7 +440,7 @@ def _validate_model_server_config(value: object) -> None:
             )
 
 
-def _validate_executor_config(cfg: dict) -> None:
+def _validate_executor_config(cfg: dict[str, Any]) -> None:
     """Reject executor_config values that would escape into the remote shell.
 
     ``executor_config`` used to be accepted with no validation at all, while
