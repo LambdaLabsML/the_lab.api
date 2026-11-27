@@ -13,6 +13,9 @@ import { messagesUnreadCount } from "../state/messages";
 import { inboxUnreadCount, inboxView } from "../state/inbox";
 import { Tooltip } from "./ui";
 import { AgentBar, liveAgents, workingAgents, useAgentRoster } from "./agent-bar";
+import { prefetchArtifactRoot } from "../state/artifact-listings";
+
+const prefetchArtifactsOnIntent = () => { void prefetchArtifactRoot(); };
 
 function relAgo(ms: number | null): string {
   if (!ms) return "—";
@@ -68,8 +71,9 @@ export function NavRail({
 
   const item = (it: RailItem) => {
     const active = section === it.id && !settingsOpen;
+    const warmArtifacts = it.id === "artifacts" ? prefetchArtifactsOnIntent : undefined;
     return <div key={it.id} class="nav-rail-item">
-      <button type="button" class={`nav-rail-btn${active ? " is-active" : ""}`} onClick={() => onSelect(it.id)} title={it.label} aria-label={it.label} aria-current={active ? "page" : undefined}>
+      <button type="button" class={`nav-rail-btn${active ? " is-active" : ""}`} onPointerEnter={warmArtifacts} onPointerDown={warmArtifacts} onFocus={warmArtifacts} onClick={() => onSelect(it.id)} title={it.label} aria-label={it.label} aria-current={active ? "page" : undefined}>
         <span class="nav-rail-icon" aria-hidden="true">{it.icon}</span>
         <span class="nav-rail-label">{it.label}</span>
       </button>

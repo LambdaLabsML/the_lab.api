@@ -6,12 +6,14 @@
 import { navigateSection } from "../state/navigation";
 import { signal } from "@preact/signals";
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { listArtifacts, artifactUrl, getArtifactText, writeArtifactFile, type ArtifactEntry } from "../state/api";
+import { artifactUrl, getArtifactText, writeArtifactFile } from "../state/api";
 import { renderMarkdown } from "../components/detail-panel";
 import { Eyebrow, EmptyState } from "../components/ui";
 import { lazy, Suspense } from "preact/compat";
 const CollabEditor = lazy(() => import("../components/collab-editor").then(module => ({ default: module.CollabEditor })));
 import { collabActiveCounts } from "../state/collab";
+import { formatArtifactTime } from "../lib/artifact-format";
+import { artifactListings as listings, loadArtifactListing as loadListing } from "../state/artifact-listings";
 
 /** Selected artifact path ("" = root), shared with the URL state. */
 export { artifactPath, editingPath } from "../state/artifacts";
@@ -20,20 +22,6 @@ import { artifactPath, editingPath, selectedIsDir } from "../state/artifacts";
 const fileRevision = signal(0);
 // Text files the dashboard user may create / edit (mirrors the server list).
 const EDIT_EXT = new Set(["md", "markdown", "txt", "json", "csv", "tsv", "yaml", "yml", "toml"]);
-
-// Listings by folder path, shared by the tree and the folder view.
-const listings = signal<Record<string, ArtifactEntry[] | "loading" | "error">>({});
-async function loadListing(path: string, force = false): Promise<void> {
-  const cur = listings.value[path];
-  if (!force && cur && cur !== "error") return;
-  listings.value = { ...listings.value, [path]: "loading" };
-  try {
-    const r = await listArtifacts(path);
-    listings.value = { ...listings.value, [path]: r.entries };
-  } catch {
-    listings.value = { ...listings.value, [path]: "error" };
-  }
-}
 
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
 const parentOf = (path: string) => path.split("/").slice(0, -1).join("/");
@@ -47,12 +35,6 @@ function fmtSize(n: number | null): string {
   if (n >= 1024) return `${(n / 1024).toFixed(1)} kB`;
   return `${n} B`;
 }
-function fmtTime(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`;
-}
-
 export function openArtifact(path: string, isDir: boolean): void {
   if (editingPath.value && editingPath.value !== path) editingPath.value = null;
   selectedIsDir.value = isDir;
@@ -272,7 +254,7 @@ function FolderView({ path }: { path: string }) {
               </button>
             </td>
             <td class="num">{fmtSize(e.size)}</td>
-            <td>{fmtTime(e.mtime)}</td>
+            <td>{formatArtifactTime(e.mtime)}</td>
           </tr>
         ))}
       </tbody>
