@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 
 from ..client_views import ClientViewRoute, redact_text
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from ..cache import cached_response
 from ..deps import (
@@ -228,7 +229,23 @@ def checkout_idea_endpoint(idea_id: int, request: Request):
         raise HTTPException(500, sanitize_error(e))
 
 
-@router.get("/ideas")
+async def _validate_dashboard_ideas(request: Request, response: Response) -> None:
+    """Unfiltered dashboard projections depend only on the selected Store generation."""
+    if (request.headers.get("x-the-lab-source") != "dashboard" or request.headers.get("x-agent-id")
+            or set(request.query_params) != {"fields"}):
+        return
+    generation = f"{bindings.identity}:{bindings.store.version}:{request.query_params['fields']}"
+    token = hashlib.blake2b(generation.encode(), digest_size=12).hexdigest()
+    tag = f'"ideas-{token}"'
+    headers = {"ETag": "W/" + tag, "Cache-Control": "private, no-cache",
+               "Vary": "Authorization, X-Agent-Id, X-The-Lab-Source, Accept-Encoding"}
+    for line in request.headers.getlist("if-none-match"):
+        if any(candidate.strip().removeprefix("W/") in (tag, "*") for candidate in line.split(",")):
+            raise HTTPException(status_code=304, headers=headers)
+    response.headers.update(headers)
+
+
+@router.get("/ideas", dependencies=[Depends(_validate_dashboard_ideas)])
 @cached_response(lambda status=None, source=None, fields=None, page=None, page_size=10: (status, source, fields, page, page_size))
 def list_ideas(
     status: str | None = None,

@@ -16,6 +16,37 @@ from the_lab.routes import overview
 
 
 class DashboardLoadingTests(TestCase):
+    def test_projected_idea_list_revalidates_without_rebuilding_or_sending_descriptions(self):
+        from the_lab.routes.ideas import router
+        from the_lab.store import Store
+
+        app = FastAPI()
+        app.include_router(router)
+        headers = {"X-The-Lab-Source": "dashboard"}
+        path = "/api/v1/ideas?fields=id,status,description"
+        with TemporaryDirectory() as tmp, TestClient(app) as client:
+            store = Store(Path(tmp))
+            idea = store.create_idea("First description", [], "idea/1")
+            store.save_idea(idea)
+            with bindings.override(store=store, repo_dir=Path(tmp)):
+                first = client.get(path, headers=headers)
+                self.assertEqual(first.json()[0]["description"], "First description")
+                tag = first.headers["etag"]
+                conditional = {**headers, "If-None-Match": '"other", ' + tag.removeprefix("W/")}
+                with patch.object(store, "list_ideas", side_effect=AssertionError("list rebuilt")):
+                    cached = client.get(path, headers=conditional)
+                self.assertEqual((cached.status_code, cached.content, cached.headers["etag"]), (304, b"", tag))
+                self.assertIn("private", cached.headers["cache-control"])
+                other_fields = client.get("/api/v1/ideas?fields=id,status", headers=conditional)
+                self.assertEqual(other_fields.status_code, 200)
+                self.assertNotEqual(other_fields.headers["etag"], tag)
+                for url, extra in [(path + "&status=active", {}), (path, {"X-Agent-Id": "test"})]:
+                    self.assertEqual(client.get(url, headers={**conditional, **extra}).status_code, 200)
+                store.update_idea(idea["id"], description="Edited description")
+                changed = client.get(path, headers=conditional)
+                self.assertNotEqual(changed.headers["etag"], tag)
+                self.assertEqual(changed.json()[0]["description"], "Edited description")
+
     def test_reference_index_excludes_metrics_and_caps_idea_previews(self):
         store=Mock()
         store.list_ideas.return_value=[{'id':1,'status':'active','description':'x'*10000,'parent_ids':[]}]
