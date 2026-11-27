@@ -38,7 +38,7 @@ export function DatabaseView() {
     {scope && <div class="database-scope"><span>{tab === "graph" ? `Idea #${scope.ideaId}` : `Experiment ${scope.label}`}</span><button class="ui-btn" onClick={() => { databaseScope.value = null; }}>Clear selection filter</button></div>}
     {!scope && <FilterBar />}
     {scopeError && <p role="status">Could not load the selected experiment. Showing available records.</p>}
-    <section class="database-content" role="tabpanel" aria-label={tab}>
+    <section class={`database-content${tab === "experiments" ? " database-content--table" : ""}`} role="tabpanel" aria-label={tab}>
       {tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
       {tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} /><div class="database-ideas">{ideas.length ? ideas.map(idea => <button class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>) : <p>No matching ideas.</p>}</div></>}
       {tab === "graph" && <DagView />}

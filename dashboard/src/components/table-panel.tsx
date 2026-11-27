@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useSignalEffect } from "@preact/signals";
 import { plotExperiments } from "../state/filters";
 import { allExperiments, allIdeas, currentLayout, highlightedIdea, runningProgress } from "../state/signals";
@@ -27,6 +27,31 @@ function fmtNum(n: number, sci = false): string {
   return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
 }
 
+/** The table exposes flat metric keys, so inspect only keys present per row. */
+function collectScientificColumns(experiments: Experiment[], metricKeys: string[]): Set<string> {
+  const visible = new Set(metricKeys);
+  const valuesByKey = new Map<string, number[]>();
+  const timingKeys = ["runtime_seconds", "started_at", "finished_at", "created_at"];
+  for (const exp of experiments) {
+    const candidates = new Set([
+      ...Object.keys(exp.metrics ?? {}),
+      ...Object.keys(exp.meta ?? {}),
+      ...timingKeys,
+    ]);
+    for (const key of candidates) {
+      if (!visible.has(key)) continue;
+      const value = resolveNumericValue(exp, key);
+      if (value === undefined) continue;
+      const values = valuesByKey.get(key);
+      if (values) values.push(value);
+      else valuesByKey.set(key, [value]);
+    }
+  }
+  const scientific = new Set<string>();
+  for (const [key, values] of valuesByKey) if (prefersSci(values)) scientific.add(key);
+  return scientific;
+}
+
 // Idea status → design-language Badge tone.
 const STATUS_TONE: Record<string, BadgeTone> = {
   active: "active",
@@ -42,6 +67,10 @@ const STATUS_TONE: Record<string, BadgeTone> = {
 
 type SortDir = "asc" | "desc";
 
+// Keep the full result set available for sorting, filters and live updates,
+// but only ask Preact/the browser to build rows near the visible viewport.
+const TABLE_ROW_OVERSCAN = 10;
+
 export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: number; experimentLabel?: string; records?: Experiment[] } = {}) {
   // Default: sort by selected metric descending so best experiments are first
   const defaultMetric = selectedMetric.value;
@@ -54,6 +83,8 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
   const [colOrder, setColOrder] = useState<string[] | null>(null);
   const [dragCol, setDragCol] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<string | null>(null);
+  const tableWrapRef = useRef<HTMLDivElement>(null);
+  const [scrollWindow, setScrollWindow] = useState({ top: 0, height: 640, header: 30, rowHeight: 28 });
 
   const allRows = records ?? (experimentLabel ? allExperiments.value : plotExperiments.value);
   const experiments = useMemo(() => allRows.filter(e => (ideaId == null || e.idea_id === ideaId) && (!experimentLabel || String(e.label ?? e.id) === experimentLabel)), [allRows, ideaId, experimentLabel]);
@@ -91,6 +122,7 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
     return s;
   }, [showAbandoned.value, showConcluded.value]);
   const hideRunning = !showRunning.value;
+  const filterKey = `${ideaId ?? ""}|${experimentLabel ?? ""}|${[...hiddenStatuses].sort().join(",")}|${tags.join(",")}|${tagMode}|${hideRunning}|${impOnly}|${mean}`;
 
   // Filter experiments by tags + status. When improvements-only is on and a
   // metric is selected, further filter to only improvement points.
@@ -235,14 +267,92 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
     return arr;
   }, [filtered, sortKey, sortDir]);
 
+  // Reset to the first result after a sort, scope or filter change. Data
+  // reconciliation and live row patches do not reset the user's position.
+  useEffect(() => {
+    const el = tableWrapRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    setScrollWindow((current) => ({ ...current, top: 0 }));
+  }, [filterKey, sortKey, sortDir]);
+
+  // Track the scroll container and table geometry. ResizeObserver keeps the
+  // rendered window correct when the inspector, font size or mobile viewport
+  // changes the available space or row height.
+  useEffect(() => {
+    const el = tableWrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const header = el.querySelector("thead")?.getBoundingClientRect().height ?? 30;
+      setScrollWindow((current) => ({ ...current, top: el.scrollTop, height: el.clientHeight, header }));
+    };
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        setScrollWindow((current) => ({ ...current, top: el.scrollTop }));
+      });
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(el);
+    const header = el.querySelector("thead");
+    if (header) observer?.observe(header);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    measure();
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      observer?.disconnect();
+      el.removeEventListener("scroll", onScroll);
+    };
+  }, []);
+
+  // Measure a rendered row instead of assuming a fixed line height. The CSS
+  // height is a minimum, so larger text, zoom and mobile font scaling can grow
+  // rows without clipping; the measured height keeps spacer geometry aligned.
+  useEffect(() => {
+    const row = tbodyRef.current?.querySelector<HTMLTableRowElement>("tr[data-idea]");
+    if (!row) return;
+    const measureRow = () => {
+      const rowHeight = row.getBoundingClientRect().height;
+      if (rowHeight > 0) setScrollWindow((current) => current.rowHeight === rowHeight ? current : { ...current, rowHeight });
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureRow);
+    observer?.observe(row);
+    measureRow();
+    return () => observer?.disconnect();
+  }, [scrollWindow.top, sorted.length]);
+
+  // A live deletion may shrink the list while the user is near its end. Keep
+  // the native scroller at the new maximum so the final result remains visible.
+  useEffect(() => {
+    const el = tableWrapRef.current;
+    if (!el) return;
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (el.scrollTop > maxTop) el.scrollTop = maxTop;
+  }, [sorted.length]);
+
+  const bodyOffset = Math.max(0, scrollWindow.top - scrollWindow.header);
+  const firstVisibleRow = Math.max(0, Math.floor(bodyOffset / scrollWindow.rowHeight));
+  const lastVisibleRow = Math.min(sorted.length, Math.ceil(
+    Math.max(0, scrollWindow.top + scrollWindow.height - scrollWindow.header) / scrollWindow.rowHeight,
+  ));
+  const windowStart = Math.min(sorted.length, Math.max(0, firstVisibleRow - TABLE_ROW_OVERSCAN));
+  const windowEnd = Math.min(sorted.length, lastVisibleRow + TABLE_ROW_OVERSCAN);
+  const visibleRows = sorted.slice(windowStart, windowEnd);
+  const tableColumnCount = 7 + visibleMetrics.length + (hiddenCols.size > 0 ? 1 : 0);
+
+  // Replacing the top and bottom spacer can briefly reduce the table's height
+  // during Preact's DOM diff. Restore the intended native scroll offset before
+  // paint so reaching the last row does not jump back to the first.
+  useLayoutEffect(() => {
+    const el = tableWrapRef.current;
+    if (el && Math.abs(el.scrollTop - scrollWindow.top) > 1) el.scrollTop = scrollWindow.top;
+  }, [scrollWindow.top, windowStart, windowEnd]);
+
   // Per-column notation: a column of tiny/huge values renders all-scientific.
   const sciCols = useMemo(() => {
-    const out = new Set<string>();
-    for (const mk of visibleMetrics) {
-      const vals = sorted.map((e) => resolveNumericValue(e, mk)).filter((v): v is number => v !== undefined);
-      if (prefersSci(vals)) out.add(mk);
-    }
-    return out;
+    return collectScientificColumns(sorted, visibleMetrics);
   }, [sorted, visibleMetrics]);
 
   // Range of the selected metric over the visible rows — hoisted out of the
@@ -264,13 +374,18 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
   // Row highlight is applied imperatively so hovering an idea anywhere on the
   // page doesn't re-render (and re-diff) every row of this table.
   const tbodyRef = useRef<HTMLTableSectionElement>(null);
-  useSignalEffect(() => {
+  function applyHighlightedRows() {
     const id = highlightedIdea.value;
     const tb = tbodyRef.current;
     if (!tb) return;
     tb.querySelectorAll("tr.is-highlighted").forEach((r) => r.classList.remove("is-highlighted"));
     if (id != null) tb.querySelectorAll(`tr[data-idea="${id}"]`).forEach((r) => r.classList.add("is-highlighted"));
+  }
+  useSignalEffect(() => {
+    highlightedIdea.value;
+    applyHighlightedRows();
   });
+  useEffect(applyHighlightedRows, [windowStart, windowEnd]);
 
   // Toggle sort on column header click
   function handleSort(key: string) {
@@ -304,8 +419,8 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
 
   return (
     <div class="table-panel">
-      <div class="table-wrap">
-        <table>
+      <div class="table-wrap" ref={tableWrapRef}>
+        <table aria-rowcount={sorted.length + 1}>
           <thead>
             <tr>
               <th style="width: 16px"></th>
@@ -411,10 +526,13 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
             </tr>
           </thead>
           <tbody ref={tbodyRef}>
-            {sorted.map((exp) => {
+            {windowStart > 0 && <tr class="table-virtual-spacer" aria-hidden="true"><td colspan={tableColumnCount} style={{ height: `${windowStart * scrollWindow.rowHeight}px` }} /></tr>}
+            {visibleRows.map((exp, visibleIndex) => {
+              const rowIndex = windowStart + visibleIndex + 2;
               return (
                 <tr
                   key={exp.id}
+                  aria-rowindex={rowIndex}
                   data-idea={exp.idea_id}
                   data-experiment-label={exp.label || exp.id}
                   data-idea-id={exp.idea_id}
@@ -484,6 +602,7 @@ export function TablePanel({ ideaId, experimentLabel, records }: { ideaId?: numb
                 </tr>
               );
             })}
+            {windowEnd < sorted.length && <tr class="table-virtual-spacer" aria-hidden="true"><td colspan={tableColumnCount} style={{ height: `${(sorted.length - windowEnd) * scrollWindow.rowHeight}px` }} /></tr>}
             {sorted.length === 0 && (
               <tr>
                 <td colspan={7 + visibleMetrics.length + (hiddenCols.size > 0 ? 1 : 0)}>

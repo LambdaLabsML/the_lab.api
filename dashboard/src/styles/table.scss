@@ -40,12 +40,21 @@
 
 /* ── Body cells — hairline row separators, no vertical lines ── */
 .table-panel td {
+  box-sizing: border-box;
+  height: 28px;
   padding: 3px 8px;
   border-bottom: 1px solid var(--border-soft);
   color: var(--text);
   white-space: nowrap;
 }
 .table-panel tr { cursor: pointer; }
+.table-panel .table-virtual-spacer { cursor: default; }
+.table-panel .table-virtual-spacer td {
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+}
 .table-panel tr:hover td { background: var(--bg-hi); }
 /* cross-component highlight (hovered idea elsewhere) → subtle accent tint */
 .table-panel tr.is-highlighted td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
