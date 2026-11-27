@@ -1350,14 +1350,14 @@ def _dashboard_addressing(
             if start and body[start - 1] == "@":
                 start -= 1
             if not start or not (body[start - 1].isalnum() or body[start - 1] in "_@"):
-                if cached is not None:
+                if cached is not None and index is not None:
                     with index.dashboard_lock:
                         cached.mention = (alias_key, True)
                 return True
             # Aliases can overlap: a rejected "Ann Marie" may contain a
             # separately valid "Marie". Resume after the start, not the end.
             match = mention.search(body, match.start() + 1)
-        if cached is not None:
+        if cached is not None and index is not None:
             with index.dashboard_lock:
                 cached.mention = (alias_key, False)
         return False
@@ -1495,7 +1495,7 @@ def _dashboard_matches(message: dict, title: str, terms: list[str], *, reference
         body += f" {refs if index is not None else message.get('references') or ''}"
     body = body.lower()
     result = all(term in body for term in terms)
-    if cached is not None:
+    if cached is not None and signature is not None and index is not None:
         size = 256 + sys.getsizeof(title) + sys.getsizeof(signature[1]) + sum(map(sys.getsizeof, terms)) + sys.getsizeof(refs)
         with index.dashboard_lock:
             if index.dashboard_bodies.get(cached.key) is cached:
@@ -1524,10 +1524,10 @@ def dashboard_inbox(
         metadata = dict(data["threads"])
         content = _index_locked(data)
         groups = {}
-        for tid, group in content.by_thread.items():
+        for tid, source_group in content.by_thread.items():
             ordered = content.dashboard_groups.get(tid)
-            if ordered is None or len(ordered) != len(group):
-                ordered = tuple(sorted(group, key=lambda m: m['id']))
+            if ordered is None or len(ordered) != len(source_group):
+                ordered = tuple(sorted(source_group, key=lambda m: m['id']))
                 content.dashboard_groups[tid] = ordered
             groups[tid] = ordered
     by_id = {m["id"]: m for m in messages}
@@ -1633,10 +1633,10 @@ def dashboard_inbox(
         if unread_only:
             personal = [m for m in personal if m["id"] not in read_ids]
         if terms:
-            body_terms = {tid: [term for term in terms if term not in title.lower()]
+            terms_by_thread = {tid: [term for term in terms if term not in title.lower()]
                           for tid, title in titles.items()}
-            personal = [m for m in personal if not body_terms[thread_key(m)] or
-                        _dashboard_matches(m, '', body_terms[thread_key(m)], index=content)]
+            personal = [m for m in personal if not terms_by_thread[thread_key(m)] or
+                        _dashboard_matches(m, '', terms_by_thread[thread_key(m)], index=content)]
         personal.sort(key=lambda m: m["id"], reverse=True)
         total = len(personal)
         counts["replies"] = counts["for_you"]
