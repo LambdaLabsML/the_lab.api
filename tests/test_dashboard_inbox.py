@@ -1,4 +1,5 @@
 """Full-history personal inbox, thread cursors, and anchored conversation reads."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import itertools
 import json
@@ -329,6 +330,80 @@ class DashboardInboxTests(unittest.TestCase):
         self.assertEqual(other['threads'][0]['unread_ids'], [])
         for response in (mine, other):
             self.assertNotIn('sk-secret-value', json.dumps(response))
+
+    def test_indexed_search_matches_original_fields_and_unicode_semantics(self):
+        row = {**self.msg(1, text="İstanbul Σ ALPHA\nsecond"), "tldr": "brief KELVIN",
+               "references": [{"kind": "artifact", "id": "results/βeta.json"}]}
+        index = messages._MessageIndex([row], 0, {}, {})
+        for title in ("TITLE Summary", "ΟΣ", ""):
+            for query in ("alpha second", "title alpha", "summary brief", "i̇stanbul kelvin",
+                          "σ", "ος", "βeta artifact", "'kind':", "missing alpha", ""):
+                for references in (False, True):
+                    terms = query.lower().split()
+                    expected = messages._dashboard_matches(row, title, terms, references=references)
+                    self.assertEqual(messages._dashboard_matches(row, title, terms,
+                        references=references, index=index), expected, (title, query, references))
+        row['references'][0]['id'] = 'changed-path'
+        self.assertTrue(messages._dashboard_matches(row, '', ['changed-path'], references=True, index=index))
+        self.assertFalse(messages._dashboard_matches(row, '', ['βeta'], references=True, index=index))
+
+    def test_mention_memo_tracks_aliases_content_and_browser_identity(self):
+        self.seed([self.msg(1, text='@David please review'), self.msg(2, text='KİKı please review')])
+        self.assertEqual(self.query(aliases=['David'])['total'], 1)
+        self.assertEqual(self.query(aliases=['Other'])['total'], 0)
+        self.assertEqual(self.query(aliases=['Kiki'])['threads'][0]['id'], 2)
+        self.assertEqual(self.query(aliases=['David'], sent_ids={1})['total'], 0)
+        rows = messages._cache['messages']
+        rows[0]['text'] = 'nothing personal'
+        self.assertEqual(self.query(aliases=['David'])['total'], 0)
+        rows[0]['tldr'] = 'David: update'
+        self.assertEqual(self.query(aliases=['David'])['total'], 1)
+        rows[0]['notify'] = ['user:other']
+        self.assertEqual(self.query(aliases=[], viewer='user:other')['total'], 1)
+
+    def test_body_memo_budget_eviction_preserves_search_results(self):
+        self.seed([self.msg(1, text='alpha'), self.msg(2, text='beta')])
+        with patch.object(messages, '_DASHBOARD_BODY_ENTRIES', 1):
+            self.assertEqual(self.query(view='all', q='alpha')['total'], 1)
+            self.assertEqual(self.query(view='all', q='beta')['total'], 1)
+            index = messages._message_index
+            self.assertLessEqual(len(index.dashboard_bodies), 1)
+            self.assertEqual(index.dashboard_body_bytes,
+                             sum(messages._dashboard_body_size(body) for body in index.dashboard_bodies.values()))
+        with patch.object(messages, '_DASHBOARD_BODY_BYTES', 1):
+            self.assertEqual(self.query(view='all', q='alpha')['total'], 1)
+            self.assertEqual(index.dashboard_body_bytes, 0)
+            self.assertEqual(len(index.dashboard_bodies), 0)
+
+    def test_shared_title_terms_are_removed_once_and_title_edits_take_effect(self):
+        self.seed([self.msg(1, text='alpha'), self.msg(2, text='beta', thread=1)],
+                  {'1': {'title': 'shared', 'summary': 'context ' * 1000, 'members': {}}})
+        with patch.object(messages, '_dashboard_matches', wraps=messages._dashboard_matches) as match:
+            self.assertEqual(self.query(view='all', q='shared beta')['threads'][0]['focus']['id'], 2)
+            self.assertEqual(match.call_args.args[1:3], ('', ['beta']))
+        # Terms can be split between title and one message, but never between
+        # two different messages. A changed title must invalidate that choice.
+        self.assertEqual(self.query(view='all', q='alpha beta')['total'], 0)
+        messages._cache['threads']['1']['title'] = 'alpha'
+        self.assertEqual(self.query(view='all', q='alpha beta')['threads'][0]['focus']['id'], 2)
+        self.assertEqual(self.query(view='all', q='shared beta')['total'], 0)
+
+    def test_concurrent_content_memos_preserve_each_viewer_and_query(self):
+        self.seed([self.msg(1, text='alpha @David'), self.msg(2, text='beta @Other'),
+                   self.msg(3, sender='user:david', text='alpha question'),
+                   self.msg(4, text='beta answer', thread=3, reply=3)])
+        variants = [dict(view='all', q='alpha', aliases=['David']),
+                    dict(view='all', q='beta', aliases=['Other'], viewer='user:other'),
+                    dict(view='for_you', aliases=['David'], read_ids={4}),
+                    dict(view='replies', q='beta', aliases=['Other'], viewer='user:other')]
+        expected = [self.query(**args) for args in variants]
+        with patch.object(messages, '_DASHBOARD_BODY_ENTRIES', 2):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                actual = list(pool.map(lambda index: self.query(**variants[index % 4]), range(40)))
+        self.assertEqual(actual, expected * 10)
+        index = messages._message_index
+        self.assertEqual(index.dashboard_body_bytes,
+                         sum(messages._dashboard_body_size(body) for body in index.dashboard_bodies.values()))
 
     def test_thread_cursor_does_not_repeat_a_busy_thread_or_shift_when_new_threads_arrive(self):
         rows = [self.msg(i, "user:david") for i in range(1, 8)]

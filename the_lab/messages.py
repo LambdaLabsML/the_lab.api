@@ -49,7 +49,9 @@ import atexit
 import json
 import os
 import re
+import sys
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
@@ -932,6 +934,20 @@ def thread_key(msg: dict) -> int:
     return msg.get("thread_id") or msg["id"]
 
 
+@dataclass(slots=True)
+class _DashboardBody:
+    key: int
+    text: str
+    tldr: str
+    mention: tuple[tuple[str, ...], bool] | None = None
+    match: tuple[tuple, bool] | None = None
+    memo_bytes: int = 0
+
+
+_DASHBOARD_BODY_BYTES = 128 * 1024 * 1024
+_DASHBOARD_BODY_ENTRIES = 65536
+
+
 @dataclass
 class _MessageIndex:
     """Reference-only index of the authoritative append-only message list."""
@@ -940,6 +956,9 @@ class _MessageIndex:
     by_id: dict[int, dict]
     by_thread: dict[int, list[dict]]
     dashboard_ideas: dict[int, tuple[str, str, tuple[int, ...]]] = field(default_factory=dict)
+    dashboard_bodies: OrderedDict[int, _DashboardBody] = field(default_factory=OrderedDict)
+    dashboard_body_bytes: int = 0
+    dashboard_groups: dict[int, tuple[dict, ...]] = field(default_factory=dict)
     dashboard_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -985,7 +1004,7 @@ def _preview(msg: dict, n: int = 160) -> str:
     return first if len(first) <= n else first[: n - 1].rstrip() + "…"
 
 
-def _derive_thread(root: dict, group: list[dict] | None = None, *, include_title: bool = True) -> dict:
+def _derive_thread(root: dict, group: list[dict] | tuple[dict, ...] | None = None, *, include_title: bool = True) -> dict:
     """Metadata for a thread that predates stored metadata.
 
     Public when anything in it was broadcast to ``all`` (it was conducted in
@@ -1295,12 +1314,16 @@ def list_threads(
 
 def _dashboard_addressing(
     messages: list[dict], viewer: str | None, aliases: list[str], sent_ids: set[int],
+    index: _MessageIndex | None = None,
 ) -> tuple[set[int], Callable[[dict], bool]]:
     mine = {m["id"] for m in messages if m["id"] in sent_ids
             or (viewer and m.get("from_agent") == viewer)}
     names = [name.strip() for name in aliases if len(name.strip()) >= 2]
     mention = re.compile(r"(?:" + "|".join(re.escape(n) for n in names)
                          + r")(?!\w)", re.I) if names else None
+    alias_key = tuple(names)
+    # Do not retain arbitrarily large caller-supplied alias collections.
+    memoize_mentions = len(names) <= 8 and sum(map(len, names)) <= 64
 
     def addressed(m: dict) -> bool:
         if m["id"] in mine:
@@ -1313,6 +1336,10 @@ def _dashboard_addressing(
             return True
         if mention is None:
             return False
+        cached = _dashboard_body(m, index) if index is not None and memoize_mentions else None
+        previous = cached.mention if cached is not None else None
+        if previous is not None and previous[0] == alias_key:
+            return previous[1]
         body = f"{m.get('tldr') or ''} {m.get('text') or ''}"
         # Find literal aliases before testing the left boundary. A leading
         # negative lookbehind makes the regex engine inspect every character
@@ -1323,10 +1350,16 @@ def _dashboard_addressing(
             if start and body[start - 1] == "@":
                 start -= 1
             if not start or not (body[start - 1].isalnum() or body[start - 1] in "_@"):
+                if cached is not None:
+                    with index.dashboard_lock:
+                        cached.mention = (alias_key, True)
                 return True
             # Aliases can overlap: a rejected "Ann Marie" may contain a
             # separately valid "Marie". Resume after the start, not the end.
             match = mention.search(body, match.start() + 1)
+        if cached is not None:
+            with index.dashboard_lock:
+                cached.mention = (alias_key, False)
         return False
 
     return mine, addressed
@@ -1340,8 +1373,10 @@ def dashboard_notifications(repo_dir: Path, *, viewer: str | None, aliases: list
     No agent delivery/read acknowledgements are changed.
     """
     with _lock:
-        messages = list(_read(repo_dir)["messages"])
-    mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids)
+        data = _read(repo_dir)
+        messages = list(data["messages"])
+        content = _index_locked(data)
+    mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids, content)
     personal_ids = {m["id"] for m in messages if addressed(m)}
     ordered = sorted(messages, key=lambda m: m["id"], reverse=True)
     personal = [m for m in ordered if m["id"] in mine or m["id"] in personal_ids][:6]
@@ -1359,7 +1394,19 @@ def dashboard_notifications(repo_dir: Path, *, viewer: str | None, aliases: list
 
 def _dashboard_idea_mentions(body: str) -> Iterator[int]:
     """Extract idea references without testing lookbehinds at every character."""
-    body = re.sub(r"\b(?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:/|,|&|and)\s*#?\d+)*", "", body, flags=re.I)
+    message_refs = re.compile(r"(?:msgs?|messages?|thread)\s*#?\d+(?:\s*(?:/|,|&|and)\s*#?\d+)*", re.I)
+    pieces, end = [], 0
+    match = message_refs.search(body)
+    while match is not None:
+        start = match.start()
+        if start and (body[start - 1].isalnum() or body[start - 1] == '_'):
+            match = message_refs.search(body, start + 1)
+            continue
+        pieces.append(body[end:start])
+        end = match.end()
+        match = message_refs.search(body, end)
+    if pieces:
+        body = ''.join([*pieces, body[end:]])
     pattern = re.compile(r"(?:ideas?\s*[/#:]?\s*|#)(\d+)\b|exp/(\d+)\.\d+\b|(\d{3,})\.\d+\b", re.I)
     match = pattern.search(body)
     while match is not None:
@@ -1395,14 +1442,67 @@ def _dashboard_body_ideas(message: dict, index: _MessageIndex) -> tuple[int, ...
     return ideas
 
 
-def _dashboard_matches(message: dict, title: str, terms: list[str], *, references: bool = False) -> bool:
+def _dashboard_body_size(body: _DashboardBody) -> int:
+    # Charge retained source references too: an edit must not leave an
+    # unaccounted old body. The fixed allowance covers the small alias memo.
+    return 2048 + sys.getsizeof(body.text) + sys.getsizeof(body.tldr) + body.memo_bytes
+
+
+def _dashboard_trim(index: _MessageIndex) -> None:
+    while (index.dashboard_body_bytes > _DASHBOARD_BODY_BYTES
+           or len(index.dashboard_bodies) > _DASHBOARD_BODY_ENTRIES):
+        _, old = index.dashboard_bodies.popitem(last=False)
+        index.dashboard_body_bytes -= _dashboard_body_size(old)
+
+
+def _dashboard_body(message: dict, index: _MessageIndex) -> _DashboardBody:
+    """Bound content-only work to this archive; validate source fields on use."""
+    text, tldr = message.get('text') or '', message.get('tldr') or ''
+    key = id(message)
+    old = index.dashboard_bodies.get(key)
+    if old is not None and old.text == text and old.tldr == tldr:
+        return old
+    with index.dashboard_lock:
+        old = index.dashboard_bodies.get(key)
+        if old is not None and old.text == text and old.tldr == tldr:
+            return old
+        if old is not None:
+            index.dashboard_body_bytes -= _dashboard_body_size(old)
+        body = _DashboardBody(key, text, tldr)
+        index.dashboard_bodies[key] = body
+        index.dashboard_body_bytes += _dashboard_body_size(body)
+        _dashboard_trim(index)
+        return body
+
+
+def _dashboard_matches(message: dict, title: str, terms: list[str], *, references: bool = False,
+                       index: _MessageIndex | None = None) -> bool:
+    cached = signature = None
+    if index is not None:
+        refs = str(message.get('references') or '') if references else ''
+        # One search result per message, shared across viewers. Keep original
+        # bodies by reference; never duplicate the archive in lowercase.
+        if len(title) + len(refs) + sum(map(len, terms)) <= 2048:
+            cached = _dashboard_body(message, index)
+            signature = (title, tuple(terms), references, refs)
+            previous = cached.match
+            if previous is not None and previous[0] == signature:
+                return previous[1]
     # Lowercase the entire haystack once, including references' historical
     # Python representation. Every term must occur in this same message.
     body = f"{title} {message.get('tldr') or ''} {message.get('text') or ''}"
     if references:
-        body += f" {message.get('references') or ''}"
+        body += f" {refs if index is not None else message.get('references') or ''}"
     body = body.lower()
-    return all(term in body for term in terms)
+    result = all(term in body for term in terms)
+    if cached is not None:
+        size = 256 + sys.getsizeof(title) + sys.getsizeof(signature[1]) + sum(map(sys.getsizeof, terms)) + sys.getsizeof(refs)
+        with index.dashboard_lock:
+            if index.dashboard_bodies.get(cached.key) is cached:
+                index.dashboard_body_bytes += size - cached.memo_bytes
+                cached.match, cached.memo_bytes = (signature, result), size
+                _dashboard_trim(index)
+    return result
 
 
 def dashboard_inbox(
@@ -1423,8 +1523,15 @@ def dashboard_inbox(
         messages = list(data["messages"])
         metadata = dict(data["threads"])
         content = _index_locked(data)
+        groups = {}
+        for tid, group in content.by_thread.items():
+            ordered = content.dashboard_groups.get(tid)
+            if ordered is None or len(ordered) != len(group):
+                ordered = tuple(sorted(group, key=lambda m: m['id']))
+                content.dashboard_groups[tid] = ordered
+            groups[tid] = ordered
     by_id = {m["id"]: m for m in messages}
-    mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids)
+    mine, addressed = _dashboard_addressing(messages, viewer, aliases, sent_ids, content)
 
     previews: dict[int, dict] = {}
 
@@ -1443,9 +1550,6 @@ def dashboard_inbox(
     from .message_coordination import request_view
     from .message_claims import list_claims
     claims = list_claims(repo_dir) if any(message.get('request') for message in messages) else {}
-    groups: dict[int, list[dict]] = {}
-    for m in messages:
-        groups.setdefault(thread_key(m), []).append(m)
     counts = {"for_you": 0, "mine": 0, "all": 0, "saved": 0}
     terms = q.lower().split()
     rows = []
@@ -1453,7 +1557,6 @@ def dashboard_inbox(
     derived_roots: dict[int, dict] = {}
     personal_messages: set[int] = set()
     for tid, group in groups.items():
-        group = sorted(group, key=lambda m: m["id"])
         # Include one-off direct questions too: they must not disappear until
         # somebody replies or explicitly creates thread metadata.
         root = by_id.get(tid) or group[0]
@@ -1499,10 +1602,11 @@ def dashboard_inbox(
             # Search replies and artifacts/references as well as titles and
             # summaries, before paginating threads (never just the newest page).
             title = f"{meta.get('title') or ''} {meta.get('summary') or ''}".lower()
+            body_terms = [term for term in terms if term not in title]
             # Only the newest matching message becomes the focus. Walking
             # backwards avoids searching the older bodies of busy threads.
-            matching = next((m for m in reversed(group)
-                             if _dashboard_matches(m, title, terms, references=True)), None)
+            matching = group[-1] if not body_terms else next((m for m in reversed(group)
+                             if _dashboard_matches(m, '', body_terms, references=True, index=content)), None)
             if matching is None:
                 continue
             focus = matching
@@ -1529,7 +1633,10 @@ def dashboard_inbox(
         if unread_only:
             personal = [m for m in personal if m["id"] not in read_ids]
         if terms:
-            personal = [m for m in personal if _dashboard_matches(m, titles.get(thread_key(m), ''), terms)]
+            body_terms = {tid: [term for term in terms if term not in title.lower()]
+                          for tid, title in titles.items()}
+            personal = [m for m in personal if not body_terms[thread_key(m)] or
+                        _dashboard_matches(m, '', body_terms[thread_key(m)], index=content)]
         personal.sort(key=lambda m: m["id"], reverse=True)
         total = len(personal)
         counts["replies"] = counts["for_you"]
@@ -1555,7 +1662,7 @@ def dashboard_inbox(
     # Only enrich the requested page: scanning references and message bodies
     # for every matching thread made a small inbox page cost an archive scan.
     for item in page:
-        group = sorted(groups[item["id"]], key=lambda m: m["id"])
+        group = groups[item["id"]]
         meta = item.pop("_meta")
         if not terms and item["id"] in derived_roots:
             meta["title"] = _preview(derived_roots[item["id"]], TITLE_MAX_LENGTH)
