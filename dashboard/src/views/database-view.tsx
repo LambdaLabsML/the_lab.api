@@ -3,12 +3,13 @@ import { databaseTab, databaseScope } from "../state/database";
 import { filterText, useSetting } from "../state/settings";
 import { getIdea } from "../state/api";
 import type { Experiment } from "../lib/types";
-import { allIdeas, researchTextReady } from "../state/signals";
+import { allIdeas, graphData, researchTextReady } from "../state/signals";
 import { navigateToIdea } from "../lib/navigate";
 import { TablePanel } from "../components/table-panel";
 import { DagView } from "./dag-view";
 import { LogView } from "./log-view";
 import { FilterBar } from "../components/filter-bar";
+import { selectDatabaseIdeas } from "../lib/database-ideas";
 
 const ideaQuery = useSetting("databaseIdeaQuery", "");
 
@@ -34,10 +35,12 @@ export function DatabaseView() {
   const textReady = researchTextReady.value;
   const tableReady = textReady || !filterText.value.trim();
   const ideaSource = tab === "ideas" ? allIdeas.value : undefined;
+  const ideasLoaded = tab !== "ideas" || graphData.value !== null;
   const query = tab === "ideas" ? ideaQuery.value.toLowerCase() : "";
-  const ideas = useMemo(() => ideaSource
-    ? Object.values(ideaSource).filter(i => `${i.id} ${i.description} ${i.status}`.toLowerCase().includes(query)).sort((a,b) => b.id - a.id)
-    : [], [ideaSource, query]);
+  const orderedIdeas = useMemo(() => ideaSource
+    ? Object.values(ideaSource).sort((a,b) => b.id - a.id)
+    : [], [ideaSource]);
+  const ideas = useMemo(() => selectDatabaseIdeas(orderedIdeas, query, textReady && ideasLoaded), [orderedIdeas, query, textReady, ideasLoaded]);
   return <main class="database-view">
     <div class="database-header"><div><h1>Database</h1><p>Browse experiments, ideas, and their history.</p></div></div>
     <div class="database-tabs" role="tablist" aria-label="Database view">{([ ["experiments", "Experiments"], ["ideas", "Ideas"], ["graph", "Idea graph"], ["log", "Log"] ] as const).map(([id, label]) => <button role="tab" aria-selected={tab === id} class="ui-btn" onClick={() => { databaseTab.value = id; }}>{label}</button>)}</div>
@@ -45,9 +48,13 @@ export function DatabaseView() {
     {!scope && <FilterBar />}
     {scopeError && <p role="status">Could not load the selected experiment. Showing available records.</p>}
     <section class={`database-content${tab === "experiments" ? " database-content--table" : ""}`} role="tabpanel" aria-label={tab}>
-      {!textReady && <p role="status">{tab === "experiments" && tableReady ? "Descriptions show previews while complete text loads." : "Loading complete research text…"}</p>}
+      {!textReady && tab !== "ideas" && <p role="status">{tab === "experiments" && tableReady ? "Descriptions show previews while complete text loads." : "Loading complete research text…"}</p>}
       {tableReady && tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
-      {textReady && tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} /><div class="database-ideas">{ideas.length ? ideas.map(idea => <button class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>) : <p>No matching ideas.</p>}</div></>}
+      {tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" aria-describedby={!textReady || !ideasLoaded ? "database-ideas-search-status" : undefined} value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} />
+        {(!textReady || !ideasLoaded) && <p id="database-ideas-search-status" role="status">{!ideasLoaded ? "Loading ideas…" : query ? `${ideas.matches.length} matching available text. Searching complete descriptions for ${ideas.pendingCount} more ideas…` : "Descriptions show previews while complete text loads. Open any idea to read its full description."}</p>}
+        <div class="database-ideas">{ideas.matches.map(idea => <button key={idea.id} class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>)}
+          {ideasLoaded && textReady && !ideas.matches.length && <p role="status">No matching ideas.</p>}
+        </div></>}
       {tab === "graph" && <DagView />}
       {textReady && tab === "log" && <LogView />}
     </section>
