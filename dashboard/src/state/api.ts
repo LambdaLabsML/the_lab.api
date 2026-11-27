@@ -96,14 +96,17 @@ export async function getResearchData(preview = false): Promise<ResearchSnapshot
   const data = decodeResearchData(await response.json() as ResearchData);
   if (!preview && etag) researchSnapshot = { etag, data };
   const fullValidator = response.headers.get("X-The-Lab-Full-ETag");
-  if (preview && fullValidator) previewFullValidators.set(data, fullValidator);
+  if (preview && fullValidator) {
+    previewFullValidators.set(data, fullValidator);
+    if (data.textComplete) researchSnapshot = { etag: fullValidator, data };
+  }
   return data;
 }
 
 /** Finish the one cold preview without downloading graph metrics twice. */
 export async function getResearchText(snapshot: ResearchSnapshot, onFullRefresh?: () => void): Promise<ResearchSnapshot> {
   if (snapshot.textComplete) return snapshot;
-  const response = await fetch(`/api/v1/dashboard/research-data?view=text&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
+  const response = await fetch(`/api/v1/dashboard/research-data?view=text&text_format=suffix-v1&version=${encodeURIComponent(snapshot.textVersion ?? "")}`, {
     headers: { "X-The-Lab-Source": "dashboard" },
   });
   const fullRefresh = () => { onFullRefresh?.(); return getResearchData(); };

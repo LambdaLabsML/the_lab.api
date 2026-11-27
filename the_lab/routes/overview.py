@@ -1295,6 +1295,7 @@ _chart_data_last: tuple[str, dict] | None = None
 _research_data_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_preview_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_text_last: tuple[str, bytes, dict[str, bytes]] | None = None
+_research_text_suffix_last: tuple[str, bytes, dict[str, bytes]] | None = None
 _research_data_lock = threading.Lock()
 _RESEARCH_PREVIEW_CHARS = 160
 
@@ -1303,6 +1304,24 @@ def _research_text_version() -> str:
     # Progress files change frequently but do not change descriptions.
     parts = [_ETAG_PROCESS_NONCE, bindings.identity, str(bindings.store.version)]
     return hashlib.blake2b("|".join(parts).encode(), digest_size=12).hexdigest()
+
+
+def _research_description_suffix(description: str | None):
+    """Reuse the exact published prefix, counting Unicode code points.
+
+    Sanitize whole descriptions before splitting. Sanitizing isolated suffixes
+    could interpret a cutoff fragment differently and prevent exact joins.
+    """
+    if description is None:
+        return None
+    full = redact_text(description)
+    preview = redact_text(redacted_excerpt(description, _RESEARCH_PREVIEW_CHARS))
+    common = 0
+    for before, after in zip(preview, full):
+        if before != after:
+            break
+        common += 1
+    return [common, full[common:]]
 
 
 def _research_encoding(accept_encoding: str) -> str | None:
@@ -1348,17 +1367,19 @@ def _chart_columns(rows: list[dict], *, omit: tuple[str, ...] = ()) -> dict:
 
 
 @router.get("/dashboard/research-data")
-def get_research_data(request: Request, view: Literal["full", "preview", "text"] = "full", version: str | None = None):
+def get_research_data(request: Request, view: Literal["full", "preview", "text"] = "full", version: str | None = None, text_format: Literal["full", "suffix-v1"] = "full"):
     """Columnar dashboard snapshot, lossless by default.
 
     ``view=preview`` bounds descriptions while preserving every graph/chart
     field. ``view=text&version=...`` supplies the exact complementary text for
     that store generation, or returns 409 so callers reconcile a full snapshot.
+    Opt-in ``text_format=suffix-v1`` reuses published preview prefixes; the
+    default text representation remains compatible with older dashboards.
     The regular graph/chart APIs retain their existing agent-facing contract.
     Cache the serialized/compressed representation as well as the data: warm
     requests must not repeat JSON encoding and compression on the threadpool.
     """
-    global _research_data_last, _research_preview_last, _research_text_last
+    global _research_data_last, _research_preview_last, _research_text_last, _research_text_suffix_last
     encoding = _research_encoding(",".join(request.headers.getlist("accept-encoding")))
     headers = {"Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
     if encoding is None:
@@ -1366,7 +1387,8 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
     text_version = _research_text_version()
     if view == "text" and version is not None and version != text_version:
         return Response(status_code=409, headers=headers)
-    etag = (f'W/"research-text-1-{text_version}"' if view == "text" else
+    suffix = view == "text" and text_format == "suffix-v1"
+    etag = (f'W/"research-text-{"suffix-1" if suffix else "1"}-{text_version}"' if view == "text" else
             _chart_data_etag().replace('W/"', f'W/"research-{view}-2-'))
     # A common weak ETag is valid across these semantically identical JSON
     # representations. GET's If-None-Match uses weak comparison.
@@ -1377,31 +1399,44 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
     if "*" in validators or etag.removeprefix("W/") in validators:
         return Response(status_code=304, headers=headers)
     with _research_data_lock:
-        last = {"full": _research_data_last, "preview": _research_preview_last, "text": _research_text_last}[view]
+        last = {"full": _research_data_last, "preview": _research_preview_last,
+                "text": _research_text_suffix_last if suffix else _research_text_last}[view]
         if last is None or last[0] != etag:
             graph = get_graph()
             chart = _build_chart_data()
             data: dict[str, object]
             if view == "text":
                 data = {"text_version": text_version, **{
-                    key: _chart_columns([{"id": row["id"], "description": row.get("description")} for row in rows])
+                    key: _chart_columns([{"id": row["id"], "description": _research_description_suffix(row.get("description")) if suffix else row.get("description")} for row in rows])
                     for key, rows in (("nodes", graph["nodes"]), ("experiments", chart["experiments"]), ("running", chart["running"]))
                 }}
+                if suffix:
+                    data["text_format"] = "suffix-v1"
             else:
+                text_complete = True
                 def descriptions(rows):
+                    nonlocal text_complete
                     if view == "full":
                         return rows
                     # Complete credential patterns are redacted before clipping.
                     # Never clip raw quoted secrets and then sanitize the prefix.
-                    return [{**row, "description": redacted_excerpt(row.get("description") or "", _RESEARCH_PREVIEW_CHARS)}
-                            for row in rows]
+                    projected = []
+                    for row in rows:
+                        description = row.get("description")
+                        preview = redacted_excerpt(description or "", _RESEARCH_PREVIEW_CHARS)
+                        # Short descriptions can already be exact. Long plain
+                        # text needs no full scan just to detect truncation.
+                        if not isinstance(description, str) or len(description) > _RESEARCH_PREVIEW_CHARS or redact_text(preview) != redact_text(description):
+                            text_complete = False
+                        projected.append({**row, "description": preview})
+                    return projected
                 data = {
                     "nodes": _chart_columns(descriptions(graph["nodes"])),
                     "edges": [[edge["from"], edge["to"]] for edge in graph["edges"]],
                     "experiments": _chart_columns(descriptions(chart["experiments"]), omit=("idea_description", "idea_status")),
                     "running": _chart_columns(descriptions(chart["running"]), omit=("idea_description", "idea_status")),
                     "metric_directions": chart["metric_directions"],
-                    "text_complete": view == "full",
+                    "text_complete": text_complete,
                     "text_version": text_version,
                 }
             # A text response must belong to exactly one store generation. If
@@ -1409,12 +1444,16 @@ def get_research_data(request: Request, view: Literal["full", "preview", "text"]
             # snapshot instead of joining descriptions from different versions.
             if view == "text" and _research_text_version() != text_version:
                 return Response(status_code=409, headers=headers)
-            raw = json.dumps(client_data(data), separators=(",", ":"), ensure_ascii=False).encode()
+            # Suffixes are slices of fully sanitized text. Publishing them
+            # directly preserves fragments at their exact split boundary.
+            raw = json.dumps(data if suffix else client_data(data), separators=(",", ":"), ensure_ascii=False).encode()
             last = (etag, raw, {})
             if view == "full":
                 _research_data_last = last
             elif view == "preview":
                 _research_preview_last = last
+            elif suffix:
+                _research_text_suffix_last = last
             else:
                 _research_text_last = last
         content = last[1]

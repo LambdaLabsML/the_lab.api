@@ -15,6 +15,7 @@ export interface ResearchText {
   experiments: Columns;
   running: Columns;
   text_version: string;
+  text_format?: "suffix-v1";
 }
 export interface ResearchSnapshot {
   graph: GraphResponse;
@@ -50,10 +51,27 @@ export function decodeResearchData(data: ResearchData): ResearchSnapshot {
 /** Join only exact, complete companion text; a mismatch needs a full refresh. */
 export function completeResearchText(snapshot: ResearchSnapshot, text: ResearchText): ResearchSnapshot | null {
   if (!snapshot.textVersion || snapshot.textVersion !== text.text_version) return null;
+  if (text.text_format !== undefined && text.text_format !== "suffix-v1") return null;
   function restore<T extends { id: number; description?: string }>(source: T[], columns: Columns): T[] | null {
-    const descriptions = new Map(rows<{ id: number; description: string }>(columns).map(row => [row.id, row.description]));
-    if (descriptions.size !== source.length || source.some(row => typeof descriptions.get(row.id) !== "string")) return null;
-    return source.map(row => ({ ...row, description: descriptions.get(row.id)! }));
+    const descriptions = new Map(rows<{ id: number; description: unknown }>(columns).map(row => [row.id, row.description]));
+    if (descriptions.size !== source.length) return null;
+    const restored: T[] = [];
+    for (const row of source) {
+      if (!descriptions.has(row.id)) return null;
+      let description = descriptions.get(row.id);
+      if (text.text_format === "suffix-v1" && description !== null) {
+        if (!Array.isArray(description) || description.length !== 2) return null;
+        const [count, suffix] = description;
+        // Python's prefix lengths count Unicode code points, rather than
+        // JavaScript's UTF-16 units (emoji can occupy two units each).
+        const preview = Array.from(row.description ?? "");
+        if (!Number.isSafeInteger(count) || count < 0 || count > preview.length || typeof suffix !== "string") return null;
+        description = preview.slice(0, count).join("") + suffix;
+      }
+      if (description !== null && typeof description !== "string") return null;
+      restored.push({ ...row, description } as T);
+    }
+    return restored;
   }
   const nodes = restore(snapshot.graph.nodes, text.nodes);
   const experiments = restore(snapshot.chart.experiments, text.experiments);

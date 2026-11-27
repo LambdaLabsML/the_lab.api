@@ -47,7 +47,7 @@ test('cold Overview publishes populated graph before text; live changes win upgr
   assert.equal(module.allExperiments.value.find(row => row.id === 12).description, 'live experiment during preview');
   assert.equal(module.allExperiments.value.length, 2);
   assert.equal(module.researchTextReady.value, false);
-  assert.equal(requests[1].url, '/api/v1/dashboard/research-data?view=text&version=store-1');
+  assert.equal(requests[1].url, '/api/v1/dashboard/research-data?view=text&text_format=suffix-v1&version=store-1');
   // The idea update occurred before preview publication; only this run's
   // second update occurs during hydration. Both phases must survive the join.
   module.patchExperiment({ id: 12, label: '7.1', status: 'completed', description: 'newer live experiment', metrics: { accuracy: 0.95 } });
@@ -127,4 +127,36 @@ test('live deletes during text transfer stay deleted and reload requests reconci
   respond(requests[2], null, 304);
   await flush();
   assert.equal(requests.length, 3);
+}));
+
+test('an already exact short preview needs no companion and seeds the full ETag', () => fixture(async (module, requests) => {
+  module.setResearchDataVisible(true, true);
+  const first = module.refreshChartData();
+  respond(requests[0], wire(true), 200, previewHeaders);
+  await first;
+  assert.equal(module.researchTextReady.value, true);
+  assert.equal(requests.length, 1);
+  const next = module.refreshChartData();
+  assert.equal(requests[1].url, '/api/v1/dashboard/research-data');
+  assert.equal(requests[1].options.headers['If-None-Match'], 'W/"full-1"');
+  respond(requests[1], null, 304);
+  await next;
+  assert.equal(requests.length, 2);
+}));
+
+test('suffix companion restores exact text before marking the graph searchable', () => fixture(async (module, requests) => {
+  module.setResearchDataVisible(true, true);
+  const first = module.refreshChartData();
+  respond(requests[0], wire(), 200, previewHeaders);
+  await flush();
+  assert.equal(module.researchTextReady.value, false);
+  const suffix = companion(); suffix.text_format = 'suffix-v1';
+  suffix.nodes.description = [[0, suffix.nodes.description[0]]];
+  suffix.experiments.description = [[0, suffix.experiments.description[0]]];
+  suffix.running.description = [[0, suffix.running.description[0]]];
+  respond(requests[1], suffix);
+  await first;
+  assert.equal(module.researchTextReady.value, true);
+  assert.equal(module.graphData.value.nodes[0].description, 'exact idea tail');
+  assert.equal(module.allExperiments.value.find(row => row.id === 12).description, 'exact experiment tail');
 }));

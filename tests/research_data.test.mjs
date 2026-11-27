@@ -51,3 +51,27 @@ test('complementary text upgrades descriptions exactly while retaining every met
   assert.equal(completeResearchText(snapshot, { ...text, nodes: { id: [8], description: ['unrelated'] } }), null);
   assert.equal(completeResearchText(snapshot, { ...text, running: { id: [13], description: [] } }), null);
 });
+
+test('suffix companion reuses Unicode code points and preserves exact nullable and empty descriptions', async () => {
+  const { completeResearchText } = await import('../dashboard/src/lib/research-data.ts');
+  const prefix = '😀é漢e\u0301'.repeat(32); // 160 Unicode points, 192 UTF-16 units
+  const data = {
+    nodes: { id: [7], description: [prefix], status: ['active'] }, edges: [],
+    experiments: { id: [12, 13, 14], idea_id: [7, 7, 7], description: ['password="[REDACTED]"', '', ''] },
+    running: {}, metric_directions: {}, text_complete: false, text_version: 'unicode-1',
+  };
+  const preview = decodeResearchData(data);
+  const text = { text_version: 'unicode-1', text_format: 'suffix-v1',
+    nodes: { id: [7], description: [[160, ' searchable tail 😀']] },
+    experiments: { id: [12, 13, 14], description: [[21, ' tail'], [0, ''], null] }, running: {} };
+  const restored = completeResearchText(preview, text);
+  assert.equal(restored.graph.nodes[0].description, prefix + ' searchable tail 😀');
+  assert.equal(restored.chart.experiments[0].description, 'password="[REDACTED]" tail');
+  assert.equal(restored.chart.experiments[1].description, '');
+  assert.equal(restored.chart.experiments[2].description, null);
+  assert.equal(restored.chart.experiments[2].idea_description, prefix + ' searchable tail 😀');
+  for (const invalid of [[161, 'bad'], [-1, 'bad'], [1.5, 'bad'], [1, null], [1], undefined]) {
+    assert.equal(completeResearchText(preview, { ...text, nodes: { id: [7], description: [invalid] } }), null);
+  }
+  assert.equal(completeResearchText(preview, { ...text, text_format: 'unknown-future-version' }), null);
+});
