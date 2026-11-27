@@ -1,4 +1,4 @@
-import { researchDataVisible, researchPreviewAllowed, subscribeDataDemand } from "./data-demand";
+import { ideasDataVisible, researchDataVisible, researchPreviewAllowed, subscribeDataDemand } from "./data-demand";
 import { knownExperimentLabels } from "./references";
 // ------------------------------------------------------------
 // Centralized polling setup.
@@ -27,8 +27,8 @@ import { knownExperimentLabels } from "./references";
 //   costs       60 s         60 s   (pull-sampled server-side; no events)
 // ------------------------------------------------------------
 
-import { getBacklog, getResearchData, getResearchText, getAllIdeas, getExperimentProgress } from "./api";
-import { batch } from "@preact/signals";
+import { getBacklog, getResearchData, getResearchText, getAllIdeas, getExperimentProgress, type KnownIdeaText } from "./api";
+import { batch, signal } from "@preact/signals";
 import { progressPct } from "../lib/progress";
 import { resetGlobalBestBeforeCache, setMetricDirectionOverrides } from "../lib/colors";
 import {
@@ -73,6 +73,15 @@ let backlogInflight: Promise<void> | null = null;
 let chartInflight: Promise<void> | null = null;
 let reconcileRequested = false;
 let initialPreviewRequested = false;
+/** A direct Ideas open can use the small list until any graph load begins. */
+export function hasResearchDataStarted(): boolean { return initialPreviewRequested; }
+export const ideasListReady = signal(false);
+export const ideasListError = signal(false);
+let focusedIdeasInflight: Promise<void> | null = null;
+let focusedIdeasEtag: string | null = null;
+let focusedIdeasText: KnownIdeaText | undefined;
+let focusedIdeaPatches: Map<number, Partial<IdeaNode> & { id: number }> | null = null;
+let focusedIdeaPatchOverflow = false;
 let researchPatchOverflow = false;
 // Live events received while a snapshot travels must win when it arrives.
 let researchPatches: (() => void)[] | null = null;
@@ -134,6 +143,59 @@ function pollGraph(): Promise<void> {
   return pollChartData();
 }
 
+/** Existing projected endpoint: exact idea text, without graph/chart metrics. */
+function pollFocusedIdeas(): Promise<void> {
+  if (!ideasDataVisible || hasResearchDataStarted()) return Promise.resolve();
+  if (focusedIdeasInflight) return focusedIdeasInflight;
+  focusedIdeasInflight = (async () => {
+    focusedIdeaPatches = new Map();
+    focusedIdeaPatchOverflow = false;
+    try {
+      const headers: Record<string, string> = { "X-The-Lab-Source": "dashboard" };
+      if (focusedIdeasEtag) headers["If-None-Match"] = focusedIdeasEtag;
+      const response = await fetch("/api/v1/ideas?fields=id%2Cstatus%2Cdescription", { headers });
+      const textVersion = response.headers.get("X-The-Lab-Text-Version");
+      if (response.status === 304) {
+        if (textVersion && focusedIdeasText) focusedIdeasText = { ...focusedIdeasText, textVersion };
+        ideasListError.value = false;
+        return;
+      }
+      if (!response.ok) throw new Error(`Ideas returned ${response.status}`);
+      const etag = response.headers.get("ETag");
+      if (etag && etag === focusedIdeasEtag) {
+        void response.body?.cancel();
+        if (textVersion && focusedIdeasText) focusedIdeasText = { ...focusedIdeasText, textVersion };
+        ideasListError.value = false;
+        return;
+      }
+      const rows = await response.json() as IdeaNode[];
+      // Keep the server generation's raw text separate from the live model.
+      // Event patches win publication but cannot become a suffix-join prefix.
+      focusedIdeasText = textVersion && rows.every(row => row.description === null || typeof row.description === "string") ? {
+        textVersion,
+        descriptions: new Map(rows.map(row => [row.id, row.description])),
+      } : undefined;
+      // A graph request started while this list travelled. Retain raw text for
+      // a version-checked join, but its snapshot now owns model publication.
+      if (hasResearchDataStarted()) return;
+      if (focusedIdeaPatchOverflow) throw new Error("Too many idea changes during listing");
+      const updated: Record<number, IdeaNode> = {};
+      const current = allIdeas.value;
+      for (const row of rows) {
+        const previous = current[row.id];
+        updated[row.id] = previous && row.description === previous.description && row.status === previous.status
+          ? previous : { ...previous, ...row };
+      }
+      for (const [id, patch] of focusedIdeaPatches ?? []) updated[id] = { ...updated[id], ...patch } as IdeaNode;
+      const unchanged = Object.keys(current).length === Object.keys(updated).length && Object.keys(updated).every(id => updated[Number(id)] === current[Number(id)]);
+      batch(() => { if (!unchanged) allIdeas.value = updated; ideasListReady.value = true; ideasListError.value = false; });
+      focusedIdeasEtag = etag;
+    } catch { ideasListError.value = true; }
+    finally { focusedIdeaPatches = null; focusedIdeasInflight = null; }
+  })();
+  return focusedIdeasInflight;
+}
+
 function applyResearchSnapshot(snapshot: Awaited<ReturnType<typeof getResearchData>>): boolean {
   const patches = researchPatches ?? [];
   researchPatches = null;
@@ -155,11 +217,19 @@ function applyResearchSnapshot(snapshot: Awaited<ReturnType<typeof getResearchDa
     if (typeof pct === "number") progress[e.label || String(e.id)] = pct;
   }
   batch(() => {
-    const updated = { ...allIdeas.value };
-    for (const node of graph.nodes) updated[node.id] = { ...updated[node.id], ...node };
+    const updated: Record<number, IdeaNode> = {};
+    for (const node of graph.nodes) {
+      const previous = allIdeas.value[node.id];
+      updated[node.id] = { ...previous, ...node,
+        // Keep exact text from the focused listing readable during an on-demand
+        // graph preview. The untouched wire snapshot still owns suffix joins.
+        description: !snapshot.textComplete && ideasListReady.value && previous ? previous.description : node.description };
+    }
     graphData.value = graph;
     allIdeas.value = updated;
-    allExperiments.value = merged;
+    allExperiments.value = !snapshot.textComplete && ideasListReady.value
+      ? merged.map(exp => ({ ...exp, idea_description: updated[exp.idea_id]?.description ?? exp.idea_description }))
+      : merged;
     runningProgress.value = progress;
     researchTextReady.value = snapshot.textComplete;
     for (const replay of patches) replay();
@@ -190,7 +260,7 @@ function pollChartData(): Promise<void> {
           // events are already included in that server generation.
           researchPatches = [];
           researchPatchOverflow = false;
-        }))) return;
+        }, focusedIdeasText))) return;
       }
       const missing = allExperiments.value.filter(e => e._running &&
         progressPct(e.metrics as Record<string, unknown> | undefined) == null);
@@ -437,6 +507,10 @@ export function removeExperiment(key: string): void {
 export function patchIdea(idea: Partial<IdeaNode> & { id: number }): boolean {
   recordResearchPatch(() => patchIdea(idea));
   if (!idea || idea.id == null) return false;
+  if (focusedIdeaPatches) {
+    if (focusedIdeaPatches.has(idea.id) || focusedIdeaPatches.size < 4096) focusedIdeaPatches.set(idea.id, { ...focusedIdeaPatches.get(idea.id), ...idea });
+    else focusedIdeaPatchOverflow = true;
+  }
   const cur = allIdeas.value[idea.id];
   allIdeas.value = { ...allIdeas.value, [idea.id]: { ...cur, ...idea } as IdeaNode };
   const g = graphData.value;
@@ -498,12 +572,14 @@ function clearProgress(label: string): void {
 
 /** Re-fetch graph data immediately (e.g. after suggesting an idea). */
 export function refreshGraphData(): Promise<void> {
+  if (ideasDataVisible && !hasResearchDataStarted()) return pollFocusedIdeas();
   if (chartInflight) reconcileRequested = true;
   return pollGraph();
 }
 
 /** Re-fetch chart data immediately regardless of the chartOpen setting. */
 export function refreshChartData(): Promise<void> {
+  if (ideasDataVisible && !hasResearchDataStarted()) return pollFocusedIdeas();
   if (chartInflight) reconcileRequested = true;
   return pollChartData();
 }
@@ -516,17 +592,23 @@ export function refreshBacklogData(): Promise<void> {
 let stopDemand: (() => void) | null = null;
 async function pollReferenceIndex(): Promise<void> {
   if (researchDataVisible) return;
+  const before = allIdeas.value;
   try {
     const response = await fetch("/api/v1/reference-index", { headers: { "X-The-Lab-Source": "dashboard" } });
     if (!response.ok) return;
     const index = await response.json() as { nodes: IdeaNode[]; labels: string[] };
-    const updated = { ...allIdeas.value };
-    for (const node of index.nodes) {
-      const previous = updated[node.id];
-      updated[node.id] = { ...previous, ...node,
-        description: previous?.description?.startsWith(node.description) ? previous.description : node.description };
+    // Reference labels remain useful after a direct Ideas open, but their
+    // clipped/older nodes must not replace an authoritative list or live edit.
+    if (!ideasListReady.value && !hasResearchDataStarted()) {
+      const updated = { ...allIdeas.value };
+      for (const node of index.nodes) {
+        const previous = updated[node.id];
+        if (previous !== before[node.id]) continue;
+        updated[node.id] = { ...previous, ...node,
+          description: previous?.description?.startsWith(node.description) ? previous.description : node.description };
+      }
+      allIdeas.value = updated;
     }
-    allIdeas.value = updated;
     knownExperimentLabels.value = new Set(index.labels);
   } catch { /* Keep labels already loaded. */ }
 }
@@ -551,9 +633,10 @@ export function startPolling(): void {
   // data is available so it can be joined against allExperiments.
   stopDemand = subscribeDataDemand(() => {
     if (researchDataVisible) { void pollGraph(); void pollChartData(); }
-    else void pollReferenceIndex();
+    else { void pollReferenceIndex(); void pollFocusedIdeas(); }
   });
   if (!researchDataVisible) void pollReferenceIndex();
+  void pollFocusedIdeas();
   pollBacklog();
   pollGraph();
   const chartPromise = pollChartData();
@@ -564,6 +647,7 @@ export function startPolling(): void {
     { fn: pollBacklog,    fastMs: 10_000, slowMs: 60_000 },
     { fn: pollReferenceIndex, fastMs: 60_000, slowMs: 120_000 },
     { fn: pollChartData,  fastMs: 15_000, slowMs: 90_000 },
+    { fn: pollFocusedIdeas, fastMs: 15_000, slowMs: 90_000 },
     // Log polling reuses the experiments already in `allExperiments`, so it
     // only needs to re-fetch the ideas list.
     { fn: pollLogIfViewed,       fastMs: 15_000, slowMs: 60_000 },
@@ -597,6 +681,7 @@ function onVisibility(): void {
     // Tab is back — reconcile everything now rather than waiting a round.
     pollBacklog();
     pollGraph();
+    void pollFocusedIdeas();
     pollChartData().then(() => pollLogIfViewed());
     pollAgentCosts();
   }

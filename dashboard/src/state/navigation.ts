@@ -21,6 +21,10 @@ export const navigationReady = signal(false);
 export const navigationError = signal<string | null>(null);
 settings.selectedIdea.value = initial.route.idea ?? null;
 selectedExperiment.value = initial.route.experiment ?? null;
+if (initial.route.section === "database") {
+  databaseTab.value = initial.route.database ?? "experiments";
+  databaseScope.value = initial.route.scope ?? null;
+}
 let generation = 0;
 let writeTimer: ReturnType<typeof setTimeout> | undefined;
 let lastSemantic = "";

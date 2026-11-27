@@ -10,6 +10,7 @@ import { DagView } from "./dag-view";
 import { LogView } from "./log-view";
 import { FilterBar } from "../components/filter-bar";
 import { selectDatabaseIdeas } from "../lib/database-ideas";
+import { ideasListReady, ideasListError, refreshGraphData } from "../state/polling";
 
 const ideaQuery = useSetting("databaseIdeaQuery", "");
 
@@ -35,7 +36,8 @@ export function DatabaseView() {
   const textReady = researchTextReady.value;
   const tableReady = textReady || !filterText.value.trim();
   const ideaSource = tab === "ideas" ? allIdeas.value : undefined;
-  const ideasLoaded = tab !== "ideas" || graphData.value !== null;
+  const ideasLoaded = tab !== "ideas" || graphData.value !== null || ideasListReady.value;
+  const ideasError = tab === "ideas" && !ideasLoaded && ideasListError.value;
   const query = tab === "ideas" ? ideaQuery.value.toLowerCase() : "";
   const orderedIdeas = useMemo(() => ideaSource
     ? Object.values(ideaSource).sort((a,b) => b.id - a.id)
@@ -51,7 +53,7 @@ export function DatabaseView() {
       {!textReady && tab !== "ideas" && <p role="status">{tab === "experiments" && tableReady ? "Descriptions show previews while complete text loads." : "Loading complete research text…"}</p>}
       {tableReady && tab === "experiments" && <TablePanel ideaId={scope?.ideaId} experimentLabel={scope?.label} records={scopeRows} />}
       {tab === "ideas" && <><input class="database-search" aria-label="Search ideas" placeholder="Search ideas…" aria-describedby={!textReady || !ideasLoaded ? "database-ideas-search-status" : undefined} value={ideaQuery.value} onInput={e => { ideaQuery.value = e.currentTarget.value; }} />
-        {(!textReady || !ideasLoaded) && <p id="database-ideas-search-status" role="status">{!ideasLoaded ? "Loading ideas…" : query ? `${ideas.matches.length} matching available text. Searching complete descriptions for ${ideas.pendingCount} more ideas…` : "Descriptions show previews while complete text loads. Open any idea to read its full description."}</p>}
+        {(!textReady || !ideasLoaded) && <p id="database-ideas-search-status" role="status">{ideasError ? <>Could not load ideas. <button class="ui-btn" onClick={() => { void refreshGraphData(); }}>Retry</button></> : !ideasLoaded ? "Loading ideas…" : query ? `${ideas.matches.length} matching available text. Searching complete descriptions for ${ideas.pendingCount} more ideas…` : "Showing available descriptions while complete text loads. Open any idea to read its full description."}</p>}
         <div class="database-ideas">{ideas.matches.map(idea => <button key={idea.id} class="database-idea" onClick={() => navigateToIdea(idea.id)}><span class="database-idea-id">#{idea.id}</span><span>{idea.description}</span><span class="database-idea-status">{idea.status}</span></button>)}
           {ideasLoaded && textReady && !ideas.matches.length && <p role="status">No matching ideas.</p>}
         </div></>}

@@ -1,6 +1,7 @@
 import { SectionVisibility } from "./lib/section-visibility";
 import { lazy, Suspense } from "preact/compat";
 import { setResearchDataVisible } from "./state/data-demand";
+import { databaseTab } from "./state/database";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { DetailPanel } from "./components/detail-panel";
 import { NavRail, SecondaryPanel, type NavSection } from "./components/nav-rail";
@@ -31,7 +32,7 @@ import { reviewSearchPills, activeHighlights, isIdeaHighlighted, toggleIdeaHighl
 import { plotExperiments, selectionLabels, activeSelection, activeFilter } from "./state/filters";
 import { FilterPicker } from "./components/filter-picker";
 import { AgentBar } from "./components/agent-bar";
-import { startPolling, stopPolling } from "./state/polling";
+import { hasResearchDataStarted, ideasListReady, startPolling, stopPolling } from "./state/polling";
 import { startWs, stopWs } from "./state/ws";
 import { startAgentActivity, stopAgentActivity } from "./state/agent-activity";
 import { inboxUnreadCount, inboxView } from "./state/inbox";
@@ -98,7 +99,11 @@ export function App() {
     setVisited(previous => previous.has(section) ? previous : new Set([...previous, section]));
     requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
   }, [section, artifact, settingsOpen, utility, messagesDocked, detailsOpen]);
-  useEffect(() => { setResearchDataVisible(!settingsOpen && (section === "review" || section === "database"), section === "review"); }, [section, settingsOpen]);
+  const dbTab = databaseTab.value;
+  const researchStarted = hasResearchDataStarted();
+  const ideasOnly = section === "database" && dbTab === "ideas" && !researchStarted;
+  const previewAllowed = section === "review" || ideasListReady.value;
+  useEffect(() => { setResearchDataVisible(!settingsOpen && (section === "review" || (section === "database" && !ideasOnly)), previewAllowed, !settingsOpen && ideasOnly); }, [section, settingsOpen, dbTab, researchStarted, previewAllowed]);
   useEffect(() => {
     let disposed = false;
     let disposeUrl = () => {};
