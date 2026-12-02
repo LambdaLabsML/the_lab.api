@@ -508,6 +508,16 @@ except ValueError:
     MAX_RESOURCE_CAPACITY = 1024
 
 
+def slurm_only() -> bool:
+    """THE_LAB_SLURM_ONLY=1: experiments run only through Slurm pools.
+
+    For a server whose host must never run experiments itself (e.g. a
+    shared login node): local pools are refused when defined and skipped by
+    the scheduler, so a queued experiment waits for a Slurm slot instead.
+    """
+    return os.environ.get("THE_LAB_SLURM_ONLY", "").strip() == "1"
+
+
 def _validate_resource(r: Resource) -> None:
     if not r.name or "/" in r.name or " " in r.name:
         raise ValueError(f"invalid resource name '{r.name}'")
@@ -527,6 +537,8 @@ def _validate_resource(r: Resource) -> None:
         )
     if r.kind not in ("local", "slurm"):
         raise ValueError(f"resource kind '{r.kind}' is not supported (use 'local' or 'slurm')")
+    if r.kind == "local" and slurm_only():
+        raise ValueError("local execution is disabled on this server (THE_LAB_SLURM_ONLY=1); use a slurm pool")
     if r.unit_kind not in ("gpu", "cpu", "none"):
         raise ValueError(f"unit_kind must be one of: gpu, cpu, none")
     _validate_executor_config(r.executor_config or {})

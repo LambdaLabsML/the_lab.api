@@ -922,8 +922,10 @@ def build_bwrap_args(repo_dir: Path, config: dict, cwd: Path | str | None = None
     ])
 
     # GPU nodes must follow --dev /dev, whose fresh tmpfs would shadow them.
-    # No-op on hosts without GPUs.
-    args.extend(gpu_device_binds())
+    # No-op on hosts without GPUs. THE_LAB_SANDBOX_GPU=0 withholds them, e.g.
+    # on a login node where GPU work must go through the batch scheduler.
+    if os.environ.get("THE_LAB_SANDBOX_GPU", "").strip() != "0":
+        args.extend(gpu_device_binds())
 
     # Ensure HOME exists as a traversable directory so tools that chdir to
     # $HOME or write under it (e.g. `uv` caches) don't hit ENOENT.
@@ -961,6 +963,19 @@ def build_bwrap_args(repo_dir: Path, config: dict, cwd: Path | str | None = None
                             args.extend(["--ro-bind", hooks_str, hooks_str])
             except Exception:
                 pass
+
+    # THE_LAB_SANDBOX_HIDE: colon-separated absolute host paths to mask inside
+    # the sandbox (e.g. /run/munge, so Slurm cannot authenticate and jobs can
+    # only be submitted through the lab). A directory becomes an empty tmpfs,
+    # a file becomes /dev/null. Emitted last so it covers every earlier bind.
+    for hidden in os.environ.get("THE_LAB_SANDBOX_HIDE", "").split(":"):
+        hidden = hidden.strip()
+        if not os.path.isabs(hidden) or not os.path.lexists(hidden):
+            continue
+        if os.path.isdir(hidden):
+            args.extend(["--tmpfs", hidden])
+        else:
+            args.extend(["--ro-bind", "/dev/null", hidden])
 
     # Chdir to repo_dir so `python -m the_lab.sandbox_guest` can resolve the
     # package. sandbox_guest will chdir into the target *cwd* before exec'ing

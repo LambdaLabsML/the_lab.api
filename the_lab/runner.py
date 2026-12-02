@@ -23,7 +23,7 @@ from .git_ops import (
     resolve_branch_commit,
 )
 from . import jsonio
-from .queue import Allocator, load_config, match_resource, validate_requirements
+from .queue import Allocator, load_config, match_resource, slurm_only, validate_requirements
 from .sandbox import (
     build_sandbox_command,
     gpu_host_state,
@@ -494,6 +494,10 @@ class ExperimentRunner:
 
     async def _dispatch_once(self, resources: list) -> None:
         """One scheduler pass: walk queued experiments and start what fits."""
+        if slurm_only():
+            # Operator switch: nothing ever executes on the server host, even
+            # if a local pool is configured or added later through the API.
+            resources = [r for r in resources if r.kind == "slurm"]
         if not resources:
             return
         # Queue-related fields live inside ``meta`` so we can extend the

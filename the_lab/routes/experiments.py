@@ -892,7 +892,7 @@ def compare_curves(
 # Top-level job-dir entries that are never exposed (per-job checkout and venv,
 # the frozen experiment payload, the wrapper script) — mirrors the set the
 # Slurm executor never links into an experiment dir.
-_JOB_DIR_PRIVATE = frozenset({"worktree", "venv", "experiment.json", "script.sh"})
+_JOB_DIR_PRIVATE = frozenset({"worktree", "venv", "experiment.json", "script.sh", "wrapper.sh"})
 
 
 def _shared_job_roots() -> list[Path]:

@@ -1014,9 +1014,10 @@ def _main(argv=None, *, prog="the-lab-agent"):
 
         if mcp_config:
             # Unique host file (see _write_mcp_config); inside the sandbox's
-            # private /tmp the fixed name is fine. World-readable as before:
-            # the sandbox reads it under a mapped uid.
-            host_mcp = _write_mcp_config(mcp_config, mode=0o644)
+            # private /tmp the fixed name is fine. Owner-only: it carries the
+            # lab login, and the sandboxed agent's nested user namespace maps
+            # its uid back to this (owning) host uid, so 0600 is readable there.
+            host_mcp = _write_mcp_config(mcp_config)
             mcp_path_in_sandbox = "/tmp/the-lab-mcp.json"
             extra_bwrap.extend(["--ro-bind", str(host_mcp), mcp_path_in_sandbox])
 

@@ -88,6 +88,22 @@ SLURM_PER_ATTEMPT_GLOBS = (
 )
 
 
+# A local submission runs sbatch as a child of the API server, and the
+# wrapper's ``#SBATCH --export=ALL`` copies sbatch's environment into the job.
+# The server's environment holds the operator login (THE_LAB_USER /
+# THE_LAB_PASSWORD) and whatever else the operator exported, while the job
+# runs agent-authored code. Hand Slurm commands only this allow-list; the
+# wrapper exports everything the job needs explicitly. SBATCH_* input
+# variables stay so an operator can still set e.g. SBATCH_TRES_PER_TASK.
+_LOCAL_SLURM_ENV = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL",
+                              "LANG", "LANGUAGE", "TZ", "TMPDIR"})
+
+
+def _local_slurm_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items()
+            if key in _LOCAL_SLURM_ENV or key.startswith(("LC_", "SBATCH_"))}
+
+
 def is_per_attempt_file(name: str) -> bool:
     return name == "cpu_profile" or any(fnmatch(name, pattern) for pattern in SLURM_PER_ATTEMPT_GLOBS)
 
@@ -224,6 +240,7 @@ class SlurmExecutor:
             argv,
             capture_output=True, text=True,
             timeout=timeout,
+            env=_local_slurm_env() if self._is_local else None,
         )
         if result.returncode < 0 or (not self._is_local and result.returncode == 255):
             raise UncertainCommandCompletion("shell signal/SSH disconnect: child completion unknown")
@@ -419,9 +436,19 @@ class SlurmExecutor:
             raise RuntimeError(f"experiment requires .the_lab/preamble.sh (or _sandboxed), but no trusted preamble exists at {preamble}")
         if needs_bin and ".the_lab/bin/" in script_path.read_text(errors="replace") and not bin_dir.is_dir():
             raise RuntimeError(f"experiment references .the_lab/bin but no trusted bin directory exists at {bin_dir}")
-        self._ssh_plain(f"mkdir -p {shlex.quote(worktree_dir + '/.the_lab')}")
+        # The worktree is a checkout of the experiment's commit.  Nothing that
+        # commit ships under .the_lab may decide where the trusted files land:
+        # a symlink in their place would make the copies below write through
+        # it, to any file the lab's user can write.  So .the_lab has to be a
+        # real directory, and each destination is removed (never followed)
+        # before it is written.
+        lab_dir = shlex.quote(worktree_dir + "/.the_lab")
+        self._ssh_plain(
+            f"if [ -L {lab_dir} ] || {{ [ -e {lab_dir} ] && [ ! -d {lab_dir} ]; }}; then rm -rf -- {lab_dir}; fi; "
+            f"mkdir -p -- {lab_dir}")
         if preamble.exists():
             destination = f"{worktree_dir}/.the_lab/preamble.sh"
+            self._ssh_plain(f"rm -rf -- {shlex.quote(destination)}")
             if preamble.is_symlink():
                 target = str(preamble.resolve(strict=True))
                 if self._ssh_plain(f"test -r {shlex.quote(target)}", check=False).returncode != 0:
@@ -430,6 +457,8 @@ class SlurmExecutor:
             elif preamble.is_file():
                 self._scp_to_remote(preamble, destination)
         if bin_dir.is_dir():
+            # Same rule for the trusted bin directory: start from nothing.
+            self._ssh_plain(f"rm -rf -- {shlex.quote(worktree_dir + '/.the_lab/bin')}")
             for asset in sorted(bin_dir.rglob("*")):
                 if asset.is_symlink() or not asset.is_file():
                     continue
@@ -963,11 +992,21 @@ exit $_EXIT
         command = (f"TZ=UTC SLURM_TIME_FORMAT=standard SLURM_CONF={shlex.quote(self.slurm_conf)} sacct --noheader --parsable2 "
                    f"--jobs={shlex.quote(str(job_id))} --format=JobIDRaw,State,ExitCode,Restarts,Start,End")
         result = self._ssh_plain(command, check=False, timeout=30)
+        restarts_known = True
+        if result.returncode != 0 and "Restarts" in (result.stderr or ""):
+            # sacct before Slurm 24.05 has no Restarts field. Ask without it
+            # and leave the restart count unknown (the monitor then relies on
+            # the wrapper's generation marker, and stays cautious after requeue).
+            result = self._ssh_plain(command.replace("ExitCode,Restarts,", "ExitCode,"),
+                                     check=False, timeout=30)
+            restarts_known = False
         if result.returncode != 0:
             return None
         root = batch = None
         for line in result.stdout.splitlines():
             fields = line.split("|")
+            if not restarts_known and len(fields) >= 3:
+                fields.insert(3, "")
             if len(fields) < 3:
                 continue
             raw, state, code = (x.strip() for x in fields[:3])
@@ -1006,9 +1045,10 @@ exit $_EXIT
         value = result.stdout.strip()
         return int(value) if result.returncode == 0 and value.isdigit() else None
 
-    # Never linked into the experiment dir: the per-job checkout/venv, and the
-    # lab-owned frozen inputs (same set pull_results protects/excludes).
-    _LINK_SKIP = frozenset({"worktree", "venv", "experiment.json", "script.sh"})
+    # Never linked into the experiment dir: the per-job checkout/venv, the
+    # lab-owned frozen inputs (same set pull_results protects/excludes), and
+    # the Slurm wrapper, which carries the run's bearer token.
+    _LINK_SKIP = frozenset({"worktree", "venv", "experiment.json", "script.sh", "wrapper.sh"})
 
     def _job_dir_path(self, label: str) -> Path:
         return Path(os.path.expanduser(self._rsync_base)) / label

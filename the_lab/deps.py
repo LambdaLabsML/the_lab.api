@@ -334,17 +334,34 @@ def project_fields(data, fields: str | None):
     return data
 
 
+def preamble_first() -> bool:
+    """THE_LAB_PREAMBLE_FIRST=1: nothing a script's author wrote runs before the preamble.
+
+    By default ``export`` lines are hoisted above the preamble so that it can
+    read them.  Bash executes a hoisted line, so ``export X="$(command)"`` runs
+    ``command`` before the preamble has checked or confined anything.  A lab
+    whose preamble is a gate (an allow-list of scripts, a sandbox) sets this
+    switch: the script then runs exactly in the order it was written, after
+    the preamble.
+    """
+    return os.environ.get("THE_LAB_PREAMBLE_FIRST", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _wrap_script(content: str) -> str:
     """Inject a guard + optional preamble that prevents running outside the backend.
 
     Export lines are hoisted before the preamble so variables like
-    MAX_WALL_SECONDS are visible when preamble.sh sets the deadline.
+    MAX_WALL_SECONDS are visible when preamble.sh sets the deadline — unless
+    THE_LAB_PREAMBLE_FIRST=1 (see ``preamble_first``), which keeps every line
+    of the script behind the preamble.
     """
     lines = content.split("\n")
     shebang = ""
     if lines and lines[0].startswith("#!"):
         shebang = lines[0] + "\n"
         lines = lines[1:]
+    if preamble_first():
+        return shebang + SCRIPT_GUARD + PREAMBLE_SOURCE + "\n".join(lines)
     export_lines = [l for l in lines if l.strip().startswith("export ")]
     other_lines = [l for l in lines if not l.strip().startswith("export ")]
     exports_block = "\n".join(export_lines) + "\n" if export_lines else ""
