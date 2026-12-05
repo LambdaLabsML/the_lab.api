@@ -269,7 +269,7 @@ def get_agent_costs():
         existing = cache.get(aid, {})
         # Re-compute if: never cached, or was previously live (now finalise it)
         if not existing or existing.get("live") or existing.get("cost_status") == "loading":
-            to_compute.append({**a, "_live": False})
+            to_compute.append({**a, "_live": False, "_final": bool(existing.get("live"))})
 
     now_iso = datetime.now(timezone.utc).isoformat()
     changed = False
@@ -280,7 +280,15 @@ def get_agent_costs():
         is_live = a["_live"]
         ts = a.get("completed_at") or a.get("created_at") or now_iso
 
-        codex = codex_usage.usage_snapshot(worktree) if worktree else None
+        # A live agent gets the previous sample (polls never block). An agent
+        # that was live and has stopped is finalised once, from a fresh sample:
+        # the previous one predates its last minutes of work.
+        if not worktree:
+            codex = None
+        elif a.get("_final"):
+            codex = codex_usage.sample_now(worktree)
+        else:
+            codex = codex_usage.usage_snapshot(worktree)
         exact_dir = Path.home() / ".claude" / "projects" / _worktree_project_dir(worktree)
         # Never charge a Codex agent for an unrelated shared Claude project.
         project_dir = exact_dir if codex and exact_dir.exists() else None if codex else _find_agent_project_dir(worktree) if worktree else None

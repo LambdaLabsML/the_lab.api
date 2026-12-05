@@ -488,6 +488,31 @@ def usage_snapshot(worktree: str) -> dict | None:
                                   "input_tokens": 0, "output_tokens": 0, "cost_estimated": True}
 
 
+def sample_now(worktree: str) -> dict | None:
+    """Sample now, in the caller's thread, and keep it as the cached value.
+
+    For finalising a stopped agent once: ``usage_snapshot`` would return the
+    sample of an earlier poll and miss the agent's last minutes. A reading
+    never goes backwards (a deleted worktree takes the sandbox ledger with it).
+    """
+    if not worktree:
+        return None
+    with _lock:  # also find a session that started in the last 15 s
+        _discovery.pop(str(codex_home()) + ":" + str(Path(worktree).resolve()), None)
+    try:
+        value = _sample(worktree)
+    except Exception:
+        return usage_snapshot(worktree)
+    with _lock:
+        item = _samples.setdefault(str(Path(worktree).resolve()), {"value": None, "future": None, "at": 0.})
+        previous = item["value"] or {}
+        if previous.get("input_tokens", 0) + previous.get("output_tokens", 0) > value["input_tokens"] + value["output_tokens"]:
+            value = previous
+        # Drop an in-flight refresh: it started earlier and must not replace this.
+        item.update(value=value, future=None, at=time.monotonic())
+    return None if value.get("sessions") == 0 else value
+
+
 def goal_states(thread_ids: list[str]) -> dict[str, GoalState]:
     path = _database("goals")
     if not path or not thread_ids:

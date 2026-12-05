@@ -26,6 +26,8 @@ end of a run can be missed if the sandbox is gone before the last reading.
 Rollout usage parsing runs on one background worker. The first request returns
 `cost_status: loading`; later requests return the last completed sample while a
 refresh is queued. The dashboard retries loading samples every five seconds.
+An agent that was live and has stopped is finalised once, from a sample taken
+synchronously at that moment, so its final cost includes its last minutes.
 Append-only files are parsed incrementally. File replacement and truncation reset
 the parser, and partial final lines are retried after they are complete.
 

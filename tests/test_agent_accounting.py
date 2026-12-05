@@ -309,5 +309,59 @@ class AgentCostRecordTests(unittest.TestCase):
             self.assertEqual(record["unpriced_models"], ["gpt-9"])
 
 
+class StoppedCodexAgentFinalCostTests(unittest.TestCase):
+    """A stopped Codex agent's final record comes from a sample taken at the stop."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo = root / "lab"; self.repo.mkdir()
+        self.worktree = root / "wt" / "quiet_otter"; self.worktree.mkdir(parents=True)
+        self.home = root / "codex"  # no state DB: sessions are found by their recorded cwd
+        env = patch.dict(os.environ, {"CODEX_HOME": str(self.home)}); env.start(); self.addCleanup(env.stop)
+        usage._files.clear(); usage._discovery.clear(); usage._meta_cache.clear(); usage._samples.clear()
+        self.agent = {"agent_id": "quiet_otter", "worktree": str(self.worktree), "created_at": "2026-12-05T19:00:00Z"}
+
+    def rollout(self, *counters):
+        day = self.home / "sessions" / "2026" / "12" / "05"; day.mkdir(parents=True, exist_ok=True)
+        lines = [{"type": "session_meta", "timestamp": "2026-12-05T19:00:00Z",
+                  "payload": {"id": "s-1", "cwd": str(self.worktree)}},
+                 {"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}]
+        lines += [{"type": "event_msg", "payload": {"type": "token_count", "info": {
+                   "total_token_usage": c, "last_token_usage": {"input_tokens": 50_000}}}} for c in counters]
+        (day / "rollout-2026-12-05T19-00-00-s-1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+    def poll(self, live):
+        with bindings.override(repo_dir=self.repo), \
+             patch.object(routes.agents_mod, "list_agents", return_value=[self.agent] if live else []), \
+             patch.object(routes.agents_mod, "list_past_agents",
+                          return_value=[] if live else [{**self.agent, "completed_at": "2026-12-05T21:12:00Z"}]), \
+             patch.object(routes, "_find_agent_project_dir", return_value=None):
+            return routes.get_agent_costs()["quiet_otter"]
+
+    def test_final_record_counts_usage_after_the_last_live_poll(self):
+        self.rollout(_codex_counter(1_000_000, 0, 10_000))
+        self.assertEqual(self.poll(live=True)["cost_status"], "loading")  # first poll queues a background sample
+        usage._samples[str(self.worktree.resolve())]["future"].result(timeout=10)
+        live = self.poll(live=True)
+        self.assertTrue(live["live"])
+        self.assertEqual(live["readings"][-1]["inTok"], 1_000_000)
+        # The agent keeps working after that poll, then stops (within the 20 s refresh interval).
+        self.rollout(_codex_counter(1_000_000, 0, 10_000), _codex_counter(3_000_000, 0, 30_000))
+        final = self.poll(live=False)
+        self.assertFalse(final["live"])
+        self.assertNotIn("readings", final)
+        self.assertEqual(final["inTok"], 3_000_000)
+        self.assertEqual(final["outTok"], 30_000)
+        self.assertAlmostEqual(final["cost"], (3_000_000 * 2 + 30_000 * 10) / 1e6)  # gpt-6.2-sol
+        self.assertEqual(self.poll(live=False), final, "finalised once; later polls keep the record")
+
+    def test_sample_now_is_cached_and_no_session_means_no_codex_usage(self):
+        self.assertIsNone(usage.sample_now(str(self.worktree)))
+        self.rollout(_codex_counter(1000, 0, 10))
+        self.assertEqual(usage.sample_now(str(self.worktree))["input_tokens"], 1000)
+        self.assertEqual(usage.usage_snapshot(str(self.worktree))["input_tokens"], 1000, "stored as the cached sample")
+
+
 if __name__ == "__main__":
     unittest.main()
