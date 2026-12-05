@@ -932,7 +932,19 @@ def _main(argv=None, *, prog="the-lab-agent"):
 
     # Build the prompt argument for Claude
     role_arg = f"role='{effective_role}'" if effective_role != "default" else ""
-    if use_loop:
+    # Codex ignores /loop.  Its loop is a thread goal that the launcher
+    # re-activates every interval (the_lab/codex_goal_loop.py).
+    goal_loop = None
+    if use_loop and args.agent == "codex":
+        from . import codex_goal_loop as _cgl
+        tool_call = f"get_instructions(role='{effective_role}')" if role_arg else "get_instructions()"
+        _objective = _cgl.goal_objective(args.duration, tool_call)
+        goal_loop = _cgl.LoopConfig(interval=_cgl.parse_interval(args.duration), objective=_objective)
+        agent_prompt = _cgl.initial_prompt(_objective)
+        # No start-up modal may sit between the launcher and the composer:
+        # the update prompt's default answer is "Update now".
+        extra_agent_args = ["-c", "check_for_update_on_startup=false", *(extra_agent_args or [])]
+    elif use_loop:
         # Loop mode:
         #   - First turn: read instructions once, then start optimising.
         #   - Subsequent turns (/loop re-invocations): continue from where we
@@ -1249,6 +1261,13 @@ def _main(argv=None, *, prog="the-lab-agent"):
                         ui.notice("Aborted.")
                         sys.exit(1)
 
+    if goal_loop is not None and agent_worktree:
+        # A fresh worktree is an untrusted folder to Codex, and its trust
+        # prompt would hold the loop until someone presses Enter.  Trust just
+        # this worktree for this process (nothing is written to ~/.codex).
+        extra_agent_args = [*extra_agent_args, "-c",
+                            f"projects={{{_json.dumps(str(agent_worktree))}={{trust_level=\"trusted\"}}}}"]
+
     # Registration may have selected (or recreated) the session's worktree.
     # Pass it explicitly to Codex resume: its saved cwd can point at a
     # cleaned-up worktree, and --cd takes precedence over that stored cwd.
@@ -1299,7 +1318,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
     ui.summary(f"{'Resume' if args.resume or codex_resume_id else 'Start'} {agent_id or 'agent'}", [
         ("Agent", f"{args.agent.title()} · {args.model or 'provider default'} · {effective_role}"),
         ("Lab", api_base),
-        ("Session", f"loop · every {args.duration}" if use_loop else "single"),
+        ("Session", (f"loop · every {args.duration}" + (" · Codex goal, resumed by the launcher" if goal_loop else ""))
+                    if use_loop else "single"),
         ("Workspace", str(agent_worktree or _launch_repo)),
         ("Isolation", f"sandbox {'on' if sandbox_mode else 'off'} · approvals {'ask' if args.no_skip_permissions else 'automatic'}"),
     ])
@@ -1307,8 +1327,9 @@ def _main(argv=None, *, prog="the-lab-agent"):
     # In isolated mode we need to outlive the agent process so we can retire
     # its live registry entry while retaining the worktree for resume. Use
     # Popen + signal forwarding
-    # instead of execvpe.
-    if agent_id:
+    # instead of execvpe.  A Codex goal loop also needs this parent: it types
+    # /goal resume into the agent's terminal.
+    if agent_id or goal_loop is not None:
         import signal as _signal
         import subprocess as _sp
         import threading as _threading
@@ -1363,11 +1384,25 @@ def _main(argv=None, *, prog="the-lab-agent"):
         except Exception:
             pass
 
+        _launched_at = time.time()
         proc = _sp.Popen(
             cmd, env=env, cwd=run_cwd,
             stdin=_slave_fd, stdout=_slave_fd, stderr=_slave_fd,
         )
         _os.close(_slave_fd)  # parent doesn't need the slave end
+
+        # Operator keystrokes and the goal loop both write to the PTY master.
+        _write_lock = _threading.Lock()
+
+        def _pty_write(data: bytes) -> None:
+            with _write_lock:
+                _os.write(_master_fd, data)
+
+        _screen_ref: dict = {}
+        _goal_inputs = None
+        if goal_loop is not None:
+            from . import codex_goal_loop as _cgl
+            _goal_inputs = _cgl.InputTracker()
 
         # ── Virtual terminal approach ────────────────────────────────────────
         # Claude Code's TUI uses absolute cursor positioning (CUP/CHA/etc.) to
@@ -1473,6 +1508,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
             _ROWS, _COLS = _ws_rows, _ws_cols
             _screen = _pyte.Screen(_COLS, _ROWS)
             _stream = _pyte.ByteStream(_screen)
+            # Let the goal loop look for modals before it types.
+            _screen_ref["display"] = lambda: "\n".join(_safe_display())
             # prev_rows: last-seen text per row index (for change detection)
             _prev: dict[int, str] = {}
             # Content-based dedup: text → epoch of last log write.
@@ -1613,8 +1650,10 @@ def _main(argv=None, *, prog="the-lab-agent"):
                         break
                     if not data:
                         break
+                    if _goal_inputs is not None:
+                        _goal_inputs.saw(data)
                     try:
-                        _os.write(_master_fd, data)
+                        _pty_write(data)
                     except OSError:
                         break
             finally:
@@ -1622,6 +1661,43 @@ def _main(argv=None, *, prog="the-lab-agent"):
 
         _t_stdin = _threading.Thread(target=_stdin_relay, daemon=True)
         _t_stdin.start()
+
+        _goal_supervisor = None
+        if goal_loop is not None:
+            _goal_log_path = (_log_path.parent / "goal-loop.log") if _log_path else None
+
+            def _goal_log(msg: str) -> None:
+                stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if _goal_log_path is not None:
+                    try:
+                        with open(_goal_log_path, "a", encoding="utf-8") as fh:
+                            fh.write(f"{stamp} {msg}\n")
+                    except OSError:
+                        pass
+                if _log_file:
+                    try:
+                        _log_file.write(f"[{stamp[11:19]}] goal loop: {msg}\n")
+                        _log_file.flush()
+                    except Exception:
+                        pass
+
+            # Sandboxed Codex keeps its state in the guest's private copy of
+            # ~/.codex (a tmpfs inside the sandbox); read it through /proc.
+            _codex_home = None
+            if sandbox_mode:
+                _codex_home = _cgl.SandboxCodexHome(
+                    proc.pid,
+                    breadcrumb=(_log_path.parent / "claude_home") if _log_path else None)
+            _goal_supervisor = _cgl.GoalLoopSupervisor(
+                watcher=_cgl.CodexGoalWatcher(
+                    cwd=Path(run_cwd or os.getcwd()), started_at=_launched_at,
+                    thread_id=codex_resume_id or None, home=_codex_home),
+                config=goal_loop, write=_pty_write, alive=lambda: proc.poll() is None,
+                inputs=_goal_inputs,
+                screen=lambda: _screen_ref["display"]() if "display" in _screen_ref else "",
+                log=_goal_log,
+            )
+            _goal_supervisor.start()
 
         forwarded = {"sig": None}
 
@@ -1662,6 +1738,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
             rc = proc.wait()
             _t_relay.join(timeout=3)
         finally:
+            if _goal_supervisor is not None:
+                _goal_supervisor.stop()
             # Restore terminal before anything else — must happen even on error
             _restore_tty()
             try:
@@ -1673,6 +1751,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
             # Unregister — 404 is fine (agent may have already been unregistered
             # manually from the dashboard; not an error worth reporting).
             try:
+                if not agent_id:
+                    raise LookupError("not registered")
                 import urllib.request as _urlreq, base64 as _b64
                 _del_headers: dict[str, str] = {}
                 _lu = os.environ.get("THE_LAB_USER", "").strip()
