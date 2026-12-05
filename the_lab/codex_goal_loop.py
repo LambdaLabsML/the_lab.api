@@ -529,10 +529,16 @@ class SandboxCodexHome:
     """
 
     def __init__(self, root_pid: int, breadcrumb: Path | None = None,
-                 proc: Path = Path("/proc")):
+                 proc: Path = Path("/proc"), host_home: str | None = None):
         self.root_pid = root_pid
         self.breadcrumb = breadcrumb
         self.proc = proc
+        # The sandbox's outer processes (rootlesskit, bwrap) still have the
+        # launcher's HOME, and /home is visible through their /proc root: that
+        # is the real ~/.codex, not the agent's copy. Never accept it, or the
+        # locator would stick to it for the whole run (the outer process lives
+        # as long as the sandbox) when it is asked before the guest is up.
+        self.host_home = os.path.normpath(host_home or os.path.expanduser("~"))
         self.note: str | None = "waiting for the sandboxed Codex to start"
         self._found: tuple[int, Path] | None = None
 
@@ -556,7 +562,7 @@ class SandboxCodexHome:
                 home = item[5:].decode(errors="replace")
                 if home.startswith("/") and home not in homes:
                     homes.append(home)
-        return homes
+        return [home for home in homes if os.path.normpath(home) != self.host_home]
 
     def __call__(self) -> Path | None:
         if self._found is not None:

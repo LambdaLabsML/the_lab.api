@@ -11,6 +11,18 @@ on shared filesystems. The source databases are never opened for writing. A boun
 metadata read of rollout files is the fallback when the index is unavailable.
 Unrelated sessions in a shared repository are not assigned by modification time.
 
+**Sandboxed agents.** The sandbox guest gives Codex a private copy of `~/.codex` in a
+temporary home inside the sandbox, so its rollouts are invisible to the lab server and are gone
+when the sandbox ends. The launcher (`the-lab-agent --sandbox on`) therefore runs a small
+recorder thread: it finds the private home through `/proc/<pid>/root` with the goal loop's
+`SandboxCodexHome` locator, parses the agent's rollouts (same parser as below) every 15 s and
+once more at shutdown, and saves the token counters - numbers, model names and session ids only -
+to `<worktree>/.the_lab/agents/<id>/codex_usage.json`. Sessions from earlier launches stay in that
+file and a reading never goes backwards, so totals survive a stop, a resume and a server restart.
+The server merges these records with any sessions it can see itself (by session id) and prices
+them; the price table therefore lives only on the server. Up to one interval of usage at the very
+end of a run can be missed if the sandbox is gone before the last reading.
+
 Rollout usage parsing runs on one background worker. The first request returns
 `cost_status: loading`; later requests return the last completed sample while a
 refresh is queued. The dashboard retries loading samples every five seconds.
@@ -34,7 +46,12 @@ pages. Cache writes, when recorded, use the 30-minute write rate. Estimates do
 not reconstruct negotiated discounts, tool fees, regional charges, or an
 unrecorded service tier or cache-retention policy.
 Unknown models or tiers preserve token counts and report `cost: null` with
-`cost_complete: false`, rather than assigning another model's price. The UI marks
+`cost_complete: false` and `cost_status: price_unknown` (the models are listed in
+`unpriced_models`), rather than assigning another model's price. Claude transcripts follow the
+same rule; they are priced per message model, with 1-hour cache writes at 2x input and 5-minute
+writes at 1.25x, subagent transcripts (`<session>/subagents/*.jsonl`) included, `usage.iterations`
+summed, and a message found in two transcript files counted once. For both providers `inTok`
+counts all prompt tokens (uncached + cache reads + cache writes). The UI marks
 estimates and leaves unpriced costs out of the cost chart. Claude extraction
 remains available, including mixed-provider agents with exact session attribution.
 

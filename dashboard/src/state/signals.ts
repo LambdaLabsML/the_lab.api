@@ -109,7 +109,9 @@ export interface AgentCostEntry {
   provider?: "claude" | "codex" | "mixed";
   cost_estimated?: boolean;
   cost_complete?: boolean;
-  cost_status?: "loading" | "ready";
+  // price_unknown: tokens counted for a model without a price; cost is null.
+  cost_status?: "loading" | "ready" | "price_unknown" | "incomplete" | "no_usage";
+  unpriced_models?: string[];
   pricing_basis?: string;
   models?: string[];
   cachedInTok?: number;

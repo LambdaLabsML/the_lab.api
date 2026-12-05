@@ -462,6 +462,15 @@ export function AgentsView() {
                     </div>
                   </div>
                 )}
+                {agentCost(agent.agent_id) == null && agentCostMap.value[agent.agent_id]?.cost_status === "price_unknown" && (
+                  <div class="agents-card-row">
+                    <div class="agents-card-label">Est. cost</div>
+                    <div class="agents-card-value agents-card-cost"
+                         title={`Tokens counted; no price for ${(agentCostMap.value[agent.agent_id]?.unpriced_models ?? []).join(", ") || "this model"}`}>
+                      price unknown
+                    </div>
+                  </div>
+                )}
 
                 <div class="agents-card-actions">
                   <button

@@ -1699,6 +1699,29 @@ def _main(argv=None, *, prog="the-lab-agent"):
             )
             _goal_supervisor.start()
 
+        # Cost accounting for a sandboxed Codex: its session files live in the
+        # sandbox's private ~/.codex copy, which the lab server cannot see and
+        # which is gone when the sandbox ends. Copy their token counters
+        # (numbers only) next to output.log; the server prices them.
+        _usage_recorder = None
+        if args.agent == "codex" and sandbox_mode and _log_path is not None:
+            from . import codex_goal_loop as _cgl_usage, codex_usage as _codex_usage
+
+            def _usage_log(msg: str) -> None:
+                if _log_file:
+                    try:
+                        stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%H:%M:%S")
+                        _log_file.write(f"[{stamp}] {msg}\n")
+                        _log_file.flush()
+                    except Exception:
+                        pass
+
+            _usage_recorder = _codex_usage.SandboxUsageRecorder(
+                locate=_cgl_usage.SandboxCodexHome(proc.pid, breadcrumb=_log_path.parent / "claude_home"),
+                worktree=str(run_cwd or os.getcwd()), since=_launched_at,
+                ledger=_log_path.parent / _codex_usage.LEDGER_NAME, log=_usage_log)
+            _usage_recorder.start()
+
         forwarded = {"sig": None}
 
         def _forward(signum, _frame):
@@ -1740,6 +1763,8 @@ def _main(argv=None, *, prog="the-lab-agent"):
         finally:
             if _goal_supervisor is not None:
                 _goal_supervisor.stop()
+            if _usage_recorder is not None:
+                _usage_recorder.stop()
             # Restore terminal before anything else — must happen even on error
             _restore_tty()
             try:

@@ -294,7 +294,14 @@ def get_agent_costs():
                 pass
         try:
             claude = _parse_jsonl_dir(project_dir, since=since)["totals"] if project_dir else None
+            if claude and not claude["sessions"]:
+                claude = None
             if not claude and codex is None:
+                # A Codex agent whose first sample found no session must not
+                # stay "loading" for ever (the dashboard retries every 5 s).
+                if cache.get(aid, {}).get("cost_status") == "loading":
+                    cache[aid] = {**cache[aid], "cost_status": "no_usage"}
+                    changed = True
                 continue
             if codex and codex.get("cost_status") == "loading":
                 if aid in cache:
@@ -302,19 +309,10 @@ def get_agent_costs():
                 else:
                     cache[aid] = {"live": is_live, "ts": ts, "cost": None, "inTok": 0, "outTok": 0,
                                   "provider": "codex", "cost_status": "loading", "cost_estimated": True}
+                changed = True
                 continue
-            t = dict(claude or {"cost_usd": 0, "input_tokens": 0, "output_tokens": 0})
-            details = {}
-            if codex:
-                for field in ("input_tokens", "output_tokens"):
-                    t[field] += codex.get(field, 0)
-                t["cost_usd"] = None if codex.get("cost_usd") is None else t["cost_usd"] + codex["cost_usd"]
-                details = {"provider": "mixed" if claude else "codex", "cost_estimated": True,
-                           "cost_complete": codex.get("cost_complete", False), "cost_status": "ready",
-                           "cachedInTok": codex.get("cached_input_tokens", 0),
-                           "reasoningOutTok": codex.get("reasoning_output_tokens", 0),
-                           "cacheWriteInTok": codex.get("cache_write_input_tokens", 0),
-                           "models": codex.get("models", []), "pricing_basis": codex.get("pricing_basis")}
+            t = _combine_usage(claude, codex)
+            details = {k: v for k, v in t.items() if k not in ("cost_usd", "input_tokens", "output_tokens")}
             if not (t["input_tokens"] > 0 or t["output_tokens"] > 0 or (t["cost_usd"] or 0) > 0):
                 continue
 
@@ -369,6 +367,47 @@ def get_agent_costs():
                 pass
 
     return cache
+
+
+def _combine_usage(claude: dict | None, codex: dict | None) -> dict:
+    """One agent's cost record from its Claude and/or Codex usage.
+
+    ``inTok`` (``input_tokens``) counts every prompt token for both
+    providers: uncached input plus cache reads and cache writes; the cached
+    subsets are reported separately. ``cost_usd`` is None when tokens were
+    counted for a model without a price (``cost_status: price_unknown``).
+    Amounts are always estimates from recorded tokens, never a bill.
+    """
+    t = {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cachedInTok": 0,
+         "cacheWriteInTok": 0, "reasoningOutTok": 0, "models": [], "unpriced_models": []}
+    complete = True
+    if claude:
+        t["input_tokens"] += claude["input_tokens"] + claude["cache_read_tokens"] + claude["cache_creation_tokens"]
+        t["output_tokens"] += claude["output_tokens"]
+        t["cachedInTok"] += claude["cache_read_tokens"]
+        t["cacheWriteInTok"] += claude["cache_creation_tokens"]
+        t["models"] += claude.get("models", [])
+        t["unpriced_models"] += claude.get("unpriced_models", [])
+        complete = complete and claude.get("cost_complete", True) and claude.get("cost_usd") is not None
+        t["cost_usd"] += claude.get("cost_usd") or 0
+    if codex:
+        t["input_tokens"] += codex.get("input_tokens", 0)  # includes cached input
+        t["output_tokens"] += codex.get("output_tokens", 0)  # includes reasoning
+        t["cachedInTok"] += codex.get("cached_input_tokens", 0)
+        t["cacheWriteInTok"] += codex.get("cache_write_input_tokens", 0)
+        t["reasoningOutTok"] += codex.get("reasoning_output_tokens", 0)
+        t["models"] += codex.get("models", [])
+        t["unpriced_models"] += codex.get("unpriced_models", [])
+        complete = complete and codex.get("cost_usd") is not None
+        t["cost_usd"] += codex.get("cost_usd") or 0
+    t["provider"] = "mixed" if claude and codex else "codex" if codex else "claude"
+    t["cost_usd"] = round(t["cost_usd"], 6) if complete else None
+    t["cost_complete"] = complete
+    t["cost_status"] = "ready" if complete else "price_unknown" if t["unpriced_models"] else "incomplete"
+    t["cost_estimated"] = True
+    t["pricing_basis"] = (codex_usage.PRICING_BASIS if not claude else CLAUDE_PRICING_BASIS if not codex
+                          else CLAUDE_PRICING_BASIS + "; " + codex_usage.PRICING_BASIS)
+    return t
 
 
 def _require_own_agent(request: Request, agent_id: str) -> None:
@@ -535,42 +574,91 @@ def _find_agent_project_dir(worktree: str) -> Path | None:
     return None
 
 
-# USD per 1M tokens: (input, output, cache_read). Cache writes (5-minute TTL)
-# bill at 1.25x input. Each assistant message is priced by the model recorded
-# in it; unknown models fall back to Opus-tier rates.
+# USD per 1M tokens: (input, output, cache_read), Anthropic API list prices
+# (claude-api skill price table, checked 2026-12-05). Cache writes bill at
+# 1.25x input for the 5-minute TTL and 2x input for the 1-hour TTL (Claude
+# Code writes 1-hour entries on subscription logins). Each assistant message
+# is priced by the model recorded in it. A model that is not in the table is
+# NOT priced as another model: its tokens are counted and the cost is
+# reported as unknown.
 _MODEL_PRICES = {
-    "claude-fable-5-1": (10.00, 50.00, 0.25),
-    "claude-fable-5":   (10.00, 50.00, 1.00),
-    "claude-opus-5-5":  (4.00, 20.00, 0.20),
-    "claude-opus-5":    (5.00, 25.00, 0.50),
-    "claude-opus-4-8":  (5.00, 25.00, 0.50),
-    "claude-opus-4-7":  (5.00, 25.00, 0.50),
-    "claude-opus-4-6":  (5.00, 25.00, 0.50),
-    "claude-sonnet-5":  (2.00, 10.00, 0.20),
+    "claude-fable-5-2":  (8.00, 40.00, 0.20),
+    "claude-mythos-5-2": (8.00, 40.00, 0.20),
+    "claude-fable-5-1":  (10.00, 50.00, 0.25),
+    "claude-mythos-5-1": (10.00, 50.00, 0.25),
+    "claude-fable-5":    (10.00, 50.00, 1.00),
+    "claude-opus-5-5":   (4.00, 20.00, 0.20),
+    "claude-opus-5":     (5.00, 25.00, 0.50),
+    "claude-opus-4-8":   (5.00, 25.00, 0.50),
+    "claude-opus-4-7":   (5.00, 25.00, 0.50),
+    "claude-opus-4-6":   (5.00, 25.00, 0.50),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
+    "claude-sonnet-5":   (2.00, 10.00, 0.20),
     "claude-sonnet-4-6": (3.00, 15.00, 0.30),
-    "claude-haiku-4-5": (1.00, 5.00, 0.10),
+    "claude-haiku-5-5":  (0.10, 0.50, 0.01),
+    "claude-haiku-4-5":  (1.00, 5.00, 0.10),
 }
-_DEFAULT_PRICE = _MODEL_PRICES["claude-opus-5"]
+# Models with a second rate card for long prompts: (threshold, prices).
+_LONG_PROMPT_PRICES = {"claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05))}
+# Fast mode (usage.speed == "fast") bills 2x standard on these models.
+_FAST_MODELS = {"claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5", "claude-opus-4-8"}
+CLAUDE_PRICING_BASIS = ("API-equivalent estimate from recorded tokens (model, cache reads, 5-minute and "
+                        "1-hour cache writes); not a subscription charge")
 
 
-def _price_of(model: str | None) -> tuple[float, float, float]:
+def _price_key(model: str | None) -> str | None:
     if not model:
-        return _DEFAULT_PRICE
-    for prefix, price in _MODEL_PRICES.items():
-        # Exact id, or a dated snapshot of it ("claude-haiku-4-5-2025...").
-        if model == prefix or model.startswith(prefix + "-2"):
-            return price
-    return _DEFAULT_PRICE
+        return None
+    if model in _MODEL_PRICES:
+        return model
+    # A dated snapshot of a listed id ("claude-haiku-4-5-20251001").
+    dated = re.fullmatch(r"(.+)-\d{8}", model)
+    return dated.group(1) if dated and dated.group(1) in _MODEL_PRICES else None
 
 
-def _usage_cost(usage: dict, model: str | None) -> float:
-    inp, out, cread = _price_of(model)
-    return (
-        (usage.get("input_tokens", 0) or 0) * inp
-        + (usage.get("output_tokens", 0) or 0) * out
-        + (usage.get("cache_read_input_tokens", 0) or 0) * cread
-        + (usage.get("cache_creation_input_tokens", 0) or 0) * inp * 1.25
-    ) / 1_000_000
+def _tok(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _usage_parts(usage: dict, model: str | None) -> list[tuple[dict, str | None]]:
+    """Billable parts of one message's usage.
+
+    ``usage.iterations`` itemises every sampling step of the request (a
+    server-side compaction, a refusal fallback); top-level usage covers only
+    the step that produced the message, so the iterations are summed when
+    present. Each iteration may name its own model.
+    """
+    iterations = usage.get("iterations")
+    if isinstance(iterations, list) and iterations and all(isinstance(it, dict) for it in iterations):
+        return [(it, it.get("model") or model) for it in iterations]
+    return [(usage, model)]
+
+
+def _part_tokens(usage: dict) -> tuple[int, int, int, int, int]:
+    """(input, output, cache_read, cache_write, cache_write_1h) of one part."""
+    created = _tok(usage.get("cache_creation_input_tokens"))
+    split = usage.get("cache_creation")
+    one_hour = min(_tok(split.get("ephemeral_1h_input_tokens")), created) if isinstance(split, dict) else 0
+    return (_tok(usage.get("input_tokens")), _tok(usage.get("output_tokens")),
+            _tok(usage.get("cache_read_input_tokens")), created, one_hour)
+
+
+def _usage_cost(usage: dict, model: str | None) -> float | None:
+    """USD for one usage part, or None when the model (or speed) has no price."""
+    key = _price_key(model)
+    if key is None:
+        return None
+    inp, out, cread = _MODEL_PRICES[key]
+    i, o, cr, cc, cc1h = _part_tokens(usage)
+    long_card = _LONG_PROMPT_PRICES.get(key)
+    if long_card and i + cr + cc > long_card[0]:
+        inp, out, cread = long_card[1]
+    multiplier = 1
+    if usage.get("speed") == "fast":
+        if key not in _FAST_MODELS:
+            return None
+        multiplier = 2
+    return (i * inp + o * out + cr * cread + (cc - cc1h) * inp * 1.25 + cc1h * inp * 2) * multiplier / 1_000_000
 
 # Incremental per-file parse state for Claude Code session JSONL files.
 # Session files are append-only and a live agent's file reaches 100+ MB, so
@@ -578,6 +666,8 @@ def _usage_cost(usage: dict, model: str | None) -> float:
 # seconds. Keyed by path; the value is the running totals up to ``offset``
 # (bytes, always at a line boundary). A file that shrank or was replaced
 # (inode change) is re-parsed from scratch; a grown file parses only its tail.
+# ``by_id`` keeps each message's numbers so that a message present in two
+# files of one agent (a forked or copied session) is counted once.
 _ClaudeSessionState = TypedDict("_ClaudeSessionState", {
     "ino": int,
     "offset": int,
@@ -585,10 +675,12 @@ _ClaudeSessionState = TypedDict("_ClaudeSessionState", {
     "out": int,
     "cache_read": int,
     "cache_create": int,
+    "cache_create_1h": int,
     "msgs": int,
     "started_at": str | None,
     "cost": float,
     "seen": set[str],
+    "by_id": dict,
 })
 
 
@@ -600,7 +692,7 @@ class _ClaudeSessionSummary(TypedDict):
     output_tokens: int
     cache_read_tokens: int
     cache_creation_tokens: int
-    cost_usd: float
+    cost_usd: float | None
 
 
 _session_parse_cache: dict[str, _ClaudeSessionState] = {}
@@ -613,13 +705,13 @@ def _parse_session_file(jsonl: Path, st: os.stat_result) -> _ClaudeSessionState:
         prev = _session_parse_cache.get(key)
     if prev is None or st.st_ino != prev["ino"] or st.st_size < prev["offset"]:
         state: _ClaudeSessionState = {"ino": st.st_ino, "offset": 0, "in": 0, "out": 0,
-                 "cache_read": 0, "cache_create": 0, "msgs": 0, "started_at": None,
-                 "cost": 0.0, "seen": set()}
+                 "cache_read": 0, "cache_create": 0, "cache_create_1h": 0, "msgs": 0, "started_at": None,
+                 "cost": 0.0, "seen": set(), "by_id": {}}
     elif st.st_size == prev["offset"]:
         return prev
     else:
         # copy-on-write: concurrent readers keep a stable view
-        state = {**prev, "seen": set(prev["seen"])}
+        state = {**prev, "seen": set(prev["seen"]), "by_id": dict(prev["by_id"])}
     with open(jsonl, "rb") as fh:
         fh.seek(state["offset"])
         chunk = fh.read(st.st_size - state["offset"])
@@ -629,8 +721,12 @@ def _parse_session_file(jsonl: Path, st: os.stat_result) -> _ClaudeSessionState:
     if cut < 0:
         return state
     chunk = chunk[:cut + 1]
+    base = state["offset"]
     state["offset"] += len(chunk)
+    position = 0
     for raw in chunk.split(b"\n"):
+        line_at = base + position
+        position += len(raw) + 1
         if not raw.strip():
             continue
         try:
@@ -643,6 +739,8 @@ def _parse_session_file(jsonl: Path, st: os.stat_result) -> _ClaudeSessionState:
         ts = entry.get("timestamp") or entry.get("created_at")
         if ts and not state["started_at"]:
             state["started_at"] = ts
+        if entry.get("type") in ("user", "assistant"):
+            state["msgs"] += 1
         # Usage lives inside entry["message"]["usage"] for assistant turns
         msg = entry.get("message")
         usage = (
@@ -650,29 +748,61 @@ def _parse_session_file(jsonl: Path, st: os.stat_result) -> _ClaudeSessionState:
             or entry.get("usage")
             or {}
         )
+        if not isinstance(usage, dict) or not usage:
+            continue
         # Claude Code writes one line per content block of an assistant
         # message, each repeating the same message id and usage: count each
         # message's usage once (summing per line over-counted ~2x).
         mid = msg.get("id") if isinstance(msg, dict) else None
         if mid:
             if mid in state["seen"]:
-                usage = {}
-            else:
-                state["seen"].add(mid)
+                continue
+            state["seen"].add(mid)
+        model = msg.get("model") if isinstance(msg, dict) else None
+        tokens = [0, 0, 0, 0, 0]
+        cost: float | None = 0.0
+        unpriced: str | None = None
         try:
-            if usage:
-                state["cost"] += _usage_cost(usage, msg.get("model") if isinstance(msg, dict) else None)
-            state["in"] += usage.get("input_tokens", 0) or 0
-            state["out"] += usage.get("output_tokens", 0) or 0
-            state["cache_read"] += usage.get("cache_read_input_tokens", 0) or 0
-            state["cache_create"] += usage.get("cache_creation_input_tokens", 0) or 0
+            for part, part_model in _usage_parts(usage, model):
+                counts = _part_tokens(part)
+                tokens = [a + b for a, b in zip(tokens, counts)]
+                price = _usage_cost(part, part_model)
+                if price is None:
+                    if any(counts[:4]):
+                        unpriced = str(part_model or "unknown")
+                else:
+                    cost += price
         except (AttributeError, TypeError):
-            pass
-        if entry.get("type") in ("user", "assistant"):
-            state["msgs"] += 1
+            continue
+        if unpriced:
+            cost = None
+        state["in"] += tokens[0]
+        state["out"] += tokens[1]
+        state["cache_read"] += tokens[2]
+        state["cache_create"] += tokens[3]
+        state["cache_create_1h"] += tokens[4]
+        state["cost"] += cost or 0.0
+        state["by_id"][mid or f"~{st.st_ino}:{line_at}"] = (*tokens, cost, unpriced or model)
     with _session_parse_lock:
         _session_parse_cache[key] = state
     return state
+
+
+def _claude_files(project_dir: Path) -> list[tuple[str, Path, os.stat_result]]:
+    """(session id, file, stat) for the agent's transcripts, newest first.
+
+    Subagent transcripts (``<session>/subagents/*.jsonl``, written by Claude
+    Code's Task tool) belong to their parent session.
+    """
+    files = []
+    for jsonl in [*project_dir.glob("*.jsonl"), *project_dir.glob("*/subagents/*.jsonl")]:
+        try:
+            files.append((jsonl.stem if jsonl.parent == project_dir else jsonl.parent.parent.name,
+                          jsonl, jsonl.stat()))
+        except OSError:
+            continue
+    files.sort(key=lambda f: f[2].st_mtime, reverse=True)
+    return files
 
 
 def _parse_jsonl_dir(project_dir: Path, since: float | None = None) -> dict:
@@ -682,26 +812,23 @@ def _parse_jsonl_dir(project_dir: Path, since: float | None = None) -> dict:
     - sessions: list, newest-first, each with session_id, started_at,
       message_count, input_tokens, output_tokens, cache_read_tokens,
       cache_creation_tokens, cost_usd
-    - totals: aggregated across all sessions
+    - totals: aggregated across all sessions, plus models, unpriced_models
+      and cost_complete. ``cost_usd`` is None when tokens of a model without
+      a price were counted ("tokens counted, price unknown").
 
     ``since`` — optional Unix timestamp; JSONL files modified before this
     time are skipped.  Used when multiple agents share the same project dir
     (repo-root fallback) to filter to only the current agent's sessions.
 
     Parsing is incremental per file (see ``_parse_session_file``): repeated
-    calls only read the bytes appended since the previous call.
+    calls only read the bytes appended since the previous call. A message
+    found in more than one file is counted once.
     """
-    sessions: list[_ClaudeSessionSummary] = []
-
-    files = []
-    for jsonl in project_dir.glob("*.jsonl"):
-        try:
-            files.append((jsonl, jsonl.stat()))
-        except OSError:
-            continue
-    files.sort(key=lambda f: f[1].st_mtime, reverse=True)
-
-    for jsonl, st in files:
+    per_session: dict[str, dict] = {}
+    seen: set[str] = set()
+    models: set[str] = set()
+    unpriced: set[str] = set()
+    for session_id, jsonl, st in _claude_files(project_dir):
         # Skip files that predate this agent's registration (repo-root fallback)
         if since is not None and st.st_mtime < since:
             continue
@@ -709,23 +836,42 @@ def _parse_jsonl_dir(project_dir: Path, since: float | None = None) -> dict:
             state = _parse_session_file(jsonl, st)
         except Exception:
             continue
-        in_tok, out_tok = state["in"], state["out"]
-        cache_read, cache_create = state["cache_read"], state["cache_create"]
-        started_at, msg_count = state["started_at"], state["msgs"]
+        s = per_session.setdefault(session_id, {"started_at": None, "msgs": 0, "tok": [0, 0, 0, 0, 0],
+                                                "cost": 0.0, "complete": True})
+        if jsonl.parent == project_dir:
+            s["started_at"] = state["started_at"]
+        s["msgs"] += state["msgs"]
+        for mid, (i, o, cr, cc, cc1h, cost, model) in state["by_id"].items():
+            if mid in seen:
+                continue
+            seen.add(mid)
+            s["tok"] = [a + b for a, b in zip(s["tok"], (i, o, cr, cc, cc1h))]
+            if model and model != "<synthetic>":
+                models.add(model)
+            if cost is None:
+                s["complete"] = False
+                unpriced.add(model or "unknown")
+            else:
+                s["cost"] += cost
 
-        if not (in_tok or out_tok):
+    sessions: list[_ClaudeSessionSummary] = []
+    cache_1h = 0
+    complete = True
+    for session_id, s in per_session.items():
+        i, o, cr, cc, cc1h = s["tok"]
+        if not (i or o or cr or cc):
             continue  # empty / unstarted session
-
-        cost = state["cost"]
+        cache_1h += cc1h
+        complete = complete and s["complete"]
         sessions.append({
-            "session_id":          jsonl.stem,
-            "started_at":          started_at,
-            "message_count":       msg_count,
-            "input_tokens":        in_tok,
-            "output_tokens":       out_tok,
-            "cache_read_tokens":   cache_read,
-            "cache_creation_tokens": cache_create,
-            "cost_usd":            round(cost, 4),
+            "session_id":          session_id,
+            "started_at":          s["started_at"],
+            "message_count":       s["msgs"],
+            "input_tokens":        i,
+            "output_tokens":       o,
+            "cache_read_tokens":   cr,
+            "cache_creation_tokens": cc,
+            "cost_usd":            round(s["cost"], 6) if s["complete"] else None,
         })
 
     totals = {
@@ -735,7 +881,11 @@ def _parse_jsonl_dir(project_dir: Path, since: float | None = None) -> dict:
         "output_tokens":         sum(s["output_tokens"]           for s in sessions),
         "cache_read_tokens":     sum(s["cache_read_tokens"]       for s in sessions),
         "cache_creation_tokens": sum(s["cache_creation_tokens"]   for s in sessions),
-        "cost_usd":              round(sum(s["cost_usd"]          for s in sessions), 4),
+        "cache_creation_1h_tokens": cache_1h,
+        "cost_usd":              round(sum(s["cost_usd"] or 0     for s in sessions), 6) if complete else None,
+        "cost_complete":         complete,
+        "models":                sorted(models),
+        "unpriced_models":       sorted(unpriced),
     }
     return {"sessions": sessions, "totals": totals}
 
