@@ -144,6 +144,33 @@ class SandboxCodexLedgerTests(unittest.TestCase):
         locate = cgl.SandboxCodexHome(10, proc=proc)
         self.assertEqual(locate(), inner.parent)
 
+    def test_recorder_never_opens_or_follows_login_files(self):
+        """With the login fix the private home's auth.json is a link to the real
+        file; the recorder must not open, copy or follow it (nor .credentials.json)."""
+        import sys
+        real = Path(self.tmp.name) / "real-home"; (real / ".codex").mkdir(parents=True); (real / ".claude").mkdir()
+        (real / ".codex" / "auth.json").write_text("{}"); (real / ".claude" / ".credentials.json").write_text("{}")
+        self.rollout("s-1", self.worktree, [_codex_counter(1000, 0, 10)])
+        (self.sandbox_home / "auth.json").symlink_to(real / ".codex" / "auth.json")
+        (self.sandbox_home.parent / ".claude").mkdir()
+        (self.sandbox_home.parent / ".claude" / ".credentials.json").symlink_to(real / ".claude" / ".credentials.json")
+        opened = []
+        watching = [True]
+        def hook(event, args):
+            if watching[0] and event in ("open", "os.symlink", "shutil.copyfile") and args:
+                opened.append(str(args[0]))
+        sys.addaudithook(hook)  # cannot be removed; switched off below
+        try:
+            recorder = usage.SandboxUsageRecorder(locate=lambda: self.sandbox_home, worktree=str(self.worktree),
+                                                  since=0, ledger=self.ledger)
+            self.assertTrue(recorder.record_once())
+            usage._sample(str(self.worktree))
+        finally:
+            watching[0] = False
+        self.assertTrue(any(name.endswith(".jsonl") for name in opened), "the hook saw the rollout reads")
+        self.assertEqual([name for name in opened if "auth" in name or "credentials" in name], [])
+        self.assertTrue((self.sandbox_home / "auth.json").is_symlink())
+
     def test_locator_never_takes_the_launchers_own_home_from_an_outer_process(self):
         """Seen live: asked before the guest was up, the locator returned
         /proc/<rootlesskit>/root/home/<user>/.codex (the real home) and kept it."""
