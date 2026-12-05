@@ -546,6 +546,175 @@ def _prepare_agent_home() -> str | None:
     return agent_home
 
 
+# ---------------------------------------------------------------------------
+# Shared login
+# ---------------------------------------------------------------------------
+#
+# The agent CLIs' OAuth refresh tokens are single-use: a refresh spends the
+# stored token and writes a new one.  If a sandboxed CLI refreshed its private
+# copy, the new token vanished with the sandbox and every other holder (the
+# operator's own CLI, other agents) was left with a spent token, i.e. logged
+# out.  So the login is never copied: each CLI reads and writes the operator's
+# real credential file (bound read-write into the sandbox at its own path),
+# together with the lock files the CLI keeps beside it, exactly as several CLI
+# processes of one user share a login on the host.
+#
+# - Claude Code keeps credentials, its write lock and its refresh lock in
+#   $CLAUDE_SECURESTORAGE_CONFIG_DIR (default: its config dir) and saves with a
+#   temp file renamed over the target.  The variable points it at the real
+#   ~/.claude; everything else stays in the copy.
+# - Codex resolves a symlinked auth.json and saves next to the target (temp
+#   file + rename), with its commit lock auth.json.lock beside the target.
+#
+# The copied files are replaced by symlinks to the real ones (a CLI that
+# ignores the variable still reads the live login), and _CredentialGuard
+# repairs a symlink that a save replaced with a private file.
+
+_SHARED_CREDENTIALS = ((".claude", ".credentials.json"), (".codex", "auth.json"))
+_CLAUDE_STORE_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
+
+def _share_credentials(agent_home: str, real_home: str | None = None
+                       ) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Point the agent home's credential files at the real ones.
+
+    Returns (environment additions, [(path in the agent home, real path)]).
+    Must run after the home's chown/chmod pass: chmod follows symlinks and
+    would loosen the real files' mode 600.
+    """
+    real_home = real_home or os.environ.get("HOME", str(Path.home()))
+    links: list[tuple[str, str]] = []
+    for dirname, filename in _SHARED_CREDENTIALS:
+        real_dir = os.path.join(real_home, dirname)
+        real = os.path.join(real_dir, filename)
+        agent_dir = os.path.join(agent_home, dirname)
+        agent = os.path.join(agent_dir, filename)
+        if not (os.path.isdir(agent_dir) and os.path.isfile(real)
+                and os.access(real_dir, os.W_OK)):
+            continue  # nothing copied, no file login, or the real dir is not writable here
+        tmp = f"{agent}.lab-link-{os.getpid()}"
+        try:
+            os.symlink(real, tmp)
+            os.replace(tmp, agent)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            continue
+        links.append((agent, real))
+
+    env: dict[str, str] = {}
+    real_claude = os.path.join(real_home, ".claude")
+    if (os.path.isdir(real_claude) and os.access(real_claude, os.W_OK)
+            and _CLAUDE_STORE_ENV not in os.environ
+            and "CLAUDE_CONFIG_DIR" not in os.environ):
+        env[_CLAUDE_STORE_ENV] = real_claude
+    return env, links
+
+
+def _guard_log_path() -> str | None:
+    """The agent's log folder (bound writable), if this is a lab agent."""
+    agent_id = os.environ.get("THE_LAB_AGENT_ID", "")
+    worktree = os.environ.get("THE_LAB_AGENT_WORKTREE", "")
+    if not agent_id or not worktree:
+        return None
+    return os.path.join(worktree, ".the_lab", "agents", agent_id, "credential-guard.log")
+
+
+class _CredentialGuard:
+    """Keep each agent-home credential path a symlink to the real file.
+
+    A CLI that saves by renaming a temp file over the path it was given (not
+    over the symlink's target) replaces the symlink with a private file: the
+    refreshed login would stay in the sandbox again.  check() publishes such a
+    file to the real path (temp file + fsync + rename, mode 600) and restores
+    the symlink.  The CLIs the lab runs today save into the real directory, so
+    this is a fallback; it never reads or logs file contents beyond copying them.
+    """
+
+    def __init__(self, links: list[tuple[str, str]], log_path: str | None = None):
+        self.links = list(links)
+        self.log_path = log_path
+
+    def _log(self, message: str) -> None:
+        if not self.log_path:
+            return
+        import datetime
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{stamp} {message}\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _publish(data: bytes, real: str) -> None:
+        target = os.path.realpath(real)
+        tmp = os.path.join(os.path.dirname(target),
+                           f".{os.path.basename(target)}.lab-{os.getpid()}-{os.urandom(4).hex()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def check(self) -> int:
+        """One pass; returns how many links were repaired."""
+        import stat as _stat
+        repaired = 0
+        for agent, real in self.links:
+            try:
+                st = os.lstat(agent)
+            except FileNotFoundError:
+                st = None
+            except OSError:
+                continue
+            if st is not None and _stat.S_ISLNK(st.st_mode):
+                continue  # intact
+            try:
+                if st is not None and _stat.S_ISREG(st.st_mode):
+                    with open(agent, "rb") as fh:
+                        data = fh.read()
+                    try:
+                        with open(real, "rb") as fh:
+                            same = fh.read() == data
+                    except OSError:
+                        same = False
+                    if not same:
+                        self._publish(data, real)
+                    after = os.lstat(agent)
+                    if (after.st_ino, after.st_size, after.st_mtime_ns) != (
+                            st.st_ino, st.st_size, st.st_mtime_ns):
+                        continue  # rewritten meanwhile: publish that next pass
+                    self._log(f"{agent} had been replaced by a file; "
+                              f"{'published it to' if not same else 'same content as'} {real}")
+                tmp = f"{agent}.lab-link-{os.getpid()}-{os.urandom(4).hex()}"
+                os.symlink(real, tmp)
+                os.replace(tmp, agent)
+                repaired += 1
+                self._log(f"{agent} -> {real} restored")
+            except OSError as exc:
+                self._log(f"{agent}: repair failed: {exc.__class__.__name__}: {exc.strerror}")
+        return repaired
+
+    def run(self, stop, interval: float = 2.0) -> None:
+        """Check every *interval* seconds until *stop* (a threading.Event) is
+        set, then once more (a save right before exit still lands)."""
+        while not stop.wait(interval):
+            self.check()
+        self.check()
+
+
 def _target_env(api_scheme: str, api_port: int) -> dict[str, str]:
     proxy = f"http://127.0.0.1:{PROXY_PORT}"
     existing_no_proxy = ",".join(
@@ -573,11 +742,20 @@ def _target_env(api_scheme: str, api_port: int) -> dict[str, str]:
 # Target process
 # ---------------------------------------------------------------------------
 
-async def _run_target(command: list[str], env: dict[str, str]) -> int:
+async def _run_target(command: list[str], env: dict[str, str],
+                      guard: _CredentialGuard | None = None) -> int:
     # bwrap binds the necessary paths into the namespace, so we don't need
     # to copy binaries or resolve executables out of inaccessible dirs here.
     preexec = None if env.get("THE_LAB_SANDBOX_KEEP_ROOT") == "1" else _drop_privileges
     proc = subprocess.Popen(command, env=env, preexec_fn=preexec)
+
+    guard_stop = guard_thread = None
+    if guard is not None and guard.links:
+        import threading
+        guard_stop = threading.Event()
+        guard_thread = threading.Thread(target=guard.run, args=(guard_stop,),
+                                        name="credential-guard", daemon=True)
+        guard_thread.start()
 
     loop = asyncio.get_running_loop()
 
@@ -597,6 +775,9 @@ async def _run_target(command: list[str], env: dict[str, str]) -> int:
         if proc.poll() is None:
             proc.terminate()
             await asyncio.to_thread(proc.wait)
+        if guard_thread is not None:
+            guard_stop.set()
+            guard_thread.join(timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -682,9 +863,12 @@ async def _main() -> int:
     # experiment scripts that invoke `claude -p` directly can authenticate.
     # Agent kinds override HOME below with a fuller _prepare_agent_home(); for
     # other kinds this is the only home the process gets.
+    credential_links: list[tuple[str, str]] = []
     if args.kind not in _AGENT_KINDS:
         _experiment_home = _prepare_agent_home()
         if _experiment_home:
+            _cred_env, credential_links = _share_credentials(_experiment_home)
+            env.update(_cred_env)
             env["HOME"] = _experiment_home
             env["TMPDIR"] = os.path.join(_experiment_home, "tmp")
             env["XDG_CACHE_HOME"] = os.path.join(_experiment_home, ".cache")
@@ -697,6 +881,8 @@ async def _main() -> int:
         # process can access API keys, git config, etc.
         agent_home = _prepare_agent_home()
         if agent_home:
+            _cred_env, credential_links = _share_credentials(agent_home)
+            env.update(_cred_env)
             env["HOME"] = agent_home
             env["TMPDIR"] = os.path.join(agent_home, "tmp")
             # Write a breadcrumb so the outer agent_cli.py can locate the
@@ -730,7 +916,8 @@ async def _main() -> int:
         pass
 
     try:
-        return await _run_target(command, env)
+        guard = _CredentialGuard(credential_links, _guard_log_path()) if credential_links else None
+        return await _run_target(command, env, guard)
     finally:
         proxy_server.close()
         forward_server.close()
