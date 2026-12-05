@@ -551,7 +551,7 @@ def unregister_agent(
         git_ops.prune_worktrees(cwd=repo_dir)
         if not keep_branch:
             try:
-                git_ops._run(["branch", "-D", entry["branch"]], cwd=repo_dir, check=False)
+                git_ops.delete_branch(entry["branch"], cwd=repo_dir)   # never `git branch -D`
             except Exception:
                 pass
     _write_registry(repo_dir, registry)

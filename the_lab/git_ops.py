@@ -150,6 +150,22 @@ def create_worktree(path: str | Path, commit: str, cwd: str | Path | None = None
     _run(["worktree", "add", "--detach", str(path), commit], cwd=cwd)
 
 
+def delete_branch(branch: str, cwd: str | Path | None = None):
+    """Delete a local branch without touching ``.git/config``.
+
+    ``git branch -D`` (and ``-m``) rewrites ``.git/config`` every time, even
+    when the branch has no section there: it writes a new file and renames it
+    over the old one. The sandbox mounts ``.git/config`` read-only into every
+    agent, file by file, and a file that is replaced from outside loses that
+    mount in the sandboxes that are already running — the agents could then
+    edit the repository's configuration, which git runs commands from
+    (core.fsmonitor, hooks path, aliases). ``git update-ref -d`` removes the
+    ref and its reflog and leaves the configuration alone. A leftover
+    ``[branch "<name>"]`` section, if there ever is one, is harmless.
+    """
+    _run(["update-ref", "-d", f"refs/heads/{branch}"], cwd=cwd, check=False)
+
+
 def remove_worktree(path: str | Path, cwd: str | Path | None = None):
     """Remove a worktree. Ignores errors (already removed, etc.)."""
     _run(["worktree", "remove", "--force", str(path)], cwd=cwd, check=False)
@@ -357,7 +373,7 @@ def create_branch_from_merge(
             # Abort and clean up
             _run(["merge", "--abort"], cwd=cwd, check=False)
             checkout(original_branch, cwd=cwd)
-            _run(["branch", "-D", new_branch], cwd=cwd, check=False)
+            delete_branch(new_branch, cwd=cwd)      # not `git branch -D`: see delete_branch
             if had_stash:
                 _run(["stash", "pop"], cwd=cwd, check=False)
             return conflicts
